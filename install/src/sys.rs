@@ -232,12 +232,14 @@ pub fn format(
             }
         }
         Format::Data => {
-            // One inode per megabyte: a home of documents and settings
-            // needs far fewer than the default, and their tables cost a
-            // 250 GB disk gigabytes. The tables and the journal are
-            // zeroed by the kernel once the file system is in use, not
-            // now: the disk is ready at once.
-            command.args(["-t", "ext4", "-m", "1", "-i", "1048576"]);
+            // One inode per 64 KB: a quarter of the default, whose tables
+            // would cost a 250 GB disk 4 GB, and room still for the
+            // command-line tools (some 31,000 files in 1.2 GB) and the
+            // small files of settings and source code, which one per
+            // megabyte (7,680 on an 8 GB disk) ran out of. The tables and
+            // the journal are zeroed by the kernel once the file system
+            // is in use, not now: the disk is ready at once.
+            command.args(["-t", "ext4", "-m", "1", "-i", "65536"]);
             extended.push("lazy_itable_init=1,lazy_journal_init=1".to_string());
         }
     }

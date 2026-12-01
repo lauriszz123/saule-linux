@@ -59,33 +59,59 @@ add_program() {
 # Where the drivers themselves are depends on the Mesa the pack was built
 # from: one libgallium and a loader for it in gbm/, or (before Mesa 25) one
 # file in dri/ under each driver's name.
-add_drivers() {
-    local pack=$1 lib=usr/lib/x86_64-linux-gnu library folder
+#
+# The pack's own libraries go in a folder of their own, GL_DIR, not where
+# the system looks: the command-line tools are Ubuntu's packages, unpacked
+# over /usr, and theirs come with Ubuntu's Mesa under the same names
+# (libEGL.so.1, libgbm.so.1, gbm/dri_gbm.so, libdrm.so.2). Side by side,
+# theirs won, and every Saule program drew with a Mesa built with LLVM
+# (180 MB of libraries, 6 MB of each program's memory) and without this
+# pack's fixes for its chip. Shine opens them from here, named by
+# SHINE_GL_DIR (init sets it); the dependencies the host gives
+# (libstdc++, zlib) go where they always did.
+GL_DIR=usr/lib/saule/gl
 
+add_drivers() {
+    local pack=$1 lib=usr/lib/x86_64-linux-gnu library folder name
+    local -A there=()
+
+    # What the system's tree already holds under a pack library's name
+    # stays: another program may load it from there.
+    for library in "$pack/$lib"/*.so.* "$pack/$lib"/libgallium*.so; do
+        name=$(basename "$library")
+        [ -e "$STAGE/$lib/$name" ] && there[$name]=1
+    done
     for library in "$pack/$lib"/*.so.* "$pack/$lib"/libgallium*.so \
         "$pack/$lib"/gbm/*.so "$pack/$lib"/dri/*.so; do
         [ -e "$library" ] || continue
-        [ -L "$library" ] || add_libraries "$library"
+        [ -L "$library" ] || add_libraries "$library" "$pack/$lib"
+    done
+    # What add_libraries put where the system looks that is the pack's
+    # own: it belongs in GL_DIR only.
+    for library in "$pack/$lib"/*.so.* "$pack/$lib"/libgallium*.so; do
+        [ -e "$library" ] || continue
+        name=$(basename "$library")
+        [ -n "${there[$name]:-}" ] || rm -f "$STAGE/$lib/$name"
     done
 
-    mkdir -p "$STAGE/$lib"
-    cp -a "$pack/$lib"/*.so.* "$STAGE/$lib/"
+    mkdir -p "$STAGE/$GL_DIR"
+    cp -a "$pack/$lib"/*.so.* "$STAGE/$GL_DIR/"
     for library in "$pack/$lib"/libgallium*.so; do
-        [ -e "$library" ] && cp -a "$library" "$STAGE/$lib/"
+        [ -e "$library" ] && cp -a "$library" "$STAGE/$GL_DIR/"
     done
     for folder in gbm dri; do
         [ -d "$pack/$lib/$folder" ] || continue
-        mkdir -p "$STAGE/$lib/$folder"
-        cp -a "$pack/$lib/$folder/." "$STAGE/$lib/$folder/"
+        mkdir -p "$STAGE/$GL_DIR/$folder"
+        cp -a "$pack/$lib/$folder/." "$STAGE/$GL_DIR/$folder/"
     done
 
     # dri/'s names are hard links to one file, which a cpio archive made
     # from a list would hold once per name: one of them stays the file and
     # the others become links to it.
-    if [ -d "$STAGE/$lib/dri" ]; then
+    if [ -d "$STAGE/$GL_DIR/dri" ]; then
         local -A first=()
         local inode
-        for library in "$STAGE/$lib/dri"/*.so; do
+        for library in "$STAGE/$GL_DIR/dri"/*.so; do
             [ -L "$library" ] && continue
             inode=$(stat -c '%i' "$library")
             if [ -n "${first[$inode]:-}" ]; then
@@ -96,7 +122,7 @@ add_drivers() {
         done
     fi
 
-    find "$STAGE/$lib" -maxdepth 2 -type f \( -name 'libgallium*' -o -name 'libEGL*' \
+    find "$STAGE/$GL_DIR" -maxdepth 2 -type f \( -name 'libgallium*' -o -name 'libEGL*' \
         -o -name 'libGLESv2*' -o -name 'libgbm*' -o -name 'libdrm*' -o -name 'dri_gbm*' \
         -o -name '*_dri.so' -o -name 'libglapi*' -o -name 'libpciaccess*' \) \
         -exec strip --strip-unneeded {} +

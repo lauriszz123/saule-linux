@@ -140,8 +140,24 @@ fn watch() {
 
         if let Some(devname) = added_device(&buffer[..read as usize]) {
             fix(&devname);
+            // A disk plugged in (a stick): its request order.
+            if is_disk(&devname) {
+                crate::standing::disk_order(Path::new("/sys/block"));
+            }
         }
     }
+}
+
+/// Whether `devname` is a whole disk (`sdb`, `mmcblk0`), not a partition
+/// or another device.
+fn is_disk(devname: &str) -> bool {
+    let sd = devname
+        .strip_prefix("sd")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase()));
+    let mmc = devname
+        .strip_prefix("mmcblk")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    sd || mmc
 }
 
 /// A netlink socket that receives the kernel's uevents.
@@ -197,6 +213,14 @@ mod tests {
     fn reads_the_device_of_an_add_event() {
         let message = b"add@/devices/platform/i8042/serio1/input/input3/event3\0ACTION=add\0DEVNAME=input/event3\0SUBSYSTEM=input\0";
         assert_eq!(added_device(message).as_deref(), Some("input/event3"));
+    }
+
+    #[test]
+    fn a_whole_disk_is_told_from_its_partitions() {
+        assert!(is_disk("sdb") && is_disk("sdaa") && is_disk("mmcblk0"));
+        assert!(
+            !is_disk("sdb1") && !is_disk("mmcblk0p1") && !is_disk("input/event3") && !is_disk("sd")
+        );
     }
 
     #[test]

@@ -1,0 +1,1101 @@
+//! The Wayland side: what Smithay is told and asked, and each window's
+//! life, from an app's first commit to its window closing.
+//!
+//! A window is a toplevel (`xdg_toplevel`) and the display server's
+//! window shown for it. What the app commits is kept as pixels
+//! (`compose`); the window is drawn again, with its popups, once a turn
+//! of the main loop when anything in it changed. Input comes from the
+//! display server, for the window as a whole, and goes to the surface
+//! under the pointer, or with the keyboard.
+//!
+//! Apps are told they are tiled (no shadows, square corners, the window
+//! manager's title bar and not one of their own where they listen:
+//! `xdg-decoration`), as each window's place and size are the window
+//! manager's to choose.
+
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::time::Instant;
+
+use smithay::delegate_compositor;
+use smithay::delegate_data_device;
+use smithay::delegate_output;
+use smithay::delegate_seat;
+use smithay::delegate_shm;
+use smithay::delegate_xdg_decoration;
+use smithay::delegate_xdg_shell;
+use smithay::delegate_viewporter;
+use smithay::delegate_dmabuf;
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
+use smithay::wayland::dmabuf::{
+    get_dmabuf, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+};
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::wayland::viewporter::{ensure_viewport_valid, ViewporterState};
+use smithay::input::keyboard::{FilterResult, KeyboardHandle, XkbConfig};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, PointerHandle,
+};
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+use smithay::utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER};
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor::{
+    get_parent, with_states, with_surface_tree_downward, BufferAssignment, CompositorClientState, Damage,
+    CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
+};
+use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::selection::data_device::{
+    request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+};
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
+use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
+use smithay::wayland::shell::xdg::{
+    PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
+};
+use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
+
+use crate::compose::{self, Area, Frame, Pixels, SurfacePixels};
+use crate::keys;
+use crate::saule::{self, Said};
+
+/// The text types copied text goes as, and is asked for as.
+const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT"];
+
+/// How big a window is made before the window manager has said: an app
+/// draws at it until then.
+const FIRST_SIZE: (i32, i32) = (800, 560);
+
+pub struct Window {
+    pub key: u64,
+    pub toplevel: ToplevelSurface,
+    /// Open popups, the lowest first.
+    pub popups: Vec<PopupSurface>,
+    /// Popups that asked for the keyboard (menus): which of them.
+    pub grabbing: Vec<WlSurface>,
+    pub dirty: bool,
+    pub focused: bool,
+    /// Keys held down in it, as Linux numbers them.
+    pub held: Vec<u32>,
+    /// Where each popup's surface was drawn, and the box it covers.
+    placed_popups: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)>,
+    title: String,
+    /// What was shown last, kept to draw only what changes on it.
+    frame: Option<Frame>,
+    /// Each surface drawn into it, where, and how big: when any of that
+    /// changes, it is all drawn again.
+    layout: Vec<(WlSurface, Point<i32, Logical>, (usize, usize))>,
+    /// The app's GPU buffers the display server has been given for this
+    /// window (`gpu.rs`), oldest first, and whether its frames come from
+    /// them now.
+    shared: Vec<(WlBuffer, Dmabuf)>,
+    shared_on: bool,
+    /// The display server would not take them: drawn here from now on.
+    gpu_failed: bool,
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+pub struct State {
+    pub dh: DisplayHandle,
+    pub compositor: CompositorState,
+    pub xdg: XdgShellState,
+    pub shm: ShmState,
+    pub seat_state: SeatState<State>,
+    pub seat: Seat<State>,
+    pub keyboard: KeyboardHandle<State>,
+    pub pointer: PointerHandle<State>,
+    pub data_device: DataDeviceState,
+    // Held for the globals they serve, and never asked anything here.
+    #[allow(dead_code)]
+    pub outputs: OutputManagerState,
+    #[allow(dead_code)]
+    pub decorations: XdgDecorationState,
+    /// Held while the bridge runs: no handler of ours reads it.
+    #[allow(dead_code)]
+    pub viewporter: ViewporterState,
+    /// Apps' GPU buffers (`linux-dmabuf`), offered where this computer's
+    /// chip is one they draw on (`gpu.rs`).
+    pub dmabuf: DmabufState,
+    #[allow(dead_code)]
+    dmabuf_global: Option<DmabufGlobal>,
+    gpu_on: bool,
+    #[allow(dead_code)]
+    pub output: Output,
+    pub display: saule::Display,
+    pub windows: Vec<Window>,
+    start: Instant,
+    /// Copied text on its way from an app, read as it comes.
+    reading: Vec<(std::fs::File, Vec<u8>)>,
+    /// The text last on both sides' clipboards.
+    clipboard: String,
+    /// The window the pointer is over, for its cursor.
+    under: Option<u64>,
+}
+
+impl State {
+    /// `gpu`: the render device apps are to draw on, where they draw on
+    /// the chip (`gpu::decide`); None where they draw on the processor.
+    pub fn new(dh: &DisplayHandle, display: saule::Display, layout: &str, gpu: Option<libc::dev_t>) -> State {
+        let compositor = CompositorState::new::<State>(dh);
+        let xdg = XdgShellState::new::<State>(dh);
+        let shm = ShmState::new::<State>(dh, vec![]);
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(dh, "seat0");
+        let xkb = XkbConfig {
+            layout,
+            ..XkbConfig::default()
+        };
+        let keyboard = seat
+            .add_keyboard(xkb, 500, 30)
+            .or_else(|_| seat.add_keyboard(XkbConfig::default(), 500, 30))
+            .expect("a keyboard, with the US layout at least");
+        let pointer = seat.add_pointer();
+        let data_device = DataDeviceState::new::<State>(dh);
+        let outputs = OutputManagerState::new_with_xdg_output::<State>(dh);
+        let decorations = XdgDecorationState::new::<State>(dh);
+        // Surfaces cropped and scaled (`compose.rs`): what a video player
+        // (mpv) will not open a window without.
+        let viewporter = ViewporterState::new::<State>(dh);
+        // In the plain layout only (`LINEAR`), which the processor can
+        // read where a window is drawn here.
+        let mut dmabuf = DmabufState::new();
+        let dmabuf_global = gpu.and_then(|device| {
+            let formats = [Fourcc::Argb8888, Fourcc::Xrgb8888].map(|code| Format { code, modifier: Modifier::Linear });
+            let feedback = DmabufFeedbackBuilder::new(device, formats).build().ok()?;
+            Some(dmabuf.create_global_with_default_feedback::<State>(dh, &feedback))
+        });
+        let gpu_on = dmabuf_global.is_some();
+        let output = Output::new(
+            "SAULE-1".into(),
+            smithay::output::PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "Saule".into(),
+                model: "Display".into(),
+            },
+        );
+        let _ = output.create_global::<State>(dh);
+        let mode = smithay::output::Mode {
+            size: (1024, 600).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        output.set_preferred(mode);
+        State {
+            dh: dh.clone(),
+            compositor,
+            xdg,
+            shm,
+            seat_state,
+            seat,
+            keyboard,
+            pointer,
+            data_device,
+            outputs,
+            decorations,
+            viewporter,
+            dmabuf,
+            dmabuf_global,
+            gpu_on,
+            output,
+            display,
+            windows: Vec::new(),
+            start: Instant::now(),
+            reading: Vec::new(),
+            clipboard: String::new(),
+            under: None,
+        }
+    }
+
+    fn time(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn window_of(&self, surface: &WlSurface) -> Option<usize> {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        self.windows.iter().position(|w| {
+            w.toplevel.wl_surface() == &root
+                || w.popups.iter().any(|p| {
+                    let mut top = p.wl_surface().clone();
+                    while let Some(parent) = get_parent(&top) {
+                        top = parent;
+                    }
+                    p.wl_surface() == &root || top == root
+                })
+        })
+    }
+
+    fn by_key(&self, key: u64) -> Option<usize> {
+        self.windows.iter().position(|w| w.key == key)
+    }
+
+    // ---- What the display server said -----------------------------------
+
+    pub fn said(&mut self, key: u64, said: Said) {
+        let Some(at) = self.by_key(key) else {
+            return;
+        };
+        match said {
+            Said::Configure(w, h) => {
+                if w > 0 && h > 0 {
+                    let toplevel = self.windows[at].toplevel.clone();
+                    toplevel.with_pending_state(|state| state.size = Some((w as i32, h as i32).into()));
+                    if toplevel.is_initial_configure_sent() {
+                        toplevel.send_pending_configure();
+                    }
+                }
+            }
+            Said::Focus(focused) => self.focus(at, focused),
+            Said::Key(name, down) => self.key(at, &name, down),
+            Said::Pointer(x, y) => self.motion(at, x, y),
+            Said::Leave => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = self.time();
+                let pointer = self.pointer.clone();
+                pointer.motion(self, None, &MotionEvent { location: (-1.0, -1.0).into(), serial, time });
+                pointer.frame(self);
+                self.under = None;
+            }
+            Said::Button(button, down) => self.button(at, button, down),
+            Said::Wheel(dx, dy) => {
+                let time = self.time();
+                let mut frame = AxisFrame::new(time).source(smithay::backend::input::AxisSource::Wheel);
+                if dy != 0.0 {
+                    frame = frame
+                        .value(smithay::backend::input::Axis::Vertical, -dy * 15.0)
+                        .v120(smithay::backend::input::Axis::Vertical, (-dy * 120.0) as i32);
+                }
+                if dx != 0.0 {
+                    frame = frame
+                        .value(smithay::backend::input::Axis::Horizontal, dx * 15.0)
+                        .v120(smithay::backend::input::Axis::Horizontal, (dx * 120.0) as i32);
+                }
+                let pointer = self.pointer.clone();
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            Said::Close => self.windows[at].toplevel.send_close(),
+            Said::Timing(delay, interval) => {
+                let rate = if interval > 0.0 { (1.0 / interval).round() as i32 } else { 25 };
+                self.keyboard.change_repeat_info(rate.clamp(1, 100), (delay * 1000.0) as i32);
+            }
+        }
+    }
+
+    fn focus(&mut self, at: usize, focused: bool) {
+        let window = &mut self.windows[at];
+        window.focused = focused;
+        let toplevel = window.toplevel.clone();
+        toplevel.with_pending_state(|state| {
+            if focused {
+                state.states.set(xdg_toplevel::State::Activated);
+            } else {
+                state.states.unset(xdg_toplevel::State::Activated);
+            }
+        });
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        if focused {
+            self.take_clipboard();
+            let target = self.keyboard_target(at);
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, Some(target), serial);
+        } else {
+            // Every key let go of: the window manager has the keyboard now,
+            // and would never say so.
+            let held = std::mem::take(&mut self.windows[at].held);
+            let time = self.time();
+            let keyboard = self.keyboard.clone();
+            for code in held {
+                keyboard.input::<(), _>(
+                    self,
+                    (code + 8).into(),
+                    smithay::backend::input::KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+            self.dismiss_popups(at);
+            if self.keyboard.current_focus().is_some_and(|f| self.window_of(&f) == Some(at)) {
+                keyboard.set_focus(self, None, serial);
+            }
+        }
+    }
+
+    fn keyboard_target(&self, at: usize) -> WlSurface {
+        let window = &self.windows[at];
+        window.grabbing.last().cloned().unwrap_or_else(|| window.toplevel.wl_surface().clone())
+    }
+
+    fn key(&mut self, at: usize, name: &str, down: bool) {
+        let Some(code) = keys::code(name) else {
+            return;
+        };
+        let held = &mut self.windows[at].held;
+        if down {
+            // The app repeats a held key itself, at the pace it was told.
+            if held.contains(&code) {
+                return;
+            }
+            held.push(code);
+        } else {
+            held.retain(|&c| c != code);
+        }
+        let state = if down {
+            smithay::backend::input::KeyState::Pressed
+        } else {
+            smithay::backend::input::KeyState::Released
+        };
+        let time = self.time();
+        let keyboard = self.keyboard.clone();
+        keyboard.input::<(), _>(
+            self,
+            (code + 8).into(),
+            state,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
+    }
+
+    /// The surface under (`x`, `y`) of window `at`'s frame, and where its
+    /// top left is in the frame.
+    fn under(&self, at: usize, x: f64, y: f64) -> Option<(WlSurface, Point<i32, Logical>)> {
+        let window = &self.windows[at];
+        let point = Point::<f64, Logical>::from((x, y));
+        for (surface, origin, rect) in window.placed_popups.iter().rev() {
+            if rect.to_f64().contains(point) {
+                return Some((surface.clone(), *origin));
+            }
+        }
+        let root = window.toplevel.wl_surface();
+        let g = compose::geometry(root);
+        for (surface, origin) in compose::placed(root, (-g.loc.x, -g.loc.y).into()).into_iter().rev() {
+            let size = with_states(&surface, |states| {
+                states
+                    .data_map
+                    .get::<SurfacePixels>()
+                    .map(|p| {
+                        let p = p.borrow();
+                        (p.w as i32, p.h as i32)
+                    })
+                    .unwrap_or((0, 0))
+            });
+            if Rectangle::<i32, Logical>::new(origin, size.into()).to_f64().contains(point) {
+                return Some((surface, origin));
+            }
+        }
+        None
+    }
+
+    fn motion(&mut self, at: usize, x: f64, y: f64) {
+        let focus = self
+            .under(at, x, y)
+            .map(|(surface, origin)| (surface, origin.to_f64()));
+        self.under = Some(self.windows[at].key);
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.time();
+        let pointer = self.pointer.clone();
+        pointer.motion(self, focus, &MotionEvent { location: (x, y).into(), serial, time });
+        pointer.frame(self);
+    }
+
+    fn button(&mut self, at: usize, button: i64, down: bool) {
+        // A click outside a menu that has the keyboard closes the menus.
+        if down && !self.windows[at].grabbing.is_empty() {
+            let location = self.pointer.current_location();
+            let inside = self.windows[at]
+                .placed_popups
+                .iter()
+                .any(|(_, _, rect)| rect.to_f64().contains(location));
+            if !inside {
+                self.dismiss_popups(at);
+                return;
+            }
+        }
+        let Some(code) = keys::button(button) else {
+            return;
+        };
+        let state = if down {
+            smithay::backend::input::ButtonState::Pressed
+        } else {
+            smithay::backend::input::ButtonState::Released
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.time();
+        let pointer = self.pointer.clone();
+        pointer.button(self, &ButtonEvent { serial, time, button: code, state });
+        pointer.frame(self);
+    }
+
+    fn dismiss_popups(&mut self, at: usize) {
+        let window = &mut self.windows[at];
+        for popup in window.popups.drain(..).rev() {
+            popup.send_popup_done();
+        }
+        window.grabbing.clear();
+        window.placed_popups.clear();
+        window.dirty = true;
+    }
+
+    // ---- The clipboard -----------------------------------------------------
+
+    /// What the display server's clipboard has, offered to the apps here,
+    /// when it is new.
+    fn take_clipboard(&mut self) {
+        let text = self.display.clipboard();
+        if text.is_empty() || text == self.clipboard {
+            return;
+        }
+        self.clipboard = text.clone();
+        let types = TEXT_TYPES.iter().map(|t| t.to_string()).collect();
+        set_data_device_selection(&self.dh, &self.seat, types, text);
+    }
+
+    /// Copied text arriving from apps: what has come, and what is whole
+    /// put on the display server's clipboard.
+    pub fn read_copies(&mut self) {
+        let mut done = Vec::new();
+        for (i, (file, text)) in self.reading.iter_mut().enumerate() {
+            let mut buf = [0u8; 4096];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => {
+                        done.push(i);
+                        break;
+                    }
+                    Ok(n) => text.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        done.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+        for i in done.into_iter().rev() {
+            let (_, bytes) = self.reading.remove(i);
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.is_empty() {
+                self.clipboard = text.clone();
+                self.display.set_clipboard(&text);
+            }
+        }
+    }
+
+    pub fn reading_fds(&self) -> Vec<i32> {
+        self.reading.iter().map(|(f, _)| f.as_raw_fd()).collect()
+    }
+
+    // ---- Drawing -----------------------------------------------------------
+
+    /// Each window something changed in, drawn again and shown.
+    pub fn present(&mut self) {
+        let time = self.time();
+        for at in 0..self.windows.len() {
+            if !self.windows[at].dirty {
+                continue;
+            }
+            self.windows[at].dirty = false;
+            let root = self.windows[at].toplevel.wl_surface().clone();
+            let g = compose::geometry(&root);
+            if g.size.w <= 0 || g.size.h <= 0 {
+                continue;
+            }
+            let (w, h) = (g.size.w as usize, g.size.h as usize);
+            let mut drawn = compose::placed(&root, (-g.loc.x, -g.loc.y).into());
+            // The popups, each from where its parent's window is.
+            let mut placed: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)> = Vec::new();
+            for popup in self.windows[at].popups.clone() {
+                let rect = with_states(popup.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgPopupSurfaceData>()
+                        .map(|d| d.lock().unwrap().current.geometry)
+                        .unwrap_or_default()
+                });
+                let parent_origin = popup
+                    .get_parent_surface()
+                    .and_then(|parent| placed.iter().find(|(s, _, _)| *s == parent).map(|(_, _, r)| r.loc))
+                    .unwrap_or_default();
+                let own = compose::geometry(popup.wl_surface());
+                let rect = Rectangle::new(parent_origin + rect.loc, rect.size);
+                let origin = rect.loc - own.loc;
+                drawn.extend(compose::placed(popup.wl_surface(), origin));
+                placed.push((popup.wl_surface().clone(), origin, rect));
+            }
+            self.windows[at].placed_popups = placed;
+
+            // What to draw again: all of it when anything moved, came,
+            // went or changed size; else what the apps said changed.
+            let layout: Vec<_> = drawn.iter().map(|(s, p)| (s.clone(), *p, compose::size_of(s))).collect();
+
+            // Straight from the app's GPU buffer, uncopied: a window that
+            // is one surface drawn on the chip, with nothing over it.
+            let alone = drawn.iter().filter(|(s, _)| compose::size_of(s) != (0, 0)).count() == 1;
+            let through = (self.gpu_on
+                && !self.windows[at].gpu_failed
+                && self.windows[at].popups.is_empty()
+                && alone
+                && g.loc == (0, 0).into())
+            .then(|| compose::gpu_buffer(&root))
+            .flatten()
+            .filter(|(dmabuf, _)| crate::gpu::size(dmabuf) == (w, h));
+            if let Some((dmabuf, buffer)) = through {
+                if self.show_from_gpu(at, dmabuf, buffer, w, h) {
+                    compose::passed(&root);
+                    let window = &mut self.windows[at];
+                    // Drawn whole, the next time it is drawn here.
+                    window.frame = None;
+                    window.layout = layout;
+                    for (surface, _) in &drawn {
+                        compose::release(surface);
+                    }
+                    self.frame_done(at, root, time);
+                    continue;
+                }
+                self.windows[at].gpu_failed = true;
+                eprintln!("saule-wayland: the display server did not take an app's GPU buffers: its window is drawn here");
+            }
+            // Drawn here: what was drawn on the chip is read first.
+            for (surface, _) in &drawn {
+                compose::read_gpu(surface);
+            }
+            let window = &mut self.windows[at];
+            window.shared_on = false;
+            let (mut frame, kept) = match window.frame.take() {
+                Some(frame) if (frame.w, frame.h) == (w, h) => (frame, true),
+                _ => (Frame::new(w, h), false),
+            };
+            let fresh = !kept || window.layout != layout;
+            let mut area = None::<compose::Area>;
+            for (surface, origin) in &drawn {
+                if let Some(changed) = compose::take_changed(surface, *origin) {
+                    area = Some(area.map_or(changed, |a| a.union(changed)));
+                }
+            }
+            let area = if fresh { Some(frame.whole()) } else { area.map(|a| a.within(frame.whole())) };
+            window.layout = layout;
+            if let Some(area) = area.filter(|a| !a.is_empty()) {
+                frame.clear(area);
+                for (surface, origin) in &drawn {
+                    frame.draw(surface, *origin, area);
+                }
+                let key = window.key;
+                let whole = area == frame.whole();
+                self.display.show(key, &frame.data, w, h, (!whole).then_some(area));
+            }
+            self.windows[at].frame = Some(frame);
+            for (surface, _) in &drawn {
+                compose::release(surface);
+            }
+            self.frame_done(at, root, time);
+        }
+    }
+
+    /// Show window `at`'s frame from the app's GPU buffer `buffer`: the
+    /// display server is given the buffers it has not been given yet (the
+    /// app draws in a few in turn), and shows that one. False where it
+    /// will not.
+    fn show_from_gpu(&mut self, at: usize, dmabuf: Dmabuf, buffer: WlBuffer, w: usize, h: usize) -> bool {
+        let window = &mut self.windows[at];
+        let key = window.key;
+        let known = window.shared.iter().position(|(b, d)| *b == buffer && crate::gpu::size(d) == (w, h));
+        let index = match known {
+            Some(index) if window.shared_on => index,
+            _ => {
+                window.shared.retain(|(b, d)| b.is_alive() && *b != buffer && crate::gpu::size(d) == (w, h));
+                window.shared.push((buffer, dmabuf));
+                if window.shared.len() > 4 {
+                    window.shared.remove(0);
+                }
+                let buffers: Vec<Dmabuf> = window.shared.iter().map(|(_, d)| d.clone()).collect();
+                let index = buffers.len() - 1;
+                if !self.display.attach_shared(key, w, h, &buffers) {
+                    return false;
+                }
+                self.windows[at].shared_on = true;
+                index
+            }
+        };
+        self.display.commit_shared(key, index, w, h)
+    }
+
+    /// Window `at` was drawn: each of its surfaces may draw its next frame.
+    fn frame_done(&mut self, at: usize, root: WlSurface, time: u32) {
+        {
+            let mut surfaces = vec![root];
+            surfaces.extend(self.windows[at].popups.iter().map(|p| p.wl_surface().clone()));
+            for surface in surfaces {
+                with_surface_tree_downward(
+                    &surface,
+                    (),
+                    |_, _, _| TraversalAction::DoChildren(()),
+                    |_, states, _| {
+                        for callback in states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .frame_callbacks
+                            .drain(..)
+                        {
+                            callback.done(time);
+                        }
+                    },
+                    |_, _, _| true,
+                );
+            }
+        }
+    }
+}
+
+/// Keep what `surface` committed as pixels of our own, and give the app
+/// its buffer back.
+fn take_buffer(surface: &WlSurface) {
+    with_states(surface, |states| {
+        let (assignment, damage) = {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let current = attributes.current();
+            let damage: Vec<Area> = current
+                .damage
+                .iter()
+                .map(|d| match d {
+                    Damage::Surface(r) => Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h),
+                    Damage::Buffer(r) => Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h),
+                })
+                .collect();
+            (current.buffer.take(), damage)
+        };
+        states.data_map.insert_if_missing(SurfacePixels::default);
+        let pixels = states.data_map.get::<SurfacePixels>().expect("just inserted");
+        let said = damage.iter().fold(None, |all: Option<Area>, a| Some(all.map_or(*a, |b| b.union(*a))));
+        match assignment {
+            // Drawn on the app's chip: the buffer is kept, not read — it
+            // may go to the display server as it is (`present`).
+            Some(BufferAssignment::NewBuffer(buffer)) if get_dmabuf(&buffer).is_ok() => {
+                let Ok(dmabuf) = get_dmabuf(&buffer).cloned() else {
+                    return;
+                };
+                let (w, h) = crate::gpu::size(&dmabuf);
+                let mut p = pixels.borrow_mut();
+                let whole = Area::of(0, 0, w as i32, h as i32);
+                let same = p.w == w && p.h == h && p.data.len() == w * h;
+                let changed = match said {
+                    Some(area) if same => area.within(whole),
+                    _ => whole,
+                };
+                if !same {
+                    p.data = vec![0; w * h];
+                    p.behind = true;
+                }
+                p.w = w;
+                p.h = h;
+                p.opaque = dmabuf.format().code == Fourcc::Xrgb8888;
+                if !changed.is_empty() {
+                    p.changed = Some(p.changed.map_or(changed, |c| c.union(changed)));
+                    p.unread = Some(p.unread.map_or(changed, |c| c.union(changed)));
+                }
+                if let Some((_, old)) = p.gpu.replace((dmabuf, buffer.clone())) {
+                    if old != buffer {
+                        p.released.push(old);
+                    }
+                }
+                drop(p);
+                ensure_viewport_valid(states, (w as i32, h as i32).into());
+            }
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                // From the chip to memory: what was drawn there is behind.
+                {
+                    let mut p = pixels.borrow_mut();
+                    if let Some((_, old)) = p.gpu.take() {
+                        old.release();
+                        p.behind = true;
+                    }
+                }
+                let _ = with_buffer_contents(&buffer, |ptr, len, data| {
+                    // SAFETY: the pool is mapped for `len` bytes while this
+                    // runs, as Smithay guarantees.
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let (w, h) = (data.width.max(0) as usize, data.height.max(0) as usize);
+                    let stride = data.stride.max(0) as usize;
+                    let offset = data.offset.max(0) as usize;
+                    let opaque = data.format == wl_shm::Format::Xrgb8888;
+                    if data.format != wl_shm::Format::Argb8888 && !opaque {
+                        return;
+                    }
+                    let mut p = pixels.borrow_mut();
+                    let whole = Area::of(0, 0, w as i32, h as i32);
+                    // What changed: what the app says, where its pixels
+                    // are the size they were; else all of them.
+                    let same = p.w == w && p.h == h && p.data.len() == w * h && !p.behind;
+                    p.behind = false;
+                    let changed = match said {
+                        Some(area) if same => area.within(whole),
+                        _ => whole,
+                    };
+                    if !same {
+                        p.data = vec![0; w * h];
+                    }
+                    // Only the rows and columns that changed are copied.
+                    let (x, y, cw, ch) = changed.rect();
+                    for row in y..y + ch {
+                        let start = offset + row * stride + x * 4;
+                        let dst = &mut p.data[row * w + x..row * w + x + cw];
+                        match bytes.get(start..start + cw * 4) {
+                            Some(line) => {
+                                for (d, b) in dst.iter_mut().zip(line.chunks_exact(4)) {
+                                    *d = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                                }
+                            }
+                            None => dst.fill(0),
+                        }
+                    }
+                    p.w = w;
+                    p.h = h;
+                    p.opaque = opaque;
+                    if !changed.is_empty() {
+                        p.changed = Some(p.changed.map_or(changed, |c| c.union(changed)));
+                    }
+                    ensure_viewport_valid(states, (w as i32, h as i32).into());
+                });
+                buffer.release();
+            }
+            Some(BufferAssignment::Removed) => {
+                let mut p = pixels.borrow_mut();
+                if let Some((_, old)) = p.gpu.take() {
+                    old.release();
+                }
+                for old in p.released.drain(..) {
+                    old.release();
+                }
+                *p = Pixels::default();
+            }
+            None => {}
+        }
+    });
+}
+
+// ---- Smithay's handlers ------------------------------------------------------
+
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().expect("every client has its state").compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        take_buffer(surface);
+        // A toplevel or popup is first configured once it has committed.
+        for window in &self.windows {
+            if window.toplevel.wl_surface() == surface && !window.toplevel.is_initial_configure_sent() {
+                window.toplevel.send_configure();
+            }
+            for popup in &window.popups {
+                if popup.wl_surface() == surface && !popup.is_initial_configure_sent() {
+                    let _ = popup.send_configure();
+                }
+            }
+        }
+        if let Some(at) = self.window_of(surface) {
+            self.windows[at].dirty = true;
+        }
+    }
+}
+
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+
+impl XdgShellHandler for State {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|state| {
+            for tiled in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                state.states.set(tiled);
+            }
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        let Some(key) = self.display.open("", FIRST_SIZE.0 as i64, FIRST_SIZE.1 as i64) else {
+            surface.send_close();
+            return;
+        };
+        self.windows.push(Window {
+            key,
+            toplevel: surface,
+            popups: Vec::new(),
+            grabbing: Vec::new(),
+            dirty: false,
+            focused: false,
+            held: Vec::new(),
+            placed_popups: Vec::new(),
+            frame: None,
+            layout: Vec::new(),
+            shared: Vec::new(),
+            shared_on: false,
+            gpu_failed: false,
+            title: String::new(),
+        });
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
+        if let Some(parent) = surface.get_parent_surface() {
+            if let Some(at) = self.window_of(&parent) {
+                self.windows[at].popups.push(surface);
+            }
+        }
+    }
+
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
+        let Some(at) = self.window_of(surface.wl_surface()) else {
+            return;
+        };
+        self.windows[at].grabbing.push(surface.wl_surface().clone());
+        if self.windows[at].focused {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, Some(surface.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+        let _ = surface.send_configure();
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        if let Some(at) = self.windows.iter().position(|w| w.toplevel == surface) {
+            let window = self.windows.remove(at);
+            self.display.close(window.key);
+        }
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        for at in 0..self.windows.len() {
+            let window = &mut self.windows[at];
+            let before = window.popups.len();
+            window.popups.retain(|p| p != &surface);
+            window.grabbing.retain(|s| s != surface.wl_surface());
+            if window.popups.len() != before {
+                window.dirty = true;
+                if window.focused {
+                    let target = self.keyboard_target(at);
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
+                }
+                return;
+            }
+        }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        let app_id = with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|d| d.lock().unwrap().app_id.clone())
+                .unwrap_or_default()
+        });
+        let Some(key) = self.windows.iter().find(|w| w.toplevel == surface).map(|w| w.key) else {
+            return;
+        };
+        match crate::apps::of_window(&app_id) {
+            Some(app) => self.display.set_app(key, &app.id, &app.name),
+            None if !app_id.is_empty() => self.display.set_app(key, &app_id, &app_id),
+            None => {}
+        }
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        let title = with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|d| d.lock().unwrap().title.clone())
+                .unwrap_or_default()
+        });
+        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == surface) {
+            if window.title != title {
+                window.title = title.clone();
+                let key = window.key;
+                self.display.set_title(key, &title);
+            }
+        }
+    }
+}
+
+impl SeatHandler for State {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<State> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|s| self.dh.get_client(s.id()).ok());
+        set_data_device_focus(&self.dh, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let Some(key) = self.under else {
+            return;
+        };
+        let name = match image {
+            CursorImageStatus::Named(CursorIcon::Text) => "text",
+            CursorImageStatus::Named(CursorIcon::Pointer) => "hand",
+            _ => "arrow",
+        };
+        self.display.set_cursor(key, name);
+    }
+}
+
+impl SelectionHandler for State {
+    type SelectionUserData = String;
+
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let Some(source) = source else {
+            return;
+        };
+        let types = source.mime_types();
+        let Some(mime) = TEXT_TYPES.iter().find(|t| types.iter().any(|m| m == *t)) else {
+            return;
+        };
+        let mut fds = [0; 2];
+        // SAFETY: a plain system call into an array of two.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return;
+        }
+        // SAFETY: both ends were just made, and are ours alone.
+        let (read, write) = unsafe {
+            use std::os::fd::FromRawFd;
+            (std::fs::File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        };
+        if request_data_device_client_selection::<State>(&seat, mime.to_string(), write).is_ok() {
+            self.reading.push((read, Vec::new()));
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        _mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        text: &String,
+    ) {
+        let mut file = std::fs::File::from(fd);
+        let _ = file.write_all(text.as_bytes());
+        let _ = file.as_fd();
+    }
+}
+
+impl DataDeviceHandler for State {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device
+    }
+}
+
+impl ClientDndGrabHandler for State {}
+impl ServerDndGrabHandler for State {}
+
+impl OutputHandler for State {}
+
+impl XdgDecorationHandler for State {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+}
+
+delegate_compositor!(State);
+delegate_shm!(State);
+delegate_xdg_shell!(State);
+delegate_seat!(State);
+delegate_data_device!(State);
+delegate_output!(State);
+delegate_xdg_decoration!(State);
+delegate_viewporter!(State);
+delegate_dmabuf!(State);
+
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf
+    }
+
+    /// An app's GPU buffer, taken where it is one plane in the plain
+    /// layout of a format offered (`State::new`).
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let format = dmabuf.format();
+        let fits = dmabuf.num_planes() == 1
+            && format.modifier == Modifier::Linear
+            && matches!(format.code, Fourcc::Argb8888 | Fourcc::Xrgb8888);
+        if fits {
+            let _ = notifier.successful::<State>();
+        } else {
+            notifier.failed();
+        }
+    }
+}

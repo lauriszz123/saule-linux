@@ -1,0 +1,25 @@
+[package]
+name = "saule-pkg"
+version = "0.1.0"
+edition = "2021"
+description = "pkg: Ubuntu's packages, installed on Saule Linux's data disk"
+
+[[bin]]
+name = "pkg"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
+ruzstd = "0.7"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3"
+tar = { version = "0.4", default-features = false }
+sha2 = "0.10"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,34 @@
+#!/bin/sh
+# caffeinate [-t SECONDS] [COMMAND …]: the screen kept from dimming and
+# locking while COMMAND runs, for SECONDS, or until stopped (Ctrl+C), as
+# on a Mac. -d -i -m -s -u are taken and mean the same here.
+seconds=""
+while getopts t:dimsuw: opt; do
+    case $opt in
+        t) seconds=$OPTARG ;;
+        d | i | m | s | u | w) ;;
+        *) echo "usage: caffeinate [-t SECONDS] [COMMAND …]" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+# A minute at a time, asked again every thirty seconds: stopping, however
+# it happens, lets the screen sleep a minute later at most.
+keep() {
+    while :; do
+        wmctl awake 60 || exit 1
+        sleep 30
+    done
+}
+keep &
+keeper=$!
+trap 'kill $keeper 2>/dev/null; wmctl awake 0' EXIT INT TERM
+
+if [ $# -gt 0 ]; then
+    "$@"
+    exit $?
+elif [ -n "$seconds" ]; then
+    sleep "$seconds"
+else
+    wait "$keeper"
+fi

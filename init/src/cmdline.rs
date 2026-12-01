@@ -36,7 +36,35 @@ pub const INSTALLER: &str = "/bin/installer";
 pub const SESSION: &str = "/bin/session";
 pub const USER: &str = "display";
 
+/// A file on the data disk that switches on what a stick started for
+/// finding out does (its GRUB's `saule.env`s): each Saule program's frame
+/// times on the console and in `/run/saule/session.log`, and a profile of
+/// where its time went in `/tmp`, both of which a report collects. Made and
+/// removed by hand (`sudo touch /data/system/diagnose`), read at the start.
+pub const DIAGNOSE: &str = "/data/system/diagnose";
+
+/// What [`DIAGNOSE`] switches on.
+const DIAGNOSTICS: &[(&str, &str)] = &[
+    ("SHINE_TRACE_FRAMES", "1"),
+    ("SAULE_PROFILE", "/tmp/saule-profile-%p.txt"),
+];
+
 impl Cmdline {
+    /// The diagnostics, where `flag` is there: added to what the kernel's
+    /// options asked for, which win where both name a variable. Whether
+    /// they were.
+    pub fn diagnose(&mut self, flag: &std::path::Path) -> bool {
+        if !flag.exists() {
+            return false;
+        }
+        for (name, value) in DIAGNOSTICS {
+            if !self.env.iter().any(|(have, _)| have == name) {
+                self.env.push((name.to_string(), value.to_string()));
+            }
+        }
+        true
+    }
+
     pub fn read() -> Cmdline {
         let text = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         Cmdline::parse(&text)
@@ -100,6 +128,27 @@ impl Cmdline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_diagnose_file_adds_traces_and_profiles_but_not_over_the_kernel_s() {
+        let dir = std::env::temp_dir().join(format!("saule-diagnose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flag = dir.join("diagnose");
+        let mut cmdline = Cmdline::parse("saule.env.SHINE_TRACE_FRAMES=/tmp/frames");
+        assert!(!cmdline.diagnose(&flag));
+        assert_eq!(cmdline.env.len(), 1);
+        std::fs::write(&flag, "").unwrap();
+        assert!(cmdline.diagnose(&flag));
+        assert_eq!(
+            cmdline.env,
+            vec![
+                ("SHINE_TRACE_FRAMES".to_string(), "/tmp/frames".to_string()),
+                ("SAULE_PROFILE".to_string(), "/tmp/saule-profile-%p.txt".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn defaults_without_any_option() {

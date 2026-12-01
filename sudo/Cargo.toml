@@ -1,0 +1,20 @@
+[package]
+name = "saule-sudo"
+version = "0.1.0"
+edition = "2021"
+description = "sudo: a command as root, for the person, after their password"
+
+[[bin]]
+name = "sudo"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+saule-password = { path = "../password" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

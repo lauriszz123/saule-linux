@@ -1,0 +1,30 @@
+#!/bin/sh
+# say [-v VOICE] [-r WORDS_PER_MINUTE] [-o FILE.wav] [TEXT…]: the text
+# spoken, as on a Mac; with no text, what comes in. Spoken by espeak-ng,
+# played by the window manager.
+voice=en-us rate=175 out=""
+while getopts v:r:o: opt; do
+    case $opt in
+        v) voice=$OPTARG ;;
+        r) rate=$OPTARG ;;
+        o) out=$OPTARG ;;
+        *) echo "usage: say [-v VOICE] [-r RATE] [-o FILE.wav] [TEXT…]" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+if ! command -v espeak-ng >/dev/null; then
+    echo "say: espeak-ng is not installed yet (sudo pkg install espeak-ng)" >&2
+    exit 1
+fi
+if [ $# -gt 0 ]; then text="$*"; else text=$(cat); fi
+if [ -n "$out" ]; then
+    exec espeak-ng -v "$voice" -s "$rate" -w "$out" -- "$text"
+fi
+wav=$(mktemp /tmp/say.XXXXXX.wav)
+espeak-ng -v "$voice" -s "$rate" -w "$wav" -- "$text" || exit 1
+chmod 0644 "$wav"
+wmctl play "$wav"
+status=$?
+# Played from memory once loaded: the file can go after a moment.
+(sleep 2; rm -f "$wav") &
+exit $status

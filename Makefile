@@ -92,6 +92,9 @@ APPS_OUT  := $(BUILD)/apps
 # run on any desktop.
 RUNTIME    := /bin/saule
 IMAGE_APPS := $(BUILD)/image-apps
+# What a terminal asks the window manager (commands/): wmctl, and the
+# Mac's commands around it (open, pbcopy, say, …), beside the apps.
+WMCTL := $(BUILD)/wmctl
 # 1: the apps, and what only they run, are left out of the initramfs. A
 # stick and an installed system keep them as files beside it, which init
 # mounts (init/src/disk.rs), so that they are read from the disk when
@@ -126,8 +129,11 @@ UPDATE_KEY ?= keys/update.key
 USB       := $(BUILD)/usb
 USB_IMAGE ?= $(BUILD)/saule-linux.img
 # The kernel options the stick starts with and hands on to the system it
-# installs.
-BOOT_OPTIONS ?= quiet
+# installs. `quiet` still shows the kernel's errors as the machine starts,
+# and some are only the firmware's (the HP Mini's tables declare a method
+# with an argument too many, which Linux notes on every start); with
+# `loglevel=3` only what is critical is shown. Everything is in a report.
+BOOT_OPTIONS ?= quiet loglevel=3
 # More for the stick alone, not for what it installs. While the system is
 # being brought up on real machines, the stick's own session notes where
 # its frames spend their time and which way they are shown (Shine's
@@ -141,7 +147,11 @@ BOOT_OPTIONS ?= quiet
 # stops when idle (and whose processor so sleeps deeper and longer),
 # with the apps that are read from it. Whether that is the cause is not
 # known.
+#
+# And each Saule program keeps a profile of where its time goes, which a
+# report collects (`saule.env.SAULE_PROFILE`, a file each in /tmp).
 STICK_OPTIONS ?= saule.env.SHINE_TRACE_FRAMES=1 saule.env.SHINE_TRACE_PRESENT=1 \
+	saule.env.SAULE_PROFILE=/tmp/saule-profile-%p.txt \
 	intel_idle.max_cstate=2 processor.max_cstate=2
 # The graphics driver packs the stick carries: every one that is built
 # (`make drivers DRIVERS=gen3`). The installer gives a machine the one its
@@ -185,6 +195,29 @@ SYSTEM := $(call cargo_out,system)/x86_64-unknown-linux-musl/release/saule-syste
 TASKS  := $(call cargo_out,system)/x86_64-unknown-linux-musl/release/saule-tasks
 # What Preview has a PDF's pages drawn by (pdf/).
 PDF    := $(call cargo_out,pdf)/x86_64-unknown-linux-musl/release/saule-pdf
+# The package manager (pkg/): Ubuntu's packages, installed on the data
+# disk. Its HTTPS takes a C compiler for the musl target, which the
+# host's gcc is.
+PKG    := $(call cargo_out,pkg)/x86_64-unknown-linux-musl/release/pkg
+# sudo (sudo/): a command as root after the person's password. Setuid, so
+# in the image itself: the disks are mounted without setuid.
+SUDO   := $(call cargo_out,sudo)/x86_64-unknown-linux-musl/release/sudo
+# The Wayland bridge (wayland/): Linux apps' windows as Saule windows.
+# Linked with the system's libxkbcommon, which the image has; built
+# against this machine's, through a link of its own name where only the
+# library (no -dev package) is installed.
+WAYLAND := $(call cargo_out,wayland)/release/saule-wayland
+# The command-line tools the system comes with (config/packages.list),
+# fetched by pkg into build/packages: the stick carries them, and the
+# first start installs them on the data disk.
+PACKAGES_LIST  := config/packages.list
+PACKAGES       := $(BUILD)/packages
+PACKAGES_STATE := $(BUILD)/pkg-state
+TOOLS_TREE := $(BUILD)/cli-tools
+# The settings a person's home starts with (scripts/mkskel.sh): this
+# dotfiles folder, laid out as zsh, nvim, tmux, starship and git, with the
+# terminal's font beside it.
+DOTFILES ?= $(HOME)/my-portable-config
 # Wi-Fi: wpa_supplicant and the radios' firmware, gathered by
 # scripts/fetch-wifi.sh into build/wifi. WIFI=0 leaves them out: 18 MB that
 # a machine with no radio, or one whose radio needs no firmware, has no use
@@ -250,7 +283,7 @@ ifeq ($(HOST_OS),Darwin)
   VNC_OPEN = open vnc://127.0.0.1:5901
 endif
 
-.PHONY: all kernel init session apps image-apps drivers initramfs test
+.PHONY: all kernel init session apps image-apps drivers initramfs test packages tools wayland
 .PHONY: installer usb-image usb run-usb run-disk
 .PHONY: run run-gui run-vnc run-netbook run-vesa
 .PHONY: menuconfig check-config clean distclean
@@ -304,8 +337,20 @@ $(TARBALL):
 	curl -fL --progress-bar -o $@.part $(KERNEL_URL)
 	mv $@.part $@
 
-$(KSRC)/Makefile: $(TARBALL)
+# The kernel's source as released, with what scripts/patches has for this
+# version applied: what each changes, and why, is at its top. Unpacked
+# afresh when a patch is added or changed, so each applies to the source
+# as it was released.
+KERNEL_PATCHES := $(sort $(wildcard scripts/patches/linux-$(KERNEL_VERSION)-*.patch))
+# Which patches the source was last unpacked with, rewritten only when that
+# changes: a patch taken away leaves no newer file to say so.
+KERNEL_PATCHED := $(BUILD)/kernel-patches
+$(shell mkdir -p $(BUILD); [ "$$(cat $(KERNEL_PATCHED) 2>/dev/null)" = "$(KERNEL_PATCHES)" ] || echo "$(KERNEL_PATCHES)" > $(KERNEL_PATCHED))
+
+$(KSRC)/Makefile: $(TARBALL) $(KERNEL_PATCHES) $(KERNEL_PATCHED)
+	rm -rf $(KSRC)
 	tar -C $(BUILD) -xf $<
+	for change in $(KERNEL_PATCHES); do patch -d $(KSRC) -p1 --quiet < $$change || exit 1; done
 	touch $@
 
 # Everything off, then config/kernel.config on top.
@@ -332,6 +377,9 @@ init:
 	cd init && cargo build --release
 	cd system && cargo build --release --target x86_64-unknown-linux-musl
 	cd pdf && cargo build --release --target x86_64-unknown-linux-musl
+	cd pkg && CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-linux-musl
+	cd sudo && cargo build --release --target x86_64-unknown-linux-musl
+	$(MAKE) wayland
 	$(if $(WIFI_DIR),scripts/fetch-wifi.sh $(WIFI_DIR))
 	$(if $(BLUETOOTH_DIR),scripts/fetch-bluetooth.sh $(BLUETOOTH_DIR))
 	scripts/fetch-graphics-firmware.sh $(GRAPHICS_FIRMWARE)
@@ -342,6 +390,10 @@ test:
 	cd install && cargo test
 	cd system && cargo test
 	cd pdf && cargo test
+	cd pkg && cargo test
+	cd sudo && cargo test
+	$(MAKE) wayland
+	cd wayland && RUSTFLAGS="-L $(CURDIR)/wayland/build-libs" cargo test --release
 	cd password && cargo test
 
 $(GEN_CPIO): $(KSRC)/Makefile
@@ -386,6 +438,7 @@ image-apps:
 		name=$$(sed -n 's/^name: *"\(.*\)".*/\1/p' $$app/saule.config); \
 		$(SAULE) build $$app -o $(IMAGE_APPS)/$${name:-$$(basename $$app)} --shared=$(RUNTIME) || exit 1; \
 	done
+	$(SAULE) build commands -o $(WMCTL) --shared=$(RUNTIME)
 
 initramfs: init session image-apps $(GEN_CPIO)
 	@test "$(DEBUG)" != 1 -o -n "$(BUSYBOX)" || { echo "DEBUG=1 needs busybox (apt install busybox-static) or BUSYBOX=/path"; exit 1; }
@@ -395,7 +448,7 @@ initramfs: init session image-apps $(GEN_CPIO)
 	APPS_DIR=$(if $(filter 1,$(ON_DISK)),,$(IMAGE_APPS)) SAULE_RUNTIME="$(SAULE)" \
 	NATIVE_LIBS="$(NATIVE_LIBS)" FONTS="$(FONTS)" FONTS_COMMON="$(FONTS_COMMON)" DRIVERS_DIR="$(DRIVERS_DIR)" \
 	FS_TOOLS="$(FS_TOOLS)" ZONEINFO="$(ZONEINFO)" \
-	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
+	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" SUDO="$(SUDO)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
 	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" PCI_IDS="$(PCI_IDS)" \
 	BLUETOOTH="$(BLUETOOTH_DIR)" INSTALL_TOOL="$(INSTALL_TOOL)" VERSION="$(SYSTEM_VERSION)" \
 	WALLPAPERS="$(wildcard $(WM)/wallpapers)" scripts/mkinitramfs.sh $(INITRAMFS)
@@ -431,6 +484,27 @@ installer:
 # and after it a small FAT partition with GRUB for UEFI, which a PC without
 # a BIOS starts from. install/src/layout.rs says where things are on the
 # disk; nothing here needs root.
+# The command-line tools, fetched again only when the list changed (pkg
+# takes away what the list no longer has).
+packages: init
+	@if [ ! -f $(PACKAGES)/index ] || [ $(PACKAGES_LIST) -nt $(PACKAGES)/index ]; then \
+		$(PKG) fetch $(PACKAGES) $$(grep -v '^#' $(PACKAGES_LIST)) --root $(PACKAGES_STATE); \
+	else echo "packages: $(PACKAGES) is up to date"; fi
+
+wayland:
+	mkdir -p wayland/build-libs
+	ln -sf "$$(ldconfig -p | awk '$$1 == "libxkbcommon.so.0" && /x86-64/ && !f { print $$NF; f = 1 }')" wayland/build-libs/libxkbcommon.so
+	cd wayland && RUSTFLAGS="-L $(CURDIR)/wayland/build-libs" cargo build --release
+
+# The tools unpacked (scripts/mktools.sh), as the stick carries them:
+# what it runs them from, and what the installer copies to the disk.
+# Unpacked again only when the packages changed.
+tools: packages
+	@stamp=$(TOOLS_TREE)/var/lib/pkg/installed; \
+	if [ ! -f $$stamp ] || [ $(PACKAGES)/index -nt $$stamp ] || [ scripts/mktools.sh -nt $$stamp ] || [ config/fonts.conf -nt $$stamp ]; then \
+		scripts/mktools.sh $(PKG) $(PACKAGES) $(TOOLS_TREE) && touch $$stamp; \
+	else echo "tools: $(TOOLS_TREE) is up to date"; fi
+
 usb-image: kernel installer $(GEN_CPIO)
 	rm -rf $(USB)
 	mkdir -p $(USB)/root/grub $(USB)/root/drivers
@@ -438,6 +512,13 @@ usb-image: kernel installer $(GEN_CPIO)
 	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps
 	cp $(IMAGE_APPS)/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps/
 	install -m 0755 $(PDF) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-pdf
+	install -m 0755 $(PKG) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/pkg
+	install -m 0755 $(WMCTL) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
+	install -m 0755 $(WAYLAND) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-wayland
+	install -m 0755 commands/apps/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps/
+	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
+	$(MAKE) tools
+	cp -al $(TOOLS_TREE) $(USB)/root/tools
 	cp $(BZIMAGE) $(USB)/root/vmlinuz
 	scripts/mkgrub.sh $(USB)/root/grub $(USB)/efi.img
 	STAGE=$(USB)/stage GEN_INIT_CPIO=$(GEN_CPIO) scripts/mkoverlay.sh $(USB)/root/installer.cpio.gz \
@@ -573,6 +654,8 @@ clean:
 	cd install && cargo clean
 	cd system && cargo clean
 	cd pdf && cargo clean
+	cd pkg && cargo clean
+	cd sudo && cargo clean
 
 distclean:
 	rm -rf $(BUILD)
@@ -580,4 +663,6 @@ distclean:
 	cd install && cargo clean
 	cd system && cargo clean
 	cd pdf && cargo clean
+	cd pkg && cargo clean
+	cd sudo && cargo clean
 endif

@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::log;
+use crate::standing;
+use std::os::unix::process::CommandExt;
 
 const SYSTEM: &str = "/sbin/saule-system";
 
@@ -24,7 +26,15 @@ pub fn start(account: &str, person: &str) {
     let account = account.to_string();
     let person = person.to_string();
     std::thread::spawn(move || loop {
-        let child = Command::new(SYSTEM)
+        let mut command = Command::new(SYSTEM);
+        // SAFETY: `Standing::apply` makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                standing::SERVICE.apply();
+                Ok(())
+            });
+        }
+        let child = command
             .arg(&account)
             .arg(&person)
             .stdin(Stdio::null())

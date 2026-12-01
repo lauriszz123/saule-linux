@@ -371,9 +371,16 @@ export class Installation
       self.step = words[2]
       self.reached = Math.max(self.reached, Installation.startOf(words[2]))
     elseif words[1] == "copied" and #words >= 2 then
-      -- Copying the system is the long part: from 10% of the bar to 80%.
+      -- Copying is the long part: the system, from 5% of the bar to 25%;
+      -- the command-line tools, 1.2 GB of them, from 28% to 94%.
       local percent = Numbers.whole(words[2]) ?? 0
-      local share = 0.10 + 0.70 * (percent as float) / 100.0
+      local start = 0.05
+      local span = 0.20
+      if self.step == "software" then
+        start = 0.28
+        span = 0.66
+      end
+      local share = start + span * (percent as float) / 100.0
       self.reached = Math.max(self.reached, share)
     elseif words[1] == "done" then
       self.finished = true
@@ -385,9 +392,10 @@ export class Installation
   static fn startOf(step: string) -> float
     return match step
       case "prepare" then 0.02
-      case "system" then 0.10
-      case "data" then 0.82
-      case "boot" then 0.94
+      case "system" then 0.05
+      case "data" then 0.25
+      case "software" then 0.28
+      case "boot" then 0.95
       case _ then 0.0
     end
   end
@@ -397,6 +405,7 @@ export class Installation
     return match self.step
       case "system" then "Copying Saule Linux…"
       case "data" then "Preparing storage…"
+      case "software" then "Copying command-line tools…"
       case "boot" then "Configuring startup…"
       case _ then "Preparing the disk…"
     end

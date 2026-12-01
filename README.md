@@ -77,6 +77,10 @@ gets used.
 1. **The kernel** (`config/kernel.config` on top of `allnoconfig`) unpacks the
    initramfs into RAM and runs `/init`.
 2. **`/init`** (`init/`, Rust, static musl binary) is PID 1:
+   - first moves the system out of rootfs, where the kernel unpacked it,
+     into a tmpfs of its own, and starts itself again there
+     (`init/src/rootfs.rs`): the kernel never lets `pivot_root` leave
+     rootfs, and a sandbox (WebKit's bubblewrap) is made with it;
    - mounts `/proc`, `/sys`, `/dev`, `/dev/pts` (pseudo-terminals, for a
      terminal app), `/run` and `/tmp`;
    - sets the hostname and prints `/etc/motd`;
@@ -132,7 +136,7 @@ Kernel command line options read by init:
 |---|---|---|
 | `saule.session=PATH` | `/bin/session` | the executable to run as the session |
 | `saule.user=NAME` | `display` | the account it runs as; `root` only when asked for |
-| `saule.on_exit=…` | `shell` if `/bin/sh` exists, else `poweroff` | `poweroff`, `reboot`, `restart` or `shell` |
+| `saule.on_exit=…` | `shell` on a debug image (`make DEBUG=1`), else `poweroff` | `poweroff`, `reboot`, `restart` or `shell` |
 | `saule.env.NAME=value` | | adds `NAME=value` to the session's otherwise clean environment, e.g. `saule.env.SHINE_TRACE_FRAMES=1` for its frame times on the console |
 
 How the session ends is a request init acts on, since the session runs as
@@ -231,6 +235,12 @@ with no pack is drawn for on the CPU, and a chip the kernel has no driver
 for at all (it has Intel's, and a virtual machine's) on the screen as GRUB
 left it: slower, and at the size the firmware chose, but there.
 
+A pack's libraries live in `/usr/lib/saule/gl`, not where the system looks
+for libraries: the command-line tools bring Ubuntu's Mesa under the same
+names, built with LLVM and without the pack's fixes for its chips. Init
+names the folder to every Saule program (`SHINE_GL_DIR`) and Shine opens
+the pack from there; programs from the tools keep Ubuntu's.
+
 A machine with two graphics chips (a laptop's own and an NVIDIA or AMD
 card beside it) is asked about the chip its screen is on first
 (`boot_vga`), and a chip whose pack was not built is passed over for the
@@ -244,7 +254,12 @@ whatever does not work, Mod+Shift+R (or Settings, under About) writes
 **a report** to the USB drive plugged in: every PCI and USB device with
 its ids and the driver that took it, what draws the screen, what the
 kernel said, and what the session and its apps printed, which init keeps
-in `/run/saule/session.log` (`system/src/report.rs`).
+in `/run/saule/session.log` (`system/src/report.rs`). For what is slow
+rather than broken, an installed system started with a file
+`/data/system/diagnose` there (`sudo touch /data/system/diagnose`, and
+start it again) has each Saule program note its slow frames and keep a
+profile of where its time went, as one started from the stick does; the
+report has both. `sudo rm` it to stop.
 
 Three packs are built so far: `gen3` (the netbook's GMA 3150), `intel`
 (every Intel chip from 2006's GMA X3000 to 2023's Meteor Lake) and `virtual`
@@ -407,6 +422,9 @@ What it does:
   (`b43-fwcutter`, as distributions' installers do), which makes that
   image one for its builder's machines and not for handing out. `B43=0`
   leaves it out.
+  The root is in memory, every file of it: half a minute after the
+  start, the firmware of each driver that found no device is deleted
+  (`init/src/firmware.rs`). Intel's radios' files alone are 11 MB.
 
 **The keys with pictures on them.** Volume up, down and mute, brightness
 up and down, sleep and the power button arrive as keys among the input
@@ -459,9 +477,12 @@ kept.
 
 A machine can lose power at any moment, so the disk is treated that way:
 
-- it is mounted synchronously: what is written is on the disk when the
-  write returns, so a setting changed a second before the power went is
-  kept. It holds little, written rarely, so the slower writes cost little;
+- it is ext4, with a journal committed every two seconds: a power cut
+  loses at most the last two seconds of writes, never the file system.
+  Not synchronous, as it once was: it holds the command-line tools and
+  what is built and fetched with them, thousands of small files, which
+  written one at a time took minutes. A disk without a journal (ext2)
+  is still mounted synchronously;
 - it is checked with `e2fsck` before it is mounted, and mended if need be;
 - caches stay in memory (`XDG_CACHE_HOME=/home/display/.cache`). A cache
   is rebuilt when it is missing, but a damaged one on the disk would be
@@ -502,6 +523,10 @@ init/                    PID 1 (Rust)
   src/account.rs         accounts from /etc/passwd, dropping root for the session
   src/person.rs          the person's account, named after them, and its home
   src/seat.rs            screen, input and sound devices to their groups, hotplug included
+  src/standing.rs        each program's share of processor and disk, who is ended first when memory runs out; each disk's request order
+  src/software.rs        the command-line tools on the data disk, laid over /usr; the system's own files they bring their own of, deleted from memory
+  src/swap.rs            swap: compressed in memory, and a file on the data disk
+  src/firmware.rs        firmware for chips the machine lacks, deleted from memory once the drivers have found theirs
   src/power.rs           poweroff / reboot and the signals for them
   src/cmdline.rs         saule.* kernel options
   src/log.rs             init's own messages
@@ -518,6 +543,15 @@ install/                 saule-install (Rust): lays out a disk, puts GRUB on
   src/image.rs           a stick's image, made on the build machine
 password/                how a password is kept (Rust): made by
                          saule-install, checked by saule-system
+pkg/                     pkg (Rust): Ubuntu's packages, fetched, checked
+                         and installed on the data disk
+sudo/                    sudo (Rust): a command as root, after the
+                         person's password
+commands/                wmctl and the Mac's commands around it (open,
+                         pbcopy, pbpaste, screencapture, say, caffeinate,
+                         diskutil)
+wayland/                 saule-wayland (Rust): Linux apps' windows as
+                         Saule windows (see "Linux apps")
 pdf/                     saule-pdf (Rust): a page of a PDF as a picture,
                          for Preview (hayro draws it)
 system/                  saule-system (Rust): what the session asks the
@@ -580,6 +614,35 @@ build/                   downloads, kernel source and output (not in git)
 disks/                   the emulated netbook's hard disk (not in git, and
                          not removed by `make clean` or `make distclean`)
 ```
+
+## Linux apps
+
+Apps made for Linux desktops (GTK, Qt: GNOME Web, foot, Firefox) draw
+through Wayland, which Saule Linux does not speak; `wayland/` does. It is
+a Wayland server whose every window is a window of the Saule display
+server: placed, decorated, focused and closed as a Saule app's is.
+
+- Settings › Linux Apps turns it on. The window manager asks init
+  (`linux-apps on`, see `init/src/launcher.rs`), which runs
+  `/bin/saule-wayland` as the person, starts it again if it fails, and
+  from then on gives every app `WAYLAND_DISPLAY` and the rest
+  (`BRIDGE_ENV`), so what is started from a terminal finds it.
+- Each toplevel's surfaces and popups are drawn into one frame the size
+  of its window geometry (`compose.rs`) and handed over as shared memory;
+  input comes back per window and goes to the surface under the pointer
+  or with the keyboard (`state.rs`). The keymap is the window manager's
+  layout, so apps type what the keyboard says. Apps are told they are
+  tiled and to leave their title bars to the window manager.
+- The clipboard is the display server's, both ways. A D-Bus session bus
+  runs beside it, which GTK and WebKit look for.
+- Settings lists the installed apps (their desktop entries) and opens
+  them, through the bridge's own service, `saule.wayland`.
+
+Apps are installed with pkg: `sudo pkg install epiphany-browser` (GNOME
+Web), `sudo pkg install foot`. Ubuntu's `firefox` package is only a
+snap's stub and does not work. What is not there yet: popups reaching
+past their window are cut off at its edge, and an app's own cursor
+pictures are shown as the arrow.
 
 ## Security
 

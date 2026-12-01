@@ -53,6 +53,11 @@ pub const MOUNT: &str = "/run/saule/disk";
 /// packages, once for all of them. Each program's `SAULE_HOME`.
 pub const SAULE_HOME: &str = "/usr/lib/saule";
 
+/// The graphics driver pack's own libraries (scripts/stage.sh, GL_DIR),
+/// apart from the command-line tools' Mesa: each Saule program's
+/// `SHINE_GL_DIR`, where Shine opens them.
+pub const GL_DIR: &str = "/usr/lib/saule/gl";
+
 const BIN: &str = "/bin";
 const APPS: &str = "/bin/apps";
 const RELEASE: &str = "/etc/saule-release";
@@ -183,6 +188,9 @@ fn watch(label: &'static str, version: String, mut attached: Option<Attached>) {
                     "apps: {} has gone, and the apps with it until it is back",
                     mounted.device.display()
                 ));
+                // And the tools the stick has, which a system started from
+                // it has under /usr: see `software::detach_medium`.
+                crate::software::detach_medium();
                 attached = None;
                 seen.clear();
             }
@@ -194,6 +202,9 @@ fn watch(label: &'static str, version: String, mut attached: Option<Attached>) {
             seen = now;
             quiet = 0;
             attached = attach_from(label, &version);
+            if attached.is_some() {
+                crate::software::attach_medium();
+            }
         }
     });
 }

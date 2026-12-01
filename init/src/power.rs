@@ -72,6 +72,7 @@ pub fn shutdown(request: Request) -> ! {
         libc::kill(-1, libc::SIGKILL);
     }
     // Every process gone, the data disk can be let go of cleanly.
+    crate::swap::stop();
     crate::storage::unmount();
     crate::disk::detach();
 

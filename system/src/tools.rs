@@ -1,0 +1,365 @@
+//! The command-line tools the system comes with (`config/packages.list`,
+//! in the image as /usr/share/saule/packages.list).
+//!
+//! A machine installed from a stick has them from it: what the stick left
+//! on the data disk (`var/cache/pkg/incoming`) is installed here, at the
+//! first start, in the background. One updated from before there were
+//! any, or since the list grew, gets what it is missing from Ubuntu's
+//! archive, once there is a network: tried a minute after the start, and
+//! while it fails again after ten minutes, then twenty, forty, and so on
+//! up to six hours ([`RETRY`], [`RETRY_MOST`]).
+//!
+//! pkg is work nobody waits for, and the most a netbook does: reading
+//! Ubuntu's index of packages takes it 150 MB and most of a minute of
+//! its processor, and unpacking a browser, minutes. So it runs last in
+//! line for the processor and the disk, and is the first program ended
+//! when memory runs out ([`background`]): the desktop and its apps never
+//! wait for it, and are never ended in its stead. Retried every ten
+//! minutes, a failing install kept the netbook's processor busy with the
+//! desktop doing nothing.
+//!
+//! How it goes, in `tools`, tabs between:
+//!
+//!   state   idle | installing | done | failed
+//!   done    COUNT  TOTAL          (installing: how far)
+//!   package NAME                  (installing: which)
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::files;
+
+const LIST: &str = "/usr/share/saule/packages.list";
+const INSTALLED: &str = "/data/system/var/lib/pkg/installed";
+const PKG: &str = "/bin/pkg";
+/// Where the installer leaves the packages a stick carries.
+const INCOMING: &str = "/data/system/var/cache/pkg/incoming";
+
+/// How long after a failed install the next is tried, the first time;
+/// twice as long each time after, up to [`RETRY_MOST`].
+const RETRY: Duration = Duration::from_secs(600);
+const RETRY_MOST: Duration = Duration::from_secs(6 * 3600);
+
+pub fn start() {
+    if !Path::new("/data/system").is_dir() || !Path::new(PKG).exists() || !Path::new(LIST).exists()
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut first = true;
+        let mut wait = RETRY;
+        let mut failed = || {
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(RETRY_MOST);
+        };
+        loop {
+            // What the stick left first, for as long as it is there: no
+            // network is needed for it.
+            let incoming = Path::new(INCOMING);
+            if incoming.join("index").is_file() {
+                let total = fs::read_to_string(incoming.join("index"))
+                    .map(|t| t.lines().count())
+                    .unwrap_or(0);
+                say("installing", 0, total, "");
+                let mut pkg = background(PKG);
+                pkg.args(["install", "--from"])
+                    .arg(incoming)
+                    .args(["--all", "-y"]);
+                if !run(pkg) {
+                    say("failed", 0, total, "");
+                    failed();
+                    continue;
+                }
+                let _ = fs::remove_dir_all(incoming);
+            } else if first {
+                // The network, which the rest comes over, is a moment
+                // behind the start.
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            first = false;
+            let missing = missing(&fs::read_to_string(LIST).unwrap_or_default(), &installed());
+            if missing.is_empty() {
+                say("done", 0, 0, "");
+                settled();
+                return;
+            }
+            if install(&missing) {
+                say("done", missing.len(), missing.len(), "");
+                settled();
+                return;
+            }
+            say("failed", 0, missing.len(), "");
+            failed();
+        }
+    });
+}
+
+/// Once the tools are in: the certificates they trust, the language their
+/// messages are in, made when it is not (`localedef`, which init would do
+/// at the next start), and the index of their manuals.
+fn settled() {
+    certificates();
+    font_rules();
+    let localedef = Path::new("/usr/bin/localedef");
+    if localedef.exists()
+        && !Path::new("/usr/lib/locale/locale-archive").exists()
+        && Path::new("/usr/share/i18n/locales/en_US").exists()
+    {
+        let _ = background("/usr/bin/localedef")
+            .args(["-i", "en_US", "-f", "UTF-8", "en_US.UTF-8"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    index_manuals();
+}
+
+/// Which fonts Linux apps' generic families are (sans-serif, serif,
+/// monospace), and Shine's quick-start fonts kept out of their choosing:
+/// the image's `config/fonts.conf`, put among fontconfig's rules where it
+/// is not there or is older (the stick's tools have it already; those
+/// fetched over the network do not).
+const FONT_RULES: &str = "/usr/share/saule/fonts.conf";
+const FONT_RULES_AT: &str = "/data/system/etc/fonts/conf.d/10-saule.conf";
+
+fn font_rules() {
+    let Ok(wanted) = fs::read(FONT_RULES) else {
+        return;
+    };
+    let at = Path::new(FONT_RULES_AT);
+    if !at.parent().is_some_and(Path::is_dir) || fs::read(at).is_ok_and(|now| now == wanted) {
+        return;
+    }
+    let _ = fs::write(at, wanted);
+}
+
+/// Where the certificates every HTTPS connection is checked against are
+/// gathered (curl, git, Python, …), and where they come from.
+const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const AUTHORITIES: &str = "/usr/share/ca-certificates";
+
+/// The certificates the tools trust, gathered where they look for them:
+/// what ca-certificates' own script does when Ubuntu installs it, which
+/// pkg does not run. Every authority the package has is named in
+/// /etc/ca-certificates.conf, and `update-ca-certificates` gathers them;
+/// without it, they are put together in the bundle directly.
+fn certificates() {
+    if Path::new(BUNDLE).exists() || !Path::new(AUTHORITIES).is_dir() {
+        return;
+    }
+    let mut names = Vec::new();
+    collect_certificates(Path::new(AUTHORITIES), Path::new(""), &mut names);
+    names.sort();
+    if names.is_empty() {
+        return;
+    }
+    let conf = Path::new("/data/system/etc/ca-certificates.conf");
+    let _ = fs::write(
+        conf,
+        names.iter().map(|n| format!("{n}\n")).collect::<String>(),
+    );
+    if fs::symlink_metadata("/etc/ca-certificates.conf").is_err() {
+        let _ = std::os::unix::fs::symlink(conf, "/etc/ca-certificates.conf");
+    }
+    let _ = fs::create_dir_all("/data/system/etc/ssl/certs");
+    // Mounted, as init puts folders in /etc, so that a sandbox taking
+    // /etc/ssl into itself takes the certificates and not a link to the
+    // data disk, which it does not have.
+    if fs::symlink_metadata("/etc/ssl").is_err() && !bind_folder("/data/system/etc/ssl", "/etc/ssl")
+    {
+        let _ = std::os::unix::fs::symlink("/data/system/etc/ssl", "/etc/ssl");
+    }
+    let _ = Command::new("/usr/sbin/update-ca-certificates")
+        .arg("--fresh")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !Path::new(BUNDLE).exists() {
+        let bundle: String = names
+            .iter()
+            .filter_map(|name| fs::read_to_string(Path::new(AUTHORITIES).join(name)).ok())
+            .map(|pem| if pem.ends_with('\n') { pem } else { pem + "\n" })
+            .collect();
+        let _ = fs::write(BUNDLE, bundle);
+    }
+}
+
+/// The folder `from` mounted at `at`, made for it: false where it could
+/// not be, and nothing is left there.
+fn bind_folder(from: &str, at: &str) -> bool {
+    if fs::create_dir(at).is_err() {
+        return false;
+    }
+    let (Ok(source), Ok(target)) = (std::ffi::CString::new(from), std::ffi::CString::new(at))
+    else {
+        let _ = fs::remove_dir(at);
+        return false;
+    };
+    // SAFETY: NUL-terminated paths that outlive the call.
+    let bound = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        ) == 0
+    };
+    if !bound {
+        let _ = fs::remove_dir(at);
+    }
+    bound
+}
+
+/// The `.crt` files under `folder`, named from `AUTHORITIES` down.
+fn collect_certificates(folder: &Path, named: &Path, into: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = named.join(entry.file_name());
+        let path = entry.path();
+        if path.is_dir() {
+            collect_certificates(&path, &name, into);
+        } else if path.extension().is_some_and(|e| e == "crt") {
+            into.push(name.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// The index `apropos` and `man -k` search, made once when there is none
+/// (it takes the netbook a few minutes, so not while anything waits).
+fn index_manuals() {
+    let mandb = Path::new("/usr/bin/mandb");
+    if !mandb.exists() || Path::new("/var/cache/man/index.db").exists() {
+        return;
+    }
+    let _ = background("/usr/bin/mandb")
+        .arg("-q")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The packages the list names that are not installed.
+fn missing(list: &str, installed: &HashSet<String>) -> Vec<String> {
+    list.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(|line| line.split_whitespace())
+        .filter(|name| !installed.contains(*name))
+        .map(String::from)
+        .collect()
+}
+
+fn installed() -> HashSet<String> {
+    fs::read_to_string(INSTALLED)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .map(String::from)
+        .collect()
+}
+
+/// `pkg update`, then `pkg install` of them, as it goes in `tools`.
+fn install(names: &[String]) -> bool {
+    say("installing", 0, 0, "");
+    let updated = background(PKG)
+        .arg("update")
+        .stdout(Stdio::null())
+        .status();
+    if !updated.is_ok_and(|s| s.success()) {
+        return false;
+    }
+    let mut pkg = background(PKG);
+    pkg.args(["install", "-y"]).args(names);
+    run(pkg)
+}
+
+/// `program`, to be run behind everything else: nice 19, the disk only
+/// when nobody else is reading or writing, and ended first when memory
+/// runs out. Set in the child before it starts, so that what it starts
+/// (dpkg's scripts, a decompressor) is too.
+fn background(program: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(program);
+    // SAFETY: only async-signal-safe calls between fork and exec, on a
+    // NUL-terminated path and a buffer that lives across the write.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE << 13).
+            libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                let score = b"800";
+                libc::write(fd, score.as_ptr().cast(), score.len());
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+/// Run pkg, telling in `tools` how far it is.
+fn run(mut pkg: Command) -> bool {
+    let Ok(mut child) = pkg.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some((count, total, name)) = progress(&line) {
+                say("installing", count, total, &name);
+            }
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// pkg's `(3/40) git 1:2.51.0-1`: how far, of how many, and which.
+fn progress(line: &str) -> Option<(usize, usize, String)> {
+    let rest = line.strip_prefix('(')?;
+    let (counts, rest) = rest.split_once(") ")?;
+    let (count, total) = counts.split_once('/')?;
+    let name = rest.split_whitespace().next()?.to_string();
+    Some((count.parse().ok()?, total.parse().ok()?, name))
+}
+
+fn say(state: &str, count: usize, total: usize, name: &str) {
+    files::say(
+        "tools",
+        &[
+            format!("state\t{state}"),
+            format!("done\t{count}\t{total}"),
+            format!("package\t{name}"),
+        ],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_list_has_and_is_not_installed_is_missing() {
+        let list = "# shells\nbash zsh\n\n# editors\nneovim  nano\n";
+        let has: HashSet<String> = ["zsh".to_string(), "nano".to_string()].into();
+        assert_eq!(missing(list, &has), ["bash", "neovim"]);
+    }
+
+    #[test]
+    fn pkg_s_progress_is_read() {
+        assert_eq!(
+            progress("(3/40) git 1:2.51.0-1"),
+            Some((3, 40, "git".into()))
+        );
+        assert_eq!(progress("To install: 40 packages"), None);
+    }
+}

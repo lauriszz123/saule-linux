@@ -1,0 +1,148 @@
+//! Keys, as the display server names them (Shine's names, `keyboard.rs`'s
+//! `KEY_TABLE`, and the spelled-out ones it also reads: where the key is
+//! on a US keyboard, whatever the layout), as Linux numbers them: what a
+//! Wayland app is sent, and reads through the keymap it was given, so
+//! that it types what the person's layout says.
+
+/// The Linux key code (`linux/input-event-codes.h`) of the key Shine
+/// calls `name`.
+pub fn code(name: &str) -> Option<u32> {
+    Some(match name {
+        "a" => 30,
+        "b" => 48,
+        "c" => 46,
+        "d" => 32,
+        "e" => 18,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "i" => 23,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "m" => 50,
+        "n" => 49,
+        "o" => 24,
+        "p" => 25,
+        "q" => 16,
+        "r" => 19,
+        "s" => 31,
+        "t" => 20,
+        "u" => 22,
+        "v" => 47,
+        "w" => 17,
+        "x" => 45,
+        "y" => 21,
+        "z" => 44,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "space" => 57,
+        "enter" | "return" => 28,
+        "esc" | "escape" => 1,
+        "backspace" => 14,
+        "tab" => 15,
+        "del" | "delete" => 111,
+        "insert" => 110,
+        "home" => 102,
+        "end" => 107,
+        "pageup" => 104,
+        "pagedown" => 109,
+        "pause" => 119,
+        "menu" => 127,
+        "capslock" => 58,
+        "numlock" => 69,
+        "scrolllock" => 70,
+        "left" => 105,
+        "right" => 106,
+        "up" => 103,
+        "down" => 108,
+        "lshift" => 42,
+        "rshift" => 54,
+        "lctrl" => 29,
+        "rctrl" => 97,
+        "lalt" => 56,
+        "ralt" => 100,
+        "lwin" | "lgui" => 125,
+        "rwin" | "rgui" => 126,
+        "quote" | "'" => 40,
+        "grave" | "`" => 41,
+        "backslash" | "\\" => 43,
+        "comma" | "," => 51,
+        "equals" | "=" => 13,
+        "leftbracket" | "[" => 26,
+        "minus" | "-" => 12,
+        "period" | "." => 52,
+        "rightbracket" | "]" => 27,
+        "semicolon" | ";" => 39,
+        "slash" | "/" => 53,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        "f13" => 183,
+        "f14" => 184,
+        "f15" => 185,
+        "kp0" => 82,
+        "kp1" => 79,
+        "kp2" => 80,
+        "kp3" => 81,
+        "kp4" => 75,
+        "kp5" => 76,
+        "kp6" => 77,
+        "kp7" => 71,
+        "kp8" => 72,
+        "kp9" => 73,
+        "kp." => 83,
+        "kp/" => 98,
+        "kp*" => 55,
+        "kp-" => 74,
+        "kp+" => 78,
+        "kpenter" => 96,
+        _ => return None,
+    })
+}
+
+/// Mouse buttons as the display server numbers them (1 left, 2 right, 3
+/// middle), as Linux does (`BTN_LEFT`, …).
+pub fn button(button: i64) -> Option<u32> {
+    match button {
+        1 => Some(0x110),
+        2 => Some(0x111),
+        3 => Some(0x112),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_digits_and_modifiers_have_their_linux_codes() {
+        assert_eq!(code("a"), Some(30));
+        assert_eq!(code("0"), Some(11));
+        assert_eq!(code("lctrl"), Some(29));
+        assert_eq!(code("kpenter"), Some(96));
+        assert_eq!(code("return"), Some(28));
+        assert_eq!(code("/"), Some(53));
+        assert_eq!(code("\\"), Some(43));
+        assert_eq!(code("nothing"), None);
+        assert_eq!(button(2), Some(0x111));
+    }
+}

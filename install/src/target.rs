@@ -133,6 +133,11 @@ pub fn install(request: &Request) -> io::Result<()> {
     target.unmount()?;
 
     say("step data");
+    // Where the command-line tools are left, after: the data disk made
+    // now, or the one kept.
+    let tools_device = data_device.clone().or_else(|| {
+        disks::labelled_partition(&disk, DATA_LABEL).map(|(number, _)| partition_device(&disk, number))
+    });
     match data_device {
         Some(data_device) => {
             sys::format(&data_device, None, DATA_LABEL, Format::Data)?;
@@ -149,6 +154,9 @@ pub fn install(request: &Request) -> io::Result<()> {
         }
         None => {}
     }
+    if let Some(device) = tools_device {
+        bring_tools(&device, medium)?;
+    }
 
     say("step boot");
     copy_efi(&mut whole, &disk, &layout, request)?;
@@ -162,6 +170,139 @@ pub fn install(request: &Request) -> io::Result<()> {
 
     say("done");
     Ok(())
+}
+
+/// The command-line tools the stick carries, unpacked (`tools/`, made by
+/// scripts/mktools.sh), copied onto the data disk where the installed
+/// system keeps what is installed (init's `software.rs`): there at the
+/// first start, not unpacked then. Every file root's; links as links. A
+/// stick without them leaves nothing.
+fn bring_tools(data_device: &Path, medium: &Path) -> io::Result<()> {
+    let from = medium.join("tools");
+    if !from.join("usr").is_dir() {
+        return Ok(());
+    }
+    say("step software");
+    let total = tree_bytes(&from, &mut std::collections::HashSet::new()).max(1);
+    let data = Mounted::new(data_device, Path::new(TARGET_AT), false)?;
+    let into = data.path().join("system");
+    fs::create_dir_all(&into)?;
+    let mut progress = Progress {
+        copied: 0,
+        said: 0,
+        total,
+        buffer: vec![0u8; 1 << 20],
+        linked: std::collections::HashMap::new(),
+    };
+    copy_tree(&from, &into, &mut progress)?;
+    data.unmount()
+}
+
+struct Progress {
+    copied: u64,
+    said: u64,
+    total: u64,
+    buffer: Vec<u8>,
+    /// A file under several names (hard links: Ubuntu's coreutils is one
+    /// program under a hundred), by its device and number: where it was
+    /// first copied to, which its other names are linked to.
+    linked: std::collections::HashMap<(u64, u64), PathBuf>,
+}
+
+/// The bytes of the files under `folder`, a file under several names
+/// once.
+fn tree_bytes(folder: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    let mut bytes = 0;
+    for entry in entries.flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => bytes += tree_bytes(&entry.path(), seen),
+            Ok(kind) if kind.is_file() => {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.nlink() < 2 || seen.insert((meta.dev(), meta.ino())) {
+                        bytes += meta.len();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+/// Everything under `from` into `into`, over what is there (a disk kept
+/// from before has the tools of then), as root's.
+fn copy_tree(from: &Path, into: &Path, progress: &mut Progress) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for entry in fs::read_dir(from)?.flatten() {
+        let source = entry.path();
+        let target = into.join(entry.file_name());
+        let kind = entry.file_type()?;
+        let there = fs::symlink_metadata(&target).ok();
+        if kind.is_dir() {
+            if there.as_ref().is_some_and(|meta| !meta.is_dir()) {
+                fs::remove_file(&target)?;
+            }
+            fs::create_dir_all(&target)?;
+            own(&target);
+            copy_tree(&source, &target, progress)?;
+            continue;
+        }
+        // A file or a link where a file or a link was: that one goes, so
+        // nothing is written through an old link. A folder stays.
+        match there {
+            Some(meta) if meta.is_dir() => continue,
+            Some(_) => fs::remove_file(&target)?,
+            None => {}
+        }
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
+            own(&target);
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let mode = meta.permissions().mode() & 0o777;
+        if meta.nlink() > 1 {
+            let key = (meta.dev(), meta.ino());
+            if let Some(first) = progress.linked.get(&key) {
+                fs::hard_link(first, &target)?;
+                continue;
+            }
+            progress.linked.insert(key, target.clone());
+        }
+        let mut input = File::open(&source)?;
+        let mut output = File::create(&target)?;
+        loop {
+            let count = input.read(&mut progress.buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&progress.buffer[..count])?;
+            progress.copied += count as u64;
+            if progress.copied - progress.said >= 4 << 20 {
+                progress.said = progress.copied;
+                say(&format!("copied {}", progress.copied * 100 / progress.total));
+            }
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+        own(&target);
+    }
+    Ok(())
+}
+
+/// Make `path` root's, a link itself and not what it points at.
+fn own(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: a NUL-terminated path that outlives the call.
+        unsafe { libc::lchown(name.as_ptr(), 0, 0) };
+    }
 }
 
 /// Mount the stick's file system: the partition labelled as one.
@@ -179,8 +320,12 @@ fn mount_medium() -> io::Result<Mounted> {
 
 /// How long the stick may take to show up after the kernel has started:
 /// the BIOS read the system off it, but Linux finds USB drives seconds
-/// into its own start.
-const STICK_APPEARS: Duration = Duration::from_secs(8);
+/// into its own start, and a slow stick many seconds in (the HP Mini's
+/// took 13.7 once, when it was asked the old way, and the graphics driver
+/// pack was given up on at 8: the whole session drew on the processor).
+/// It is there, since the machine started from it, so this is waited out
+/// only when it was pulled out.
+const STICK_APPEARS: Duration = Duration::from_secs(25);
 
 /// Unpack the graphics driver pack this machine's chip needs over the
 /// running system, from the stick it started from: what GRUB does for an
@@ -465,6 +610,35 @@ fn overlay(pack: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tools_are_copied_with_their_links_and_never_through_an_old_one() {
+        let base = std::env::temp_dir().join(format!("saule-tools-{}", std::process::id()));
+        let (from, into, outside) = (base.join("tools"), base.join("system"), base.join("outside"));
+        std::fs::create_dir_all(from.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(into.join("usr/bin")).unwrap();
+        std::fs::write(from.join("usr/bin/zsh"), b"a shell").unwrap();
+        std::os::unix::fs::symlink("zsh", from.join("usr/bin/rzsh")).unwrap();
+        std::fs::write(&outside, b"mine").unwrap();
+        std::os::unix::fs::symlink(&outside, into.join("usr/bin/zsh")).unwrap();
+        std::fs::hard_link(from.join("usr/bin/zsh"), from.join("usr/bin/zsh5")).unwrap();
+        let mut progress = super::Progress {
+            copied: 0,
+            said: 0,
+            total: 1,
+            buffer: vec![0; 64],
+            linked: std::collections::HashMap::new(),
+        };
+        super::copy_tree(&from, &into, &mut progress).unwrap();
+        assert_eq!(std::fs::read(into.join("usr/bin/zsh")).unwrap(), b"a shell");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"mine");
+        assert_eq!(std::fs::read_link(into.join("usr/bin/rzsh")).unwrap(), std::path::Path::new("zsh"));
+        assert_eq!(super::tree_bytes(&from, &mut std::collections::HashSet::new()), 7);
+        use std::os::unix::fs::MetadataExt;
+        let ino = |p: &str| std::fs::metadata(into.join(p)).unwrap().ino();
+        assert_eq!(ino("usr/bin/zsh"), ino("usr/bin/zsh5"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
 
     fn folder(name: &str) -> PathBuf {

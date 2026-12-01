@@ -16,6 +16,11 @@
 //!   launch  ID  PROGRAM  [a:ARGUMENT]…  [e:NAME=VALUE]…
 //!   kill    PID                 end an app started here, at once
 //!   forget  ID                  an app that ended has been seen to
+//!   linux-apps  on|off  [e:NAME=VALUE]…
+//!                               the bridge Linux apps' windows come
+//!                               through ([`BRIDGE`]) run, or not
+//!   linux-app   ID              the Linux app whose desktop entry is
+//!                               ID opened, by the bridge (Spotlight)
 //!
 //! `ID` is the asker's own number for the app, by which it finds it in the
 //! answer: [`FOLDER`]`/apps`, a line for each app asked for and not yet
@@ -49,6 +54,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::account::{self, Account, Switch};
+use crate::standing::{self, Standing};
 use crate::{disk, log, person, storage, system};
 
 pub const FOLDER: &str = "/run/saule/launcher";
@@ -56,6 +62,65 @@ pub const FOLDER: &str = "/run/saule/launcher";
 pub const SERVICES: &str = "/run/saule/services";
 /// The apps that are installed: the only programs started.
 const APPS: &str = "/bin/apps";
+
+/// The Wayland bridge (saule-linux's `wayland/`): Linux apps' windows as
+/// the display server's. Run as the person while Settings has Linux apps
+/// on, started again if it fails (not when it keeps failing); and while it
+/// runs, every app is told where it is, so that what is started from a
+/// terminal finds it.
+const BRIDGE: &str = "/bin/saule-wayland";
+
+/// What an app is told while the bridge runs.
+const BRIDGE_ENV: [(&str, &str); 8] = [
+    ("WAYLAND_DISPLAY", "wayland-0"),
+    ("XDG_SESSION_TYPE", "wayland"),
+    ("GDK_BACKEND", "wayland"),
+    ("QT_QPA_PLATFORM", "wayland"),
+    ("MOZ_ENABLE_WAYLAND", "1"),
+    ("SDL_VIDEODRIVER", "wayland"),
+    ("NO_AT_BRIDGE", "1"),
+    ("GTK_A11Y", "none"),
+];
+
+/// Where the bridge says whether Linux apps draw on the graphics chip or
+/// the processor (`wayland/src/gpu.rs`), in the person's runtime folder:
+/// `NAME=VALUE` lines, of these names only.
+const BRIDGE_DRAWING: &str = "saule-wayland.env";
+const DRAWING_NAMES: [&str; 3] = [
+    "GSK_RENDERER",
+    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+    "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+];
+
+/// What the bridge said apps are to be told about drawing, from `text`:
+/// the names it may set, each once.
+fn drawing(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines().take(DRAWING_NAMES.len()) {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let plain = value.len() <= 16 && value.chars().all(|c| c.is_ascii_alphanumeric());
+        if DRAWING_NAMES.contains(&name) && plain && !out.iter().any(|(n, _)| n == name) {
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
+/// A bridge that ended sooner than this after it started failed: three
+/// of those in a row, and it is not started again.
+const BRIDGE_QUICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+struct Bridge {
+    wanted: bool,
+    pid: Option<libc::pid_t>,
+    started: Option<std::time::Instant>,
+    quick_fails: u32,
+    /// What it was asked to be started with (`e:` fields).
+    rest: Vec<String>,
+}
 
 /// The longest request read. A file's path and a few settings fit in far
 /// less.
@@ -86,6 +151,7 @@ struct State {
     output: Option<fs::File>,
     /// The session's group, which may look in the person's Pictures.
     session_gid: Option<libc::gid_t>,
+    bridge: Bridge,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -112,6 +178,7 @@ pub fn start(person: &str, env: &[(String, String)]) {
             apps: Vec::new(),
             output: None,
             session_gid: None,
+            bridge: Bridge::default(),
         });
     }
     say();
@@ -170,6 +237,10 @@ pub fn session_ended() {
             .map(|app| app.pid)
             .collect();
         state.apps.clear();
+        // And the bridge, which the next session asks for again.
+        let mut running: Vec<libc::pid_t> = running;
+        running.extend(state.bridge.pid.take());
+        state.bridge.wanted = false;
         running
     })
     .unwrap_or_default();
@@ -186,6 +257,9 @@ pub fn session_ended() {
 /// Init's main loop reaped process `pid`, which ended with `status` (as
 /// `waitpid` gives it). Most are not apps: those are ignored.
 pub fn reaped(pid: libc::pid_t, status: libc::c_int) {
+    if bridge_ended(pid) {
+        return;
+    }
     let code = ended_with(status);
     let ours = with(|state| {
         let app = state
@@ -424,7 +498,113 @@ fn act(request: &str) {
             });
             say();
         }
+        ("linux-app", Some(id)) => {
+            // A desktop entry's name, and nothing else: the bridge looks
+            // it up among the apps there are, as the person.
+            let plain = !id.is_empty()
+                && id.len() <= 128
+                && !id.starts_with(['.', '-'])
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            let running = with(|state| state.bridge.pid.is_some()) == Some(true);
+            if !plain || !running {
+                log::warn("Linux apps: an app asked for while the bridge is not running, or by no plain name");
+                return;
+            }
+            let rest = [String::from("a:--open"), format!("a:{id}")];
+            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+                log::warn(&format!("Linux apps: {id} not opened: {reason}"));
+            }
+        }
+        ("linux-apps", Some(on)) => {
+            let rest: Vec<String> = fields.iter().skip(2).cloned().collect();
+            let on = on == "on";
+            let stop = with(|state| {
+                state.bridge.wanted = on;
+                state.bridge.rest = rest;
+                state.bridge.quick_fails = 0;
+                if on {
+                    None
+                } else {
+                    state.bridge.pid.take()
+                }
+            })
+            .flatten();
+            if let Some(pid) = stop {
+                // SAFETY: a signal to a child init has not reaped yet.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                log::info("Linux apps: the bridge is stopped");
+            }
+            if on {
+                start_bridge();
+            }
+        }
         _ => log::warn("an unknown request to start an app"),
+    }
+}
+
+/// Start the bridge, if it is wanted and not running.
+fn start_bridge() {
+    let Some(rest) = with(|state| {
+        (state.bridge.wanted && state.bridge.pid.is_none()).then(|| state.bridge.rest.clone())
+    })
+    .flatten() else {
+        return;
+    };
+    if !Path::new(BRIDGE).exists() {
+        log::warn("Linux apps: there is no bridge on this system");
+        return;
+    }
+    match spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+        Ok(pid) => {
+            log::info(&format!("Linux apps: the bridge started as process {pid}"));
+            // Settings finds it among the session's services: a link there
+            // to the socket it makes in the person's own folder.
+            if let Some(Some(person)) = with(|state| Account::find(&state.person)) {
+                let link = Path::new(SERVICES).join("saule.wayland");
+                let _ = fs::remove_file(&link);
+                let _ = std::os::unix::fs::symlink(
+                    person.runtime_dir().join("saule-wayland.sock"),
+                    &link,
+                );
+            }
+            with(|state| {
+                state.bridge.pid = Some(pid);
+                state.bridge.started = Some(std::time::Instant::now());
+            });
+        }
+        Err(reason) => log::warn(&format!("Linux apps: the bridge did not start: {reason}")),
+    }
+}
+
+/// Whether `pid` was the bridge; if it was, and is still wanted, it is
+/// started again, unless it keeps failing.
+fn bridge_ended(pid: libc::pid_t) -> bool {
+    let again = with(|state| {
+        let bridge = &mut state.bridge;
+        if bridge.pid != Some(pid) {
+            return None;
+        }
+        bridge.pid = None;
+        let quick = bridge.started.is_some_and(|at| at.elapsed() < BRIDGE_QUICK);
+        bridge.quick_fails = if quick { bridge.quick_fails + 1 } else { 0 };
+        Some(bridge.wanted && bridge.quick_fails < 3)
+    })
+    .flatten();
+    match again {
+        None => false,
+        Some(true) => {
+            log::warn("Linux apps: the bridge ended; starting it again");
+            start_bridge();
+            true
+        }
+        Some(false) => {
+            log::warn("Linux apps: the bridge keeps ending; it is not started again");
+            true
+        }
     }
 }
 
@@ -441,7 +621,11 @@ fn installed(asked: &str, apps: &Path) -> Option<PathBuf> {
 fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
     let program = installed(asked, Path::new(APPS))
         .ok_or_else(|| format!("{asked} is not an installed app"))?;
+    spawn(&program, rest, standing::APP)
+}
 
+/// Start `program` as the person (an app, or the bridge), at `standing`.
+fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pid_t, String> {
     let (person, env, output, session_gid) = with(|state| {
         let output = state.output.as_ref().and_then(|file| file.try_clone().ok());
         (
@@ -455,17 +639,23 @@ fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
     let person = person.ok_or("the person has no account")?;
     person.prepare().map_err(|error| error.to_string())?;
     let home = person::home_of(&person, session_gid);
+    // Started from the stick, the home is in memory, made just now: the
+    // settings it starts with, as an installed system's has at its start.
+    if !crate::storage::mounted() {
+        crate::software::seed_home_once(&person, &home);
+    }
     // Before its first instruction: the sockets it will connect to.
     open_services();
 
-    let mut command = Command::new(&program);
+    let mut command = Command::new(program);
     command
         .current_dir(&home)
         .env_clear()
-        .env("PATH", "/bin:/usr/bin")
+        .env("PATH", "/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin")
         .env("HOME", &home)
         .env("USER", &person.name)
         .env("LOGNAME", &person.name)
+        .env("SHELL", crate::software::shell())
         .env("TERM", "linux")
         .env("LANG", "C.UTF-8")
         .env("XDG_RUNTIME_DIR", person.runtime_dir())
@@ -473,6 +663,9 @@ fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
         .stdin(Stdio::null());
     if Path::new(disk::SAULE_HOME).is_dir() {
         command.env("SAULE_HOME", disk::SAULE_HOME);
+    }
+    if Path::new(disk::GL_DIR).is_dir() {
+        command.env("SHINE_GL_DIR", disk::GL_DIR);
     }
     if storage::mounted() {
         command.env("SAULE_DATA", storage::MOUNT);
@@ -484,6 +677,21 @@ fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
     // `session::command_for`.
     if home != person.home && person.home.is_dir() {
         command.env("XDG_CACHE_HOME", person.home.join(".cache"));
+    }
+    // The bridge running: where Linux apps' windows go, for what is
+    // started from this app (a terminal's shell, its commands).
+    if with(|state| state.bridge.pid.is_some()) == Some(true) {
+        command.envs(BRIDGE_ENV);
+        // On the chip or the processor, as the bridge decided for this
+        // computer.
+        let said =
+            fs::read_to_string(person.runtime_dir().join(BRIDGE_DRAWING)).unwrap_or_default();
+        command.envs(drawing(&said));
+        // And its session bus (`wayland/src/main.rs`).
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", person.runtime_dir().join("bus").display()),
+        );
     }
     command.envs(env.iter().map(|(name, value)| (name, value)));
     for field in rest {
@@ -509,7 +717,7 @@ fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
         }
     }
 
-    let switch = Switch::new(&person);
+    let switch = Switch::for_person(&person, standing);
     // SAFETY: only async-signal-safe calls, on what was made before the
     // fork.
     unsafe {
@@ -560,6 +768,24 @@ fn say() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_drawing_names_the_bridge_may_set_are_taken() {
+        let said = "GSK_RENDERER=cairo\nLD_PRELOAD=/tmp/x.so\nWEBKIT_SKIA_ENABLE_CPU_RENDERING=1\nGSK_RENDERER=gl";
+        let got = super::drawing(said);
+        assert_eq!(
+            got,
+            vec![
+                ("GSK_RENDERER".to_string(), "cairo".to_string()),
+                (
+                    "WEBKIT_SKIA_ENABLE_CPU_RENDERING".to_string(),
+                    "1".to_string()
+                )
+            ]
+        );
+        assert!(super::drawing("").is_empty());
+        assert!(super::drawing("GSK_RENDERER=a b").is_empty());
+    }
+
     use super::*;
 
     #[test]

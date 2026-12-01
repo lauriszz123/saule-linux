@@ -1,0 +1,22 @@
+[package]
+name = "saule-wayland"
+version = "0.1.0"
+edition = "2021"
+description = "Linux apps' windows on Saule Linux: a Wayland server whose windows are Saule windows"
+
+[[bin]]
+name = "saule-wayland"
+path = "src/main.rs"
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend"] }
+saule-ipc = { path = "../../saule/crates/saule-ipc" }
+libc = "0.2"
+# The icons Linux apps ship with, rendered for the window manager (icons.rs);
+# SVG without its text, which app icons do not have.
+resvg = { version = "0.45", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

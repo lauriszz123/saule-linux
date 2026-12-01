@@ -1,0 +1,60 @@
+#!/bin/sh
+# diskutil list | info DEVICE | mount DEVICE | unmount DEVICE | eject DEVICE
+#        | eraseVolume FORMAT NAME DEVICE
+# The disks, as on a Mac, from what the system says there is (the same
+# as Disk Utility shows). FORMAT is FAT32 or ext4. Erasing asks
+# first.
+system=${SAULE_SYSTEM:-/run/saule/system}
+volumes=$system/volumes
+dev() { echo "${1#/dev/}"; }
+human() {
+    awk -v b="$1" 'BEGIN { split("B KB MB GB TB", u); i = 1;
+        while (b >= 1000 && i < 5) { b /= 1000; i++ }
+        printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
+}
+format_of() {
+    case $1 in
+        vfat) echo "MS-DOS (FAT32)" ;; exfat) echo ExFAT ;;
+        ntfs | ntfs3) echo NTFS ;; ext[234]) echo "Linux ($1)" ;;
+        "") echo "Not formatted" ;; *) echo "$1" ;;
+    esac
+}
+[ -r "$volumes" ] || { echo "diskutil: the system has not said which disks there are" >&2; exit 1; }
+
+case ${1:-list} in
+list)
+    while IFS="$(printf '\t')" read -r kind a b c d e f g; do
+        if [ "$kind" = disk ]; then
+            where=internal; [ "$d" = 1 ] && where=external
+            printf '\n/dev/%s (%s, %s)%s\n' "$a" "$where" "$(human "$c")" "${b:+ — $b}"
+            printf '   %-22s %-24s %10s  %s\n' TYPE NAME SIZE IDENTIFIER
+        elif [ "$kind" = part ]; then
+            name=$e; [ -z "$name" ] && { [ "$f" = / ] && name="Saule Linux" || name=Untitled; }
+            printf '   %-22s %-24s %10s  %s\n' "$(format_of "$d")" "$name" "$(human "$c")" "$a"
+        fi
+    done < "$volumes"
+    echo ;;
+info)
+    want=$(dev "${2:?usage: diskutil info DEVICE}")
+    awk -F'\t' -v w="$want" '$1 == "part" && $2 == w {
+        printf "   Device Identifier:  %s\n   Part of Whole:      %s\n   Size:               %s bytes\n   File System:        %s\n   Volume Name:        %s\n   Mount Point:        %s\n   Free:               %s\n",
+            $2, $3, $4, ($5 == "" ? "none" : $5), $6, ($7 == "" ? "not mounted" : $7), ($8 < 0 ? "-" : $8 " bytes"); found = 1 }
+        END { exit !found }' "$volumes" || { echo "diskutil: no volume $want" >&2; exit 1; } ;;
+mount)   exec wmctl drive "mount $(dev "${2:?usage: diskutil mount DEVICE}")" ;;
+unmount | umount | eject)
+    exec wmctl drive "eject $(dev "${2:?usage: diskutil $1 DEVICE}")" ;;
+eraseVolume | erasevolume)
+    [ $# -eq 4 ] || { echo "usage: diskutil eraseVolume FAT32|ext4 NAME DEVICE" >&2; exit 2; }
+    case $(echo "$2" | tr 'A-Z' 'a-z') in
+        fat32 | ms-dos | msdos) fs=fat32 ;; ext4 | linux) fs=ext4 ;;
+        *) echo "diskutil: $2 is not one of FAT32 and ext4" >&2; exit 2 ;;
+    esac
+    target=$(dev "$4")
+    printf 'Everything on %s will be erased. Type YES to go on: ' "$target"
+    read -r answer
+    [ "$answer" = YES ] || { echo "Nothing was erased."; exit 1; }
+    exec wmctl drive "erase $target $fs $3" ;;
+*)
+    echo "usage: diskutil list | info | mount | unmount | eject | eraseVolume" >&2
+    exit 2 ;;
+esac

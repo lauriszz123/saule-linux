@@ -33,6 +33,9 @@ command -v readelf >/dev/null || {
 # (/etc/ld.so.conf): these, and beside the file that asks, which is where
 # a driver's own parts are.
 places="lib lib64 usr/lib usr/lib64 lib/x86_64-linux-gnu usr/lib/x86_64-linux-gnu"
+# And the graphics driver pack's own folder (stage.sh, GL_DIR), whose
+# libraries Shine opens there before anything asks for them by name.
+places="$places usr/lib/saule/gl"
 
 missing=0
 while IFS= read -r -d '' file; do

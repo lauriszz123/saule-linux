@@ -64,19 +64,28 @@ fn megabytes_for(bytes: u64) -> u64 {
     needed.div_ceil(8) * 8
 }
 
-/// The size of every file under `path`.
+/// The size of every file under `path`, a file under several names (hard
+/// links: Ubuntu's coreutils is one program under a hundred) once, as the
+/// file system holds it.
 fn size_of(path: &Path) -> u64 {
+    size_once(path, &mut std::collections::HashSet::new())
+}
+
+fn size_once(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+    use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
     };
-    entries
-        .flatten()
-        .map(|entry| match entry.metadata() {
-            Ok(meta) if meta.is_dir() => size_of(&entry.path()),
-            Ok(meta) => meta.len(),
-            Err(_) => 0,
-        })
-        .sum()
+    let mut bytes = 0;
+    for entry in entries.flatten() {
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => bytes += size_once(&entry.path(), seen),
+            Ok(meta) if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) => {}
+            Ok(meta) => bytes += meta.len(),
+            Err(_) => {}
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]

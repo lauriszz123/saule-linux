@@ -12,7 +12,17 @@
 //!
 //!   drive  DEVICE  WHERE  LABEL  BYTES  FILESYSTEM
 //!
-//! The request: `eject DEVICE` (`sdb1`).
+//! And in `volumes`, for Disk Utility, every disk there is and what is on
+//! it, the system's own too; and a drive being erased, and how that went:
+//!
+//!   disk  NAME    MODEL   BYTES  REMOVABLE  SYSTEM     (1 or 0 each)
+//!   part  DEVICE  DISK    BYTES  FILESYSTEM  LABEL  WHERE  FREE
+//!   job   DEVICE  erasing|done|failed  WHAT
+//!
+//! The requests: `eject DEVICE` (`sdb1`); `mount DEVICE`, one ejected
+//! mounted again; `erase DEVICE fat32|ext4 NAME`, a drive that can be
+//! taken out (never one the system is on) made empty, as that file
+//! system, called that.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -51,6 +61,10 @@ struct State {
     /// system's refusal; asking a few times allows for a drive that is
     /// not ready the moment it appears.
     refused: HashMap<String, u8>,
+    /// Drives being erased, or erased: how it went, and a word on it.
+    jobs: HashMap<String, (String, String)>,
+    /// What `volumes` last said, not to say it again unchanged.
+    listed: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -75,20 +89,89 @@ pub fn start(owner: Option<(u32, u32)>) -> Disks {
 
 impl Disks {
     pub fn ask(&self, word: &str, rest: &str) {
-        if word != "eject" {
-            return;
+        match word {
+            "eject" => {
+                let device = rest.trim();
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                if let Some(mounted) = state.mounted.remove(device) {
+                    // SAFETY: a plain system call.
+                    unsafe { libc::sync() };
+                    unmount(&mounted.at, false);
+                    state.ejected.insert(device.to_string());
+                }
+                say(&state);
+                list(&mut state);
+            }
+            "mount" => {
+                let device = rest.trim();
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                state.ejected.remove(device);
+                state.refused.remove(device);
+            }
+            "erase" => self.erase(rest),
+            _ => {}
         }
-        let device = rest.trim();
-        let Ok(mut state) = self.state.lock() else {
+    }
+
+    /// `DEVICE fat32|ext4 NAME`: the drive emptied, as that, called
+    /// that. Only a drive that can be taken out, and not while it is
+    /// being erased already; done on a thread of its own, the drive kept
+    /// from being mounted until it is.
+    fn erase(&self, rest: &str) {
+        let mut words = rest.trim().splitn(3, ' ');
+        let device = words.next().unwrap_or("").to_string();
+        let format = words.next().unwrap_or("").to_string();
+        let name = words.next().unwrap_or("").to_string();
+        let Some((tool, arguments)) = formatter(&device, &format, &name) else {
+            eprintln!("saule-system: will not erase `{device}` as `{format}`");
             return;
         };
-        if let Some(mounted) = state.mounted.remove(device) {
-            // SAFETY: a plain system call.
-            unsafe { libc::sync() };
-            unmount(&mounted.at, false);
-            state.ejected.insert(device.to_string());
+        if !removable_partitions().contains(&device) {
+            eprintln!("saule-system: `{device}` is not a drive that can be erased");
+            return;
         }
-        say(&state);
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state
+                .jobs
+                .get(&device)
+                .is_some_and(|(how, _)| how == "erasing")
+            {
+                return;
+            }
+            if let Some(mounted) = state.mounted.remove(&device) {
+                // SAFETY: a plain system call.
+                unsafe { libc::sync() };
+                unmount(&mounted.at, false);
+            }
+            state.ejected.insert(device.clone());
+            state
+                .jobs
+                .insert(device.clone(), ("erasing".into(), String::new()));
+            say(&state);
+            list(&mut state);
+        }
+        let working = self.clone();
+        std::thread::spawn(move || {
+            let ran = run_tool(tool, &arguments);
+            let Ok(mut state) = working.state.lock() else {
+                return;
+            };
+            state.ejected.remove(&device);
+            state.refused.remove(&device);
+            let how = match ran {
+                Ok(()) => ("done".to_string(), String::new()),
+                Err(why) => ("failed".to_string(), why),
+            };
+            state.jobs.insert(device, how);
+            list(&mut state);
+        });
     }
 
     /// Mount what has come, forget what has gone.
@@ -147,6 +230,192 @@ impl Disks {
         if state.mounted != before {
             say(&state);
         }
+        list(&mut state);
+    }
+}
+
+/// The program that makes `format` on `device`, and what it is given:
+/// FAT32 named in capitals, at most 11 of them; ext4 at most 16. Nil for
+/// a format not known, or a device's name that is not one.
+fn formatter(device: &str, format: &str, name: &str) -> Option<(&'static str, Vec<String>)> {
+    let plain = !device.is_empty()
+        && device.chars().all(|c| c.is_ascii_alphanumeric())
+        && (device.starts_with("sd") || device.starts_with("mmcblk"));
+    if !plain {
+        return None;
+    }
+    let path = format!("/dev/{device}");
+    match format {
+        "fat32" => {
+            let mut label: String = name
+                .to_uppercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_' || *c == '-')
+                .take(11)
+                .collect();
+            if label.trim().is_empty() {
+                label = "UNTITLED".into();
+            }
+            Some((
+                "mkdosfs",
+                vec!["-F".into(), "32".into(), "-n".into(), label, path],
+            ))
+        }
+        "ext4" => {
+            let mut label: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_' || *c == '-')
+                .take(16)
+                .collect();
+            if label.trim().is_empty() {
+                label = "Untitled".into();
+            }
+            Some((
+                "mke2fs",
+                vec![
+                    "-t".into(),
+                    "ext4".into(),
+                    "-F".into(),
+                    "-L".into(),
+                    label,
+                    path,
+                ],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Run `tool` (looked for where BusyBox puts its programs) with
+/// `arguments`, no shell between: what it said when it failed.
+fn run_tool(tool: &str, arguments: &[String]) -> Result<(), String> {
+    let found = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(tool))
+        .find(|path| path.exists())
+        .ok_or_else(|| format!("{tool} is not on this system"))?;
+    let out = std::process::Command::new(found)
+        .args(arguments)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(said.lines().last().unwrap_or("").trim().to_string())
+    }
+}
+
+/// Write `volumes` when it says something new.
+fn list(state: &mut State) {
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut lines = volumes(&mounts);
+    let mut jobs: Vec<String> = state
+        .jobs
+        .iter()
+        .map(|(device, (how, what))| format!("job\t{device}\t{how}\t{what}"))
+        .collect();
+    jobs.sort();
+    lines.extend(jobs);
+    if lines != state.listed {
+        files::say("volumes", &lines);
+        state.listed = lines;
+    }
+}
+
+/// Every disk the kernel has, and the partitions on each.
+fn volumes(mounts: &str) -> Vec<String> {
+    let system = system_disks(mounts);
+    let removable = removable_partitions();
+    let mut names: Vec<String> = fs::read_dir("/sys/block")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            ["sd", "mmcblk", "nvme", "vd"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    names.sort();
+    let mut lines = Vec::new();
+    for name in names {
+        let path = Path::new("/sys/block").join(&name);
+        let model = ["device/model", "device/name"]
+            .iter()
+            .find_map(|file| fs::read_to_string(path.join(file)).ok())
+            .map(|text| text.trim().replace('\t', " "))
+            .unwrap_or_default();
+        let bytes = size_of(&name);
+        if bytes == 0 {
+            continue;
+        }
+        let mut parts: Vec<String> = fs::read_dir(&path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|part| part.starts_with(&name) && part != &name)
+            .collect();
+        parts.sort();
+        let can_go = removable
+            .iter()
+            .any(|part| disk_of(part) == name || *part == name);
+        lines.push(format!(
+            "disk\t{name}\t{model}\t{bytes}\t{}\t{}",
+            u8::from(can_go),
+            u8::from(system.contains(&name))
+        ));
+        if parts.is_empty() {
+            parts.push(name.clone());
+        }
+        for part in parts {
+            let (at, kind_mounted) = mounted_at(mounts, &part);
+            let told = describe(&part);
+            let kind = if kind_mounted.is_empty() {
+                told.kind
+            } else {
+                kind_mounted
+            };
+            let free = if at.is_empty() { -1 } else { free_at(&at) };
+            lines.push(format!(
+                "part\t{part}\t{name}\t{}\t{kind}\t{}\t{at}\t{free}",
+                size_of(&part),
+                told.label
+            ));
+        }
+    }
+    lines
+}
+
+/// Where `device` is mounted, and as what, from `/proc/mounts` (which
+/// writes a space in a path as `\040`); empty when it is not.
+fn mounted_at(mounts: &str, device: &str) -> (String, String) {
+    let wanted = format!("/dev/{device}");
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        if fields.next() == Some(wanted.as_str()) {
+            let at = fields.next().unwrap_or("").replace("\\040", " ");
+            let kind = fields.next().unwrap_or("").to_string();
+            return (at, kind);
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// How many bytes are free at the mount point `at`.
+fn free_at(at: &str) -> i64 {
+    let Ok(path) = CString::new(at) else {
+        return -1;
+    };
+    // SAFETY: statvfs fills the struct it is given.
+    unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return -1;
+        }
+        (info.f_bavail as i64).saturating_mul(info.f_frsize as i64)
     }
 }
 
@@ -493,6 +762,31 @@ mod tests {
         );
         assert_eq!(options("ext4", Some((100, 100))), "");
         assert_eq!(options("vfat", None), "utf8,flush");
+    }
+
+    #[test]
+    fn a_drive_is_erased_only_as_a_known_format_with_a_fitting_name() {
+        let (tool, args) = formatter("sdb1", "fat32", "my stick: photos").unwrap();
+        assert_eq!(tool, "mkdosfs");
+        assert_eq!(args, ["-F", "32", "-n", "MY STICK PH", "/dev/sdb1"]);
+        let (tool, args) = formatter("sdb1", "ext4", "").unwrap();
+        assert_eq!(tool, "mke2fs");
+        assert_eq!(args, ["-t", "ext4", "-F", "-L", "Untitled", "/dev/sdb1"]);
+        assert!(formatter("sdb1", "ntfs", "x").is_none());
+        assert!(formatter("../sda", "fat32", "x").is_none());
+        assert!(formatter("sda1;rm", "fat32", "x").is_none());
+        assert!(formatter("loop0", "fat32", "x").is_none());
+    }
+
+    #[test]
+    fn where_a_partition_is_mounted_is_read_spaces_and_all() {
+        let mounts = "/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /run/media/My\\040Stick vfat rw 0 0\n";
+        assert_eq!(
+            mounted_at(mounts, "sdb1"),
+            ("/run/media/My Stick".into(), "vfat".into())
+        );
+        assert_eq!(mounted_at(mounts, "sda2"), ("/".into(), "ext4".into()));
+        assert_eq!(mounted_at(mounts, "sdc1"), (String::new(), String::new()));
     }
 
     #[test]

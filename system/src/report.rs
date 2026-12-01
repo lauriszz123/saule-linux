@@ -41,23 +41,30 @@ pub fn start() -> Report {
 }
 
 impl Report {
+    /// Make a report, in a thread of its own: it watches the machine for
+    /// [`NOW`] first, and the rest of what this program does (the volume,
+    /// the brightness) does not wait for it.
     pub fn ask(&mut self, notes: &str) {
         self.made += 1;
-        let name = format!("saule-report-{}.txt", stamp());
-        let text = gather(notes);
-        let mut drives = 0;
-        if let Ok(entries) = fs::read_dir(MEDIA) {
-            for entry in entries.flatten() {
-                if fs::write(entry.path().join(&name), &text).is_ok() {
-                    drives += 1;
+        let made = self.made;
+        let notes = notes.to_string();
+        std::thread::spawn(move || {
+            let name = format!("saule-report-{}.txt", stamp());
+            let text = gather(&notes);
+            let mut drives = 0;
+            if let Ok(entries) = fs::read_dir(MEDIA) {
+                for entry in entries.flatten() {
+                    if fs::write(entry.path().join(&name), &text).is_ok() {
+                        drives += 1;
+                    }
                 }
             }
-        }
-        // On the drive before it is said to be: a drive is often pulled
-        // out the moment the notice shows.
-        let _ = Command::new(BUSYBOX).arg("sync").status();
-        let said = if drives > 0 { name } else { "none".to_string() };
-        files::say("report", &[format!("written {} {said}", self.made)]);
+            // On the drive before it is said to be: a drive is often
+            // pulled out the moment the notice shows.
+            let _ = Command::new(BUSYBOX).arg("sync").status();
+            let said = if drives > 0 { name } else { "none".to_string() };
+            files::say("report", &[format!("written {made} {said}")]);
+        });
     }
 }
 
@@ -75,7 +82,15 @@ fn stamp() -> String {
     }
 }
 
+/// How long the machine is watched for what is busy now, before anything
+/// else is gathered (which is work of its own).
+const NOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn gather(notes: &str) -> String {
+    let before = threads(Path::new("/proc"));
+    let stat_before = read("/proc/stat");
+    std::thread::sleep(NOW);
+    let now = busy_now(&before, &threads(Path::new("/proc")), &stat_before, &read("/proc/stat"));
     let mut text = String::new();
     let _ = writeln!(text, "Saule Linux report");
     section(&mut text, "System");
@@ -134,7 +149,10 @@ fn gather(notes: &str) -> String {
         let first_mode = modes.lines().next().unwrap_or("");
         let _ = writeln!(text, "{name} {status} {first_mode}");
     }
+    // The driver pack's own Mesa (what Saule programs draw with), then
+    // what the system's library search finds (the command-line tools').
     for folder in [
+        "/usr/lib/saule/gl",
         "/usr/lib/x86_64-linux-gnu/dri",
         "/usr/lib/dri",
         "/usr/lib/x86_64-linux-gnu",
@@ -178,6 +196,59 @@ fn gather(notes: &str) -> String {
         let kind = first_line(&path.join("type").to_string_lossy());
         let status = first_line(&path.join("status").to_string_lossy());
         let _ = writeln!(text, "power {name} {kind} {status}");
+        // What a battery says of itself: how much it holds and how fast
+        // that is changing, in whichever units it uses.
+        let mut said = Vec::new();
+        for field in [
+            "capacity",
+            "energy_now",
+            "energy_full",
+            "power_now",
+            "charge_now",
+            "charge_full",
+            "current_now",
+            "voltage_now",
+        ] {
+            let value = first_line(&path.join(field).to_string_lossy());
+            if !value.is_empty() {
+                said.push(format!("{field}={value}"));
+            }
+        }
+        if !said.is_empty() {
+            let _ = writeln!(text, "power {name}: {}", said.join(" "));
+        }
+    }
+    // The processor's speed and the limit set on it (Low power mode).
+    for field in [
+        "scaling_cur_freq",
+        "scaling_max_freq",
+        "cpuinfo_min_freq",
+        "cpuinfo_max_freq",
+        "scaling_governor",
+    ] {
+        let value = first_line(&format!("/sys/devices/system/cpu/cpu0/cpufreq/{field}"));
+        if !value.is_empty() {
+            let _ = writeln!(text, "cpu0 {field} {value}");
+        }
+    }
+    // Each disk's request order (the one in use is in brackets), and
+    // whether the multi-generational LRU is on (init's `standing.rs` and
+    // `swap.rs`).
+    for (name, path) in sorted("/sys/block") {
+        let order = first_line(&path.join("queue/scheduler").to_string_lossy());
+        if !order.is_empty() && !name.starts_with("loop") {
+            let _ = writeln!(text, "disk {name} order {order}");
+        }
+    }
+    for (field, path) in [
+        ("lru_gen", "/sys/kernel/mm/lru_gen/enabled"),
+        ("lru_gen min_ttl_ms", "/sys/kernel/mm/lru_gen/min_ttl_ms"),
+        ("swappiness", "/proc/sys/vm/swappiness"),
+    ] {
+        let value = first_line(path);
+        if !value.is_empty() {
+            let _ = writeln!(text, "memory {field} {value}");
+        }
     }
     for name in ["power", "sound", "display", "clock", "update", "disks"] {
         for said in read(&format!("{}/{name}", files::FOLDER)).lines() {
@@ -187,6 +258,18 @@ fn gather(notes: &str) -> String {
 
     section(&mut text, "Programs");
     text.push_str(&end_of(&run(&["ps"])));
+
+    section(&mut text, "Processor use in the 5 seconds before the report, by thread");
+    text.push_str(&now);
+
+    section(&mut text, "Processor time by program, since each started");
+    text.push_str(&busy(Path::new("/proc")));
+
+    section(&mut text, "Memory by program");
+    text.push_str(&memory_by_program(Path::new("/proc")));
+
+    section(&mut text, "Where each Saule program's time went");
+    text.push_str(&profiles(Path::new("/tmp")));
 
     section(&mut text, "What init said");
     text.push_str(&end_of(&read("/run/saule/init.log")));
@@ -249,6 +332,321 @@ fn usb(root: &Path) -> String {
             value("manufacturer"),
             value("product")
         );
+    }
+    text
+}
+
+/// A process's nice, from its `/proc/PID/stat`: the 19th field, counted
+/// past the name in brackets (which may hold spaces).
+fn nice_of(stat: &str) -> String {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(16))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The memory each program holds (resident, and swapped out), the
+/// biggest first, a megabyte or more; then how full swap is, and the
+/// compressed swap in memory: what it holds and what that takes.
+fn memory_by_program(proc: &Path) -> String {
+    let kb = |status: &str, field: &str| -> f64 {
+        status
+            .lines()
+            .find(|l| l.starts_with(field))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|n| n.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let mut rows: Vec<(f64, f64, String)> = Vec::new();
+    for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let status = read(&entry.path().join("status").to_string_lossy());
+        let (resident, swapped) = (
+            kb(&status, "VmRSS:") / 1024.0,
+            kb(&status, "VmSwap:") / 1024.0,
+        );
+        if resident + swapped < 1.0 {
+            continue;
+        }
+        let command = read(&entry.path().join("cmdline").to_string_lossy()).replace('\0', " ");
+        let command: String = command.trim().chars().take(100).collect();
+        // Its standing (init's `standing.rs`): nice, and the score that
+        // says who is ended first when memory runs out.
+        let nice = nice_of(&read(&entry.path().join("stat").to_string_lossy()));
+        let score = first_line(&entry.path().join("oom_score_adj").to_string_lossy());
+        rows.push((resident, swapped, format!("{nice:>4} {score:>5} {pid:>5} {command}")));
+    }
+    rows.sort_by(|a, b| (b.0 + b.1).total_cmp(&(a.0 + a.1)));
+    let mut text = String::from("  resident  swapped  nice score   pid\n");
+    for (resident, swapped, who) in rows {
+        let _ = writeln!(text, "{resident:7.0} MB {swapped:5.0} MB  {who}");
+    }
+    text.push_str(&read(&proc.join("swaps").to_string_lossy()));
+    // zram's mm_stat: what was put in, what that came to, and the memory
+    // it takes, in bytes.
+    let stat: Vec<f64> = read("/sys/block/zram0/mm_stat")
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    if stat.len() >= 3 {
+        let mb = |n: f64| n / 1048576.0;
+        let _ = writeln!(
+            text,
+            "zram: {:.0} MB held in {:.0} MB ({:.0} MB of memory)",
+            mb(stat[0]),
+            mb(stat[1]),
+            mb(stat[2])
+        );
+    }
+    text
+}
+
+/// Each program that has used the processor for a tenth of a second or
+/// more: the seconds it has, its share of the time since it started (of
+/// one core: two cores busy are 200%), and its command; busiest first. And
+/// the kernel's own time, all of it, from `/proc/stat`.
+fn busy(proc: &Path) -> String {
+    // The kernel counts in ticks of this many a second (`USER_HZ`), which
+    // is 100 on every architecture Saule Linux runs on.
+    const TICKS: f64 = 100.0;
+    let up = read(&proc.join("uptime").to_string_lossy())
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mut rows: Vec<(f64, f64, String)> = Vec::new();
+    for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat = read(&entry.path().join("stat").to_string_lossy());
+        // The command, in brackets, can hold spaces: what follows it is
+        // read from after its closing bracket.
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let number = |i: usize| {
+            rest.get(i)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        // Fields 14, 15 and 22 of stat(5), counted from the state (3).
+        let used = (number(11) + number(12)) / TICKS;
+        let started = number(19) / TICKS;
+        if used < 0.1 {
+            continue;
+        }
+        let lived = (up - started).max(0.01);
+        let command = read(&entry.path().join("cmdline").to_string_lossy()).replace('\0', " ");
+        let command = if command.trim().is_empty() {
+            stat[stat.find('(').map_or(0, |i| i + 1)..close].to_string()
+        } else {
+            command.trim().to_string()
+        };
+        rows.push((used, used / lived * 100.0, format!("{pid:>5} {command}")));
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut text = String::new();
+    for (used, share, who) in rows {
+        let _ = writeln!(text, "{used:8.1} s {share:5.1}%  {who}");
+    }
+    // The first line of /proc/stat: user, nice, system, idle, iowait,
+    // irq, softirq, … in ticks, every core together.
+    let all = read(&proc.join("stat").to_string_lossy());
+    let ticks: Vec<f64> = all
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if ticks.len() >= 7 {
+        let total: f64 = ticks.iter().sum::<f64>().max(1.0);
+        let share = |i: usize| ticks[i] / total * 100.0;
+        let _ = writeln!(
+            text,
+            "all cores: user {:.1}%, system {:.1}%, interrupts {:.1}%, waiting for disks {:.1}%, idle {:.1}%",
+            share(0) + share(1),
+            share(2),
+            share(5) + share(6),
+            share(4),
+            share(3)
+        );
+    }
+    text
+}
+
+/// One thread's processor time so far, in ticks: in programs (user) and
+/// in the kernel for it (system); and who it is.
+#[derive(Clone, Debug, PartialEq)]
+struct Thread {
+    user: u64,
+    system: u64,
+    /// The process's number and command, and the thread's own name.
+    pid: u32,
+    command: String,
+    name: String,
+}
+
+/// Every thread of every process under `proc`, by thread number.
+fn threads(proc: &Path) -> std::collections::HashMap<u32, Thread> {
+    let mut all = std::collections::HashMap::new();
+    for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let command = read(&entry.path().join("cmdline").to_string_lossy()).replace('\0', " ");
+        for task in fs::read_dir(entry.path().join("task")).into_iter().flatten().flatten() {
+            let Ok(tid) = task.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let stat = read(&task.path().join("stat").to_string_lossy());
+            if let Some(thread) = thread_of(&stat, pid, &command) {
+                all.insert(tid, thread);
+            }
+        }
+    }
+    all
+}
+
+/// A thread from its `stat` line: its name is in brackets (and may hold
+/// spaces), utime and stime are fields 14 and 15.
+fn thread_of(stat: &str, pid: u32, command: &str) -> Option<Thread> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat[open + 1..close].to_string();
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    let number = |i: usize| rest.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let command = if command.trim().is_empty() {
+        format!("[{name}]")
+    } else {
+        command.trim().chars().take(90).collect()
+    };
+    Some(Thread {
+        user: number(11),
+        system: number(12),
+        pid,
+        command,
+        name,
+    })
+}
+
+/// What was busy between two looks: each thread that used the processor,
+/// its share of one core, in programs and in the kernel; busiest first.
+/// And the machine as a whole, from the two `/proc/stat`s.
+fn busy_now(
+    before: &std::collections::HashMap<u32, Thread>,
+    after: &std::collections::HashMap<u32, Thread>,
+    stat_before: &str,
+    stat_after: &str,
+) -> String {
+    let ticks = |stat: &str| -> Vec<u64> {
+        stat.lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    };
+    let (a, b) = (ticks(stat_before), ticks(stat_after));
+    let mut text = String::new();
+    if a.len() >= 7 && b.len() >= 7 {
+        let d: Vec<u64> = b.iter().zip(&a).map(|(b, a)| b.saturating_sub(*a)).collect();
+        let total = d.iter().take(8).sum::<u64>().max(1) as f64;
+        let share = |i: usize| d[i] as f64 / total * 100.0;
+        let _ = writeln!(
+            text,
+            "all cores: user {:.1}%, system {:.1}%, interrupts {:.1}%, waiting for disks {:.1}%, idle {:.1}%",
+            share(0) + share(1),
+            share(2),
+            share(5) + share(6),
+            share(4),
+            share(3)
+        );
+    }
+    // Ticks are hundredths of a second: a share of one core over NOW.
+    let window = NOW.as_secs_f64() * 100.0;
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    for (tid, now) in after {
+        let (user, system) = match before.get(tid) {
+            Some(was) => (
+                now.user.saturating_sub(was.user),
+                now.system.saturating_sub(was.system),
+            ),
+            None => (now.user, now.system),
+        };
+        if user + system == 0 {
+            continue;
+        }
+        let pct = |t: u64| t as f64 / window * 100.0;
+        rows.push((
+            user + system,
+            format!(
+                "{:5.1}%  user {:5.1}% kernel {:5.1}%  {:>5} {:<15} {}",
+                pct(user + system),
+                pct(user),
+                pct(system),
+                now.pid,
+                now.name,
+                now.command
+            ),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let _ = writeln!(
+        text,
+        "  of one core   in programs / in the kernel   pid thread          command"
+    );
+    for (_, row) in rows.into_iter().take(25) {
+        let _ = writeln!(text, "{row}");
+    }
+    text
+}
+
+/// The start of each Saule program's own profile (`SAULE_PROFILE`, which a
+/// stick made for finding out sets to `/tmp/saule-profile-%p.txt`): the
+/// functions it spent most of its time in, under its command. Nothing
+/// when no program keeps one.
+fn profiles(tmp: &Path) -> String {
+    /// Lines of each: the heading and the busiest functions.
+    const LINES: usize = 34;
+    let mut text = String::new();
+    let mut files: Vec<_> = fs::read_dir(tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("saule-profile-")
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    for file in files {
+        let name = file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let pid = name
+            .trim_start_matches("saule-profile-")
+            .trim_end_matches(".txt");
+        let command = read(&format!("/proc/{pid}/cmdline")).replace('\0', " ");
+        let command = if command.trim().is_empty() {
+            "(ended)".to_string()
+        } else {
+            command.trim().to_string()
+        };
+        let _ = writeln!(text, "-- {pid} {command}");
+        for line in read(&file.to_string_lossy()).lines().take(LINES) {
+            let _ = writeln!(text, "{line}");
+        }
     }
     text
 }
@@ -342,7 +740,70 @@ fn end_of(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_thread_s_share_is_of_one_core_over_the_window() {
+        let stat = "5 (saule worker) S 1 5 5 0 -1 0 0 0 0 0 30 20 0 0 20 0 3 0 100";
+        let was = super::thread_of(stat, 5, "/bin/saule run /bin/session").unwrap();
+        assert_eq!((was.user, was.system, was.name.as_str()), (30, 20, "saule worker"));
+        let mut now = was.clone();
+        now.user += 250;
+        now.system += 100;
+        let before = std::collections::HashMap::from([(7, was)]);
+        let after = std::collections::HashMap::from([(7, now)]);
+        let text = super::busy_now(&before, &after, "cpu 0 0 0 0 0 0 0", "cpu 600 0 400 0 0 0 0");
+        assert!(text.contains("all cores: user 60.0%, system 40.0%"), "{text}");
+        assert!(text.contains(" 70.0%  user  50.0% kernel  20.0%      5 saule worker"), "{text}");
+    }
+
+    #[test]
+    fn the_programs_that_use_the_processor_are_listed_with_the_kernels_total() {
+        // This test's own process has used some; the machine as a whole
+        // has a first line in /proc/stat.
+        let text = busy(Path::new("/proc"));
+        assert!(
+            text.lines()
+                .last()
+                .unwrap_or("")
+                .starts_with("all cores: user "),
+            "{text}"
+        );
+        for line in text.lines().filter(|l| !l.starts_with("all cores")) {
+            let mut words = line.split_whitespace();
+            assert!(
+                words.next().unwrap().parse::<f64>().unwrap() >= 0.1,
+                "{line}"
+            );
+            assert_eq!(words.next(), Some("s"), "{line}");
+            assert!(words.next().unwrap().ends_with('%'), "{line}");
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn the_nice_is_read_past_a_name_with_spaces() {
+        let stat = "89 (saule run x) S 1 89 89 0 -1 4194560 100 0 0 0 5 3 0 0 10 -10 3 0 200 1000 50";
+        assert_eq!(nice_of(stat), "-10");
+        assert_eq!(nice_of("nonsense"), "");
+    }
+
+    #[test]
+    fn the_programs_holding_memory_are_listed_biggest_first() {
+        let text = memory_by_program(Path::new("/proc"));
+        let sizes: Vec<f64> = text
+            .lines()
+            .skip(1)
+            .take_while(|l| l.contains(" MB "))
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                w[0].parse::<f64>().unwrap() + w[2].parse::<f64>().unwrap()
+            })
+            .collect();
+        assert!(!sizes.is_empty(), "{text}");
+        // Rounded each, so sorted to within a megabyte.
+        assert!(sizes.windows(2).all(|p| p[0] + 1.0 >= p[1]), "{text}");
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("saule-report-{name}-{}", std::process::id()));

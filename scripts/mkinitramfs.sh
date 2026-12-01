@@ -22,9 +22,9 @@
 #   BUSYBOX        optional: a BusyBox binary — adds /bin/sh and the usual
 #                  tools (debug images)
 #   TOOLS_BUSYBOX  optional: a BusyBox binary — the usual tools in /usr/bin,
-#                  sh included, for programs to run (a terminal's shell).
-#                  Unlike BUSYBOX it adds no /bin/sh, so init's fallback
-#                  stays as it is
+#                  sh included, for programs to run (a terminal's shell),
+#                  and /bin/sh for scripts. Unlike BUSYBOX it does not
+#                  give init's root shell on the console
 #   NATIVE_LIBS    optional: native Saule packages (.so) the session may
 #                  load. With SAULE_RUNTIME they go in its home, once for
 #                  every program; without, they travel inside each. Either
@@ -46,6 +46,9 @@
 #   WALLPAPERS     optional: a directory of wallpaper photographs (the
 #                  window manager's wallpapers/), installed in
 #                  /usr/share/saule/wallpapers
+#   PKG            optional: pkg (../pkg), installed as /bin/pkg
+#   SUDO           optional: sudo (../sudo), installed setuid as
+#                  /bin/sudo
 #   PDF            optional: saule-pdf (../pdf), installed as
 #                  /bin/saule-pdf, for Preview
 #   TASKS          optional: saule-tasks (../system), installed as
@@ -181,7 +184,28 @@ if [ -n "${SYSTEM:-}" ]; then
     if [ -n "${PDF:-}" ] && [ -f "$PDF" ]; then
         add_program "$PDF" /bin/saule-pdf
     fi
+    # And the package manager, for the command-line tools.
+    if [ -n "${PKG:-}" ] && [ -f "$PKG" ]; then
+        add_program "$PKG" /bin/pkg
+    fi
+    # And sudo, setuid root: the one program that is (the disks are
+    # mounted without setuid, so it can only be here).
+    if [ -n "${SUDO:-}" ] && [ -f "$SUDO" ]; then
+        add_program "$SUDO" /bin/sudo
+        chmod 4755 "$STAGE/bin/sudo"
+    fi
     install -D -m 0755 "$(dirname "$0")/../system/dhcp" "$STAGE/usr/share/saule/dhcp"
+    # The command-line tools the system comes with: what saule-system gets
+    # from the archive where some are missing (system/src/tools.rs).
+    install -D -m 0644 "$(dirname "$0")/../config/packages.list" "$STAGE/usr/share/saule/packages.list"
+    # Which fonts Linux apps' generic families are: saule-system puts it
+    # among fontconfig's rules (system/src/tools.rs).
+    install -D -m 0644 "$(dirname "$0")/../config/fonts.conf" "$STAGE/usr/share/saule/fonts.conf"
+    # Accounts of their own, kept on the data disk (system/accounts.sh).
+    install -D -m 0755 "$(dirname "$0")/../system/accounts.sh" "$STAGE/sbin/adduser"
+    for name in useradd deluser userdel; do
+        ln -sf adduser "$STAGE/sbin/$name"
+    done
 fi
 
 # What Intel's graphics chips load, and the names of graphics chips: of
@@ -210,6 +234,18 @@ fi
 if [ -n "${VERSION:-}" ]; then
     mkdir -p "$STAGE/etc"
     echo "$VERSION" >"$STAGE/etc/saule-release"
+    # What the system is, where programs and scripts look (zsh's own
+    # zshrc, Python's platform, neofetch and the like). Its tools are
+    # Ubuntu's, which some of them want to know.
+    cat >"$STAGE/etc/os-release" <<EOF
+NAME="Saule Linux"
+PRETTY_NAME="Saule Linux $VERSION"
+ID=saule
+ID_LIKE="ubuntu debian"
+VERSION="$VERSION"
+VERSION_ID="$VERSION"
+HOME_URL="https://github.com/lauriszz123/saule-linux"
+EOF
 fi
 
 # Wi-Fi: wpa_supplicant with the libraries it loads, and the firmware files.
@@ -297,6 +333,11 @@ cp -r "$ROOTFS/." "$STAGE/"
 find "$STAGE" -name .keep -delete
 
 if [ -n "$BUSYBOX" ]; then
+    # A debug image: init opens a root shell on the console when the
+    # session ends (init/src/session.rs), which no other image does,
+    # whatever is in /bin.
+    mkdir -p "$STAGE/etc"
+    : > "$STAGE/etc/saule-debug-shell"
     add_program "$BUSYBOX" /bin/busybox
 
     for applet in $("$BUSYBOX" --list); do
@@ -316,6 +357,8 @@ if [ -n "$TOOLS_BUSYBOX" ]; then
         esac
         [ -e "$STAGE/usr/bin/$applet" ] || ln -s busybox "$STAGE/usr/bin/$applet"
     done
+    # Where scripts look for their shell: `#!/bin/sh`.
+    [ -e "$STAGE/bin/sh" ] || ln -s ../usr/bin/sh "$STAGE/bin/sh"
 fi
 
 # Every program in the tree must find its libraries there: one that

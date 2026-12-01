@@ -30,6 +30,8 @@
 //! The requests:
 //!
 //!   sleep                    suspend to memory (`power.rs`)
+//!   power lid sleep|lock|nothing   what closing the lid does
+//!   power saving on|off      hold the processor to its slowest speed
 //!   volume 0..100            the sound card's volume (`sound.rs`)
 //!   mute 0|1
 //!   input 0..100             the microphone's level; `input-mute 0|1`
@@ -38,6 +40,7 @@
 //!   eject DEVICE             let go of a drive that is plugged in
 //!                            (`disks.rs`)
 //!   clock sync               ask a time server the time now (`clock.rs`)
+//!   clock set UNIXTIME       set it by hand
 //!   update PATH              install the update in that file (`update.rs`)
 //!   report NOTES             write a report of the machine to every drive
 //!                            plugged in (`report.rs`)
@@ -65,6 +68,7 @@ mod power;
 mod report;
 mod requests;
 mod sound;
+mod tools;
 mod update;
 mod wifi;
 
@@ -89,19 +93,24 @@ fn main() {
     let clock = clock::start();
     let bluetooth = bluetooth::start();
     let update = update::start();
+    // The command-line tools the system comes with, where some are missing.
+    tools::start();
     let mut report = report::start();
     let mut login = login::start();
     let wifi = wifi::start();
     network::start(wifi.clone());
+    power::start();
     power::watch_lid();
+    power::watch_supply();
 
     requests::serve(|request| {
         let (word, rest) = request.split_once(' ').unwrap_or((request, ""));
         match word {
             "sleep" => power::sleep(),
+            "power" => power::ask(rest),
             "volume" | "mute" | "input" | "input-mute" | "output" => sound.ask(word, rest),
             "brightness" => backlight.ask(rest),
-            "eject" => disks.ask(word, rest),
+            "eject" | "mount" | "erase" => disks.ask(word, rest),
             "clock" => clock.ask(rest),
             "bluetooth" => bluetooth.ask(rest),
             "update" => update.ask(rest),

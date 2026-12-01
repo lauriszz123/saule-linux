@@ -16,6 +16,10 @@
 //!   synced UNIXTIME|never      when the time was last set from a server
 //!
 //! Asked again every six hours, and at once on `clock sync`.
+//!
+//! `clock set UNIXTIME` sets it by hand, for a machine with no network to
+//! ask: the system's clock and the PC's own, as an answer from a server
+//! would. `synced` is left as it was: nothing was asked of a server.
 
 use std::fs;
 use std::net::{ToSocketAddrs, UdpSocket};
@@ -65,9 +69,39 @@ pub fn start() -> Clock {
 
 impl Clock {
     pub fn ask(&self, rest: &str) {
-        if rest.trim() == "sync" {
-            let _ = self.now.send(());
+        let (word, value) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+        match word {
+            "sync" => {
+                let _ = self.now.send(());
+            }
+            "set" => match value.trim().parse::<u64>() {
+                Ok(seconds) if seconds >= HAND_EARLIEST => set_by_hand(seconds),
+                _ => eprintln!("saule-system: no such time `{value}`"),
+            },
+            _ => eprintln!("saule-system: unknown clock request `{word}`"),
         }
+    }
+}
+
+/// The earliest time that may be set by hand: 2000-01-01. Anything before
+/// is a slip, not a date.
+const HAND_EARLIEST: u64 = 946_684_800;
+
+/// Set the clock to `seconds`, as a person said: the system's clock and
+/// the PC's own, in UTC, with the note that says it is UTC.
+fn set_by_hand(seconds: u64) {
+    let time = libc::timespec {
+        tv_sec: seconds as libc::time_t,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec for the length of the call.
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } != 0 {
+        eprintln!("saule-system: could not set the clock");
+        return;
+    }
+    if set_rtc(seconds) && fs::metadata("/data/system").is_ok() {
+        let _ = fs::write(format!("{NOTE}.part"), "synced\n")
+            .and_then(|()| fs::rename(format!("{NOTE}.part"), NOTE));
     }
 }
 

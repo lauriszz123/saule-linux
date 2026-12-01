@@ -1,0 +1,19 @@
+#!/bin/sh
+# screencapture [-i | -w] [-T SECONDS] [-C] [NAME]: a picture of the screen,
+# as on a Mac, saved in Pictures (as NAME there, when given).
+#   -i  a part dragged out      -w  a window clicked
+#   -T  after that many seconds -x  (no sound: kept for scripts)
+mode=screen delay=0
+while getopts iwT:xCc opt; do
+    case $opt in
+        i) mode=area ;;
+        w) mode=window ;;
+        T) delay=$OPTARG ;;
+        x | C) ;;
+        c) echo "screencapture: -c (to the clipboard) is not supported; the picture goes in Pictures" >&2 ;;
+        *) echo "usage: screencapture [-i | -w] [-T SECONDS] [NAME]" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+name=$(basename "${1:-}")
+exec wmctl shot "$mode" "$name" "$delay"

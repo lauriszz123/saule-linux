@@ -21,6 +21,7 @@ use crate::account::{self, Account, Switch};
 use crate::cmdline::{self, Cmdline, OnExit};
 use crate::output::Output;
 use crate::power::{self, Request};
+use crate::standing;
 use crate::{console, disk, launcher, log, person, storage, system};
 
 const SHELL: &str = "/bin/sh";
@@ -51,8 +52,11 @@ pub const EXIT_LOG_OUT: i32 = 82;
 /// the rest of this start; nothing is kept, as no disk was mounted.
 pub const EXIT_TRY: i32 = 83;
 
+/// Whether a root shell is opened on the console when the session ends:
+/// on a debug image only (`make DEBUG=1`, which marks it). Every image
+/// has a /bin/sh for scripts, so that alone says nothing.
 pub fn has_shell() -> bool {
-    Path::new(SHELL).exists()
+    Path::new("/etc/saule-debug-shell").exists() && Path::new(SHELL).exists()
 }
 
 pub fn supervise(cmdline: &Cmdline) -> ! {
@@ -199,7 +203,7 @@ fn run(program: &str, args: &[&str], env: &[(String, String)], account: &Account
 
     // Root stays root; anyone else is switched to in the child, after it
     // has taken the terminal (which needs root).
-    let switch = (!account.is_root()).then(|| Switch::new(account));
+    let switch = (!account.is_root()).then(|| Switch::new(account, standing::WINDOW_MANAGER));
 
     // SAFETY: `take_over` and `Switch::apply` only make async-signal-safe
     // syscalls, and everything they use was prepared before the fork.
@@ -215,7 +219,10 @@ fn run(program: &str, args: &[&str], env: &[(String, String)], account: &Account
             }
             match &switch {
                 Some(switch) => switch.apply(),
-                None => Ok(()),
+                None => {
+                    standing::WINDOW_MANAGER.apply();
+                    Ok(())
+                }
             }
         });
     }
@@ -276,6 +283,9 @@ fn command_for(
     // in the image shares.
     if Path::new(disk::SAULE_HOME).is_dir() {
         command.env("SAULE_HOME", disk::SAULE_HOME);
+    }
+    if Path::new(disk::GL_DIR).is_dir() {
+        command.env("SHINE_GL_DIR", disk::GL_DIR);
     }
 
     if !account.is_root() {

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Web: the web browser, GNOME Web, a Linux app whose windows come through
+# the Wayland bridge (wayland/). In the launcher and the Dock as any app
+# is; what it is given (a link) it opens.
+
+if ! command -v epiphany >/dev/null 2>&1; then
+    exec wmctl notify "Web Isn't Installed Yet" "It comes with the command-line tools, which are still being installed."
+fi
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    exec wmctl notify "Linux Apps Are Off" "Turn on Linux Apps in Settings to use Web."
+fi
+exec epiphany "$@"

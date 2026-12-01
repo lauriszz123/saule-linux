@@ -216,6 +216,9 @@ fn join(control: &mut dyn Control, name: &str, password: Option<&str>) -> io::Re
     if new {
         // The name as hex: whatever is in it, it needs no quoting.
         commands.push(format!("SET_NETWORK {id} ssid {}", hex(name)));
+        // Looked for by name as well, so that a network that does not
+        // say its name (a hidden one, joined as "Other Network") is found.
+        commands.push(format!("SET_NETWORK {id} scan_ssid 1"));
     }
     match password {
         Some(password) => commands.push(format!("SET_NETWORK {id} psk \"{password}\"")),
@@ -649,6 +652,7 @@ mod tests {
                 "LIST_NETWORKS",
                 "ADD_NETWORK",
                 "SET_NETWORK 2 ssid 486f6d65",
+                "SET_NETWORK 2 scan_ssid 1",
                 "SET_NETWORK 2 psk \"secret pass\"",
                 "SELECT_NETWORK 2",
             ]

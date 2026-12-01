@@ -1,0 +1,51 @@
+#!/bin/sh
+# open [-a APP] [-e] [-R] [PATH …]: each opened in its app, as on a Mac:
+# a folder in Files, a picture, PDF or Markdown file in Preview, a link
+# in Web, anything else in Editor. -a opens them in APP (or APP alone), -e in Editor, -R
+# shows the file in Files.
+app="" reveal=0
+while getopts a:eRt opt; do
+    case $opt in
+        a) app=$(echo "$OPTARG" | tr 'A-Z ' 'a-z-') ;;
+        e | t) app=editor ;;
+        R) reveal=1 ;;
+        *) echo "usage: open [-a APP] [-e] [-R] [PATH …]" >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ $# -eq 0 ]; then
+    if [ -n "$app" ]; then exec wmctl launch "$app"; fi
+    echo "usage: open [-a APP] [-e] [-R] [PATH …]" >&2
+    exit 2
+fi
+status=0
+for item in "$@"; do
+    case $item in
+        http://* | https://*)
+            # In Web, the system's web browser.
+            wmctl launch web "$item" || status=1
+            continue ;;
+    esac
+    if [ ! -e "$item" ]; then
+        echo "open: there is no $item" >&2
+        status=1; continue
+    fi
+    path=$(realpath "$item")
+    with=$app
+    if [ "$reveal" = 1 ]; then
+        with=files
+        path=$(dirname "$path")
+    elif [ -z "$with" ]; then
+        if [ -d "$path" ]; then
+            with=files
+        else
+            case $(echo "${path##*.}" | tr 'A-Z' 'a-z') in
+                png | jpg | jpeg | pdf | md | markdown) with=preview ;;
+                *) with=editor ;;
+            esac
+        fi
+    fi
+    wmctl launch "$with" "$path" || status=1
+done
+exit $status

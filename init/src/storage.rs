@@ -50,14 +50,24 @@ const E2FSCK: &str = "/sbin/e2fsck";
 /// tools (`TOOLS=1`): plain ext2, no journal, and nothing to check it with.
 const MKE2FS_BUSYBOX: &str = "/usr/bin/mke2fs";
 
-/// How the data disk is mounted. Synchronously: a write is on the disk
-/// when it returns, not seconds later. The machine may lose power at any
-/// moment (a netbook's battery; a QEMU window closed), and what is kept
-/// here is small and rarely written — settings, documents — so being slow
-/// to write costs little, and a setting changed a moment before the power
-/// went being lost costs more.
-const MOUNT_FLAGS: libc::c_ulong =
-    libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_SYNCHRONOUS | libc::MS_DIRSYNC;
+/// How the data disk is mounted. The machine may lose power at any moment
+/// (a netbook's battery; a QEMU window closed). With a journal (ext4, as
+/// the installer makes it) what is written, its contents with it, is
+/// committed every two seconds (`JOURNAL_COMMIT`; without `nodelalloc`
+/// a file's contents would follow up to half a minute later, and a file
+/// rewritten just before a power cut came back empty): a power cut loses
+/// at most that much, and never the file system. Without one (ext2, made
+/// by the tools' mke2fs) every write is on the disk when it returns. Not that way with a journal too: the
+/// disk holds the command-line tools and what is built and fetched with
+/// them (git, Neovim's plugins), thousands of small files, which written
+/// one at a time took the netbook minutes where seconds will do.
+const MOUNT_FLAGS: libc::c_ulong = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV;
+const UNJOURNALED_FLAGS: libc::c_ulong = libc::MS_SYNCHRONOUS | libc::MS_DIRSYNC;
+const JOURNAL_COMMIT: &str = "commit=2,nodelalloc";
+
+/// In the superblock: the features it has, and the one that is a journal.
+const EXT_COMPAT_AT: usize = 0x5C;
+const EXT_HAS_JOURNAL: u32 = 0x4;
 
 /// Where the one partition starts, in 512-byte sectors: at the first
 /// megabyte, as every partitioning tool has put it for years.
@@ -340,6 +350,24 @@ fn ext_label(device: &Path) -> Option<String> {
     label_in(&superblock)
 }
 
+/// Whether the ext file system on `device` has a journal.
+fn has_journal(device: &Path) -> bool {
+    let read = || -> std::io::Result<[u8; SUPERBLOCK_SIZE]> {
+        let mut file = File::open(device)?;
+        let mut superblock = [0u8; SUPERBLOCK_SIZE];
+        file.seek(SeekFrom::Start(SUPERBLOCK_OFFSET))?;
+        file.read_exact(&mut superblock)?;
+        Ok(superblock)
+    };
+    read().is_ok_and(|superblock| journal_in(&superblock))
+}
+
+fn journal_in(superblock: &[u8; SUPERBLOCK_SIZE]) -> bool {
+    let at = &superblock[EXT_COMPAT_AT..EXT_COMPAT_AT + 4];
+    label_in(superblock).is_some()
+        && u32::from_le_bytes([at[0], at[1], at[2], at[3]]) & EXT_HAS_JOURNAL != 0
+}
+
 /// The volume name in an ext superblock; `None` when the block isn't one.
 fn label_in(superblock: &[u8; SUPERBLOCK_SIZE]) -> Option<String> {
     let magic = u16::from_le_bytes([superblock[EXT_MAGIC_AT], superblock[EXT_MAGIC_AT + 1]]);
@@ -477,14 +505,21 @@ fn mount(device: &Path) -> std::io::Result<()> {
     let source = CString::new(device.as_os_str().as_encoded_bytes())?;
     let target = CString::new(MOUNT)?;
     let fstype = CString::new("ext4")?;
+    let journaled = has_journal(device);
+    let flags = if journaled {
+        MOUNT_FLAGS
+    } else {
+        MOUNT_FLAGS | UNJOURNALED_FLAGS
+    };
+    let options = CString::new(if journaled { JOURNAL_COMMIT } else { "" })?;
     // SAFETY: NUL-terminated strings that outlive the call.
     let result = unsafe {
         libc::mount(
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
-            MOUNT_FLAGS,
-            std::ptr::null(),
+            flags,
+            options.as_ptr().cast(),
         )
     };
     if result != 0 {
@@ -502,6 +537,15 @@ mod tests {
         block[EXT_MAGIC_AT..EXT_MAGIC_AT + 2].copy_from_slice(&magic.to_le_bytes());
         block[EXT_LABEL_AT.start..EXT_LABEL_AT.start + label.len()].copy_from_slice(label);
         block
+    }
+
+    #[test]
+    fn a_journal_is_read_from_the_features() {
+        let mut block = superblock(EXT_MAGIC, b"SAULE");
+        assert!(!journal_in(&block));
+        block[EXT_COMPAT_AT] = 0x3C; // dir_prealloc… with has_journal
+        assert!(journal_in(&block));
+        assert!(!journal_in(&superblock(0, b"")));
     }
 
     #[test]

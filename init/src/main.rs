@@ -2,11 +2,16 @@
 //!
 //! The kernel runs `/init` from the initramfs as the first process. Its jobs:
 //!
+//! 0. move the system out of rootfs into a tmpfs of its own, and start
+//!    again from there (`rootfs.rs`): sandboxes need a root they may
+//!    leave;
 //! 1. mount the kernel's file systems (`/proc`, `/sys`, `/dev`, …);
 //! 2. give the machine its name and print the banner, and mount the data
 //!    disk at `/data`, where what the session saves is kept across a
 //!    reboot (`storage.rs`), and with it the name and time zone the person
 //!    chose for the machine (`system.rs`);
+//!    The programs installed since are laid over the system's own from it
+//!    (`software.rs`).
 //! 3. mount, read only, the file system the machine started from, for the
 //!    apps it keeps there and not in memory (`disk.rs`);
 //! 4. start the **session** — `/bin/session`, a Saule program built with
@@ -36,6 +41,7 @@ mod account;
 mod cmdline;
 mod console;
 mod disk;
+mod firmware;
 mod installer;
 mod launcher;
 mod log;
@@ -43,10 +49,14 @@ mod mounts;
 mod output;
 mod person;
 mod power;
+mod rootfs;
 mod seat;
 mod services;
 mod session;
+mod software;
+mod standing;
 mod storage;
+mod swap;
 mod system;
 mod zone;
 
@@ -66,25 +76,62 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Out of rootfs first, where a sandbox's pivot_root cannot work: see
+    // `rootfs.rs`. Init starts again there, and comes on from here.
+    let moved = rootfs::leave();
+
     mounts::mount_system();
+    quiet_console();
     console::attach();
     power::install_signal_handlers();
     seat::start();
+    standing::disk_order(std::path::Path::new("/sys/block"));
+    // What firmware no driver here has a device for: deleted once the
+    // devices are found (`firmware.rs`).
+    firmware::let_go_of_unused();
 
-    let cmdline = Cmdline::read();
+    let mut cmdline = Cmdline::read();
     set_hostname();
     log::banner();
+    if let Some(said) = moved {
+        if said.starts_with("root: ") && said.contains(" moved into ") {
+            log::info(&said);
+        } else {
+            log::warn(&said);
+        }
+    }
     // From the stick, the disks are the installer's to decide about: a
     // blank one is not made a data disk behind its back.
     if cmdline.installer {
         installer::prepare();
     } else {
         storage::mount_data();
+        // Frame times and profiles for a report, where the data disk says
+        // so (`cmdline::DIAGNOSE`).
+        if cmdline.diagnose(std::path::Path::new(cmdline::DIAGNOSE)) {
+            log::info("diagnostics: frame times and profiles on (/data/system/diagnose)");
+        }
+        // What was installed after the system was, over its own programs.
+        if storage::mounted() {
+            software::attach();
+        }
         system::start();
     }
+    // Room beyond the memory there is: in memory compressed, and on the
+    // data disk where there is one (`swap.rs`).
+    swap::start();
     // The apps, which a stick and an installed system keep on the disk
     // and not in memory.
     disk::attach(cmdline.installer);
+    // Then what was installed since: anything waiting installed, and its
+    // commands linked in after the system's own.
+    if !cmdline.installer && storage::mounted() {
+        software::settle();
+    }
+    // Started from the stick: its own tools, read from it.
+    if cmdline.installer {
+        software::attach_medium();
+    }
     // The person's account is called after whoever the machine is for,
     // before anything looks it up by name; and a home it once shared with
     // the session's account is made its own.
@@ -98,6 +145,10 @@ fn main() {
         account::Account::find(cmdline::USER),
     ) {
         person::settle(&person, &session);
+        // And the settings the person's home starts with.
+        if !cmdline.installer && storage::mounted() {
+            software::seed_home(&person, &person::home_of(&person, Some(session.gid)));
+        }
     }
 
     // From the stick the session is the installer's, as root; what is
@@ -111,6 +162,19 @@ fn main() {
     launcher::start(&person, &cmdline.env);
 
     session::supervise(&cmdline);
+}
+
+/// A system installed by an older stick starts with `quiet` alone, which
+/// still shows the kernel's errors on the screen as the machine starts.
+/// From here on only what is critical is, as `loglevel=3` would have it;
+/// what the kernel says is in a report all the same. A `loglevel` the boot
+/// entry gives is left as it is.
+fn quiet_console() {
+    let options = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let words: Vec<&str> = options.split_whitespace().collect();
+    if words.contains(&"quiet") && !words.iter().any(|w| w.starts_with("loglevel=")) {
+        let _ = std::fs::write("/proc/sys/kernel/printk", "3");
+    }
 }
 
 /// Name the machine until somebody names it: after what it is, as its

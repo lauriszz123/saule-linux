@@ -5,6 +5,7 @@
 //! its WindowServer as `_windowserver`: it can reach the screen and the input
 //! devices through its groups, and nothing else root could.
 
+use crate::standing::Standing;
 use std::path::{Path, PathBuf};
 
 /// Where each account's private runtime directory lives (`XDG_RUNTIME_DIR`).
@@ -104,28 +105,48 @@ pub struct Switch {
     uid: libc::uid_t,
     gid: libc::gid_t,
     groups: Vec<libc::gid_t>,
+    sealed: bool,
+    /// Its share of the processor and the disk, and its place in line
+    /// when memory runs out (`standing.rs`): taken while still root.
+    standing: Standing,
 }
 
 impl Switch {
-    pub fn new(account: &Account) -> Switch {
+    /// For good: what runs as the account, and all it starts, can never
+    /// be more (see `apply`).
+    pub fn new(account: &Account, standing: Standing) -> Switch {
         Switch {
             uid: account.uid,
             gid: account.gid,
             groups: account.groups.clone(),
+            sealed: true,
+            standing,
+        }
+    }
+
+    /// For the person's own apps: the same, except that a set-uid program
+    /// still works. The one there is, sudo (saule-linux's sudo/), asks for
+    /// the person's password; the window manager and the system's services
+    /// stay sealed, and cannot.
+    pub fn for_person(account: &Account, standing: Standing) -> Switch {
+        Switch {
+            sealed: false,
+            ..Switch::new(account, standing)
         }
     }
 
     /// Become the account for good, in the forked child: groups first, then
     /// the group, then the user (after which none of it can be changed
-    /// back). `no_new_privs` keeps it that way across `exec`: no set-uid
-    /// program can hand root back.
+    /// back). When sealed, `no_new_privs` keeps it that way across `exec`:
+    /// no set-uid program can hand root back.
     pub fn apply(&self) -> std::io::Result<()> {
+        self.standing.apply();
         // SAFETY: plain syscalls; `groups` lives for the call.
         unsafe {
             if libc::setgroups(self.groups.len(), self.groups.as_ptr()) != 0
                 || libc::setgid(self.gid) != 0
                 || libc::setuid(self.uid) != 0
-                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || (self.sealed && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
             {
                 return Err(std::io::Error::last_os_error());
             }

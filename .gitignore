@@ -7,3 +7,7 @@
 /pdf/target/
 /password/target/
 /keys/
+/pkg/target/
+/sudo/target/
+/wayland/target/
+/wayland/build-libs/

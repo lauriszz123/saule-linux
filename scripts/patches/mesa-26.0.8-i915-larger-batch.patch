@@ -1,0 +1,31 @@
+Give the Gen3 driver (i915) a batch of 64 KB, not 4 KB.
+
+The driver writes every vertex of every triangle into the batch it hands
+the kernel (the vertex buffer path is still marked work in progress and
+is off: I915_DEBUG=vbuf), and a vertex is its place and every value the
+fragment shader is given, eighty bytes for a shape of a user interface. A
+batch of 4096 bytes holds the state and about ten triangles, so a frame
+of a window, two hundred shapes drawn in one call, was 36 batches: 36
+times the kernel was asked to run one, 180 requests to it in all, and
+the chip given its whole state again for each. On a GMA 3150 that was
+most of what a frame cost, about a third of a millisecond a shape, seen
+as the time `glFinish` took.
+
+With 64 KB the same frame is 2 batches, and the driver's own work on it
+(measured with no chip, the kernel's answers stood in for) is 0.14 ms
+where it was 0.24.
+
+Nothing in the driver depends on the size: the batch is a buffer of that
+size and a count of what is in it, and its relocations are libdrm's.
+
+--- a/src/gallium/winsys/i915/drm/i915_drm_winsys.c	2026-11-27 17:59:56.181191019 +0200
++++ b/src/gallium/winsys/i915/drm/i915_drm_winsys.c	2026-11-27 17:59:56.182322563 +0200
+@@ -71,7 +71,7 @@
+ 
+    idws->fd = drmFD;
+    idws->base.pci_id = deviceID;
+-   idws->max_batch_size = 1 * 4096;
++   idws->max_batch_size = 16 * 4096;
+ 
+    idws->base.aperture_size = i915_drm_aperture_size;
+    idws->base.destroy = i915_drm_winsys_destroy;

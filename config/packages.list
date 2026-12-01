@@ -1,0 +1,49 @@
+# The command-line tools Saule Linux comes with: Ubuntu 26.04's packages,
+# fetched when the system is built (`make packages`, into build/packages)
+# and installed on the data disk at the first start after it is installed
+# or updated (init's software.rs). What each needs comes with it. More
+# can be had after with `sudo pkg install NAME`.
+
+# Shells, the terminal's own, and help
+bash zsh zsh-autosuggestions zsh-syntax-highlighting tmux starship lsd fzf
+man-db manpages info
+
+# Editors
+neovim nano
+
+# What scripts expect a system to have
+coreutils findutils grep sed mawk tar gzip bzip2 xz-utils diffutils less
+ncurses-bin ncurses-term procps psmisc util-linux
+# and the languages a person's settings may ask for (en_US.UTF-8 is made
+# from it at the first start: init's software.rs)
+locales
+
+# Networking
+curl openssh-client rsync bind9-dnsutils iw iproute2 ethtool openssl
+ca-certificates gnupg
+
+# Seeing what the computer is doing
+htop lsof strace pciutils usbutils lm-sensors dmidecode
+
+# Files, archives and disks
+file tree zip unzip 7zip zstd ripgrep fd-find jq bsdextrautils
+exfatprogs dosfstools ntfs-3g parted
+
+# Programming
+git make gcc g++ libc6-dev python3 python3-pip
+
+# Fonts to choose from: for the system in Settings' Appearance, for the
+# terminal in its own settings
+fonts-inter fonts-liberation fonts-ubuntu fonts-jetbrains-mono fonts-firacode
+# and the whole DejaVu family (its Serif too), which Linux apps' text
+# falls back to (config/fonts.conf)
+fonts-dejavu-core
+
+# The web browser, GNOME Web (the "Web" app, through the Wayland bridge),
+# and what video on the web needs: GStreamer's codecs (YouTube's H.264
+# among them, by libav) and its way to the sound card
+epiphany-browser gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+gstreamer1.0-libav gstreamer1.0-alsa
+
+# Sound, pictures and video, and a voice for `say`
+alsa-utils mpv ffmpeg imagemagick espeak-ng

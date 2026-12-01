@@ -1,0 +1,4 @@
+#!/bin/sh
+# pbcopy: what comes in, put on the clipboard (as on a Mac).
+#   echo hello | pbcopy
+exec wmctl copy

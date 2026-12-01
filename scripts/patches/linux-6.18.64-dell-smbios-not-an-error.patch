@@ -1,0 +1,21 @@
+Say "Unable to run on non-Dell system" as information, not as an error.
+
+The Dell platform drivers are built into Saule Linux's one kernel, so that
+a Dell laptop's keys, keyboard light and radios work, and so they start on
+every machine. A distribution builds them as modules, which load only on a
+Dell; built in, dell-smbios looks, finds it is not on one, and stops, as
+it should. That is not an error, but it was said as one, and an error is
+printed on the screen as the machine starts, even with `quiet`: every
+machine that is not a Dell showed it.
+
+--- a/drivers/platform/x86/dell/dell-smbios-base.c	2026-11-27 19:11:49.094174527 +0200
++++ b/drivers/platform/x86/dell/dell-smbios-base.c	2026-11-27 19:11:49.095249030 +0200
+@@ -577,7 +577,7 @@
+ 	if (!dmi_find_device(DMI_DEV_TYPE_OEM_STRING, "Dell System", NULL) &&
+ 	    !dmi_find_device(DMI_DEV_TYPE_OEM_STRING, "Alienware", NULL) &&
+ 	    !dmi_find_device(DMI_DEV_TYPE_OEM_STRING, "www.dell.com", NULL)) {
+-		pr_err("Unable to run on non-Dell system\n");
++		pr_info("Unable to run on non-Dell system\n");
+ 		return -ENODEV;
+ 	}
+ 

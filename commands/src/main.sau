@@ -1,0 +1,74 @@
+-- wmctl: what a terminal asks of the window manager, which it has no
+-- window to ask through. The commands in ../bin (pbcopy, pbpaste,
+-- screencapture, say, caffeinate, open, diskutil) are each a few lines
+-- of shell around one of these:
+--
+--   wmctl paste                     the clipboard's text, printed
+--   wmctl copy                      what comes in, put on the clipboard
+--   wmctl shot MODE NAME DELAY      a screenshot (WmSettings.screenshot)
+--   wmctl play PATH                 a sound file played
+--   wmctl awake SECONDS             no dimming or locking for that long
+--   wmctl launch APP [ARGUMENT]     an app opened
+--   wmctl drive REQUEST             a drive request ("eject sdb1")
+--   wmctl notify TITLE BODY         a notification
+--
+-- Exits 1 when there is no window manager to ask, or it refused.
+
+from "wmapi" import WmService, WmSettings
+
+class Main
+  static local fn fail(said: string) -> nil
+    Io.stderr.write("wmctl: " .. said .. "\n")
+    Os.exit(1)
+  end
+
+  static local fn number(text: string?, otherwise: integer) -> integer
+    return (text as integer?) ?? otherwise
+  end
+
+  static fn main()
+    local args = Os.args()
+    local command = args[1] ?? ""
+    local wm: WmSettings? = nil
+    try
+      wm = WmSettings.connect(WmService.name)
+    catch e: string
+      Main.fail("there is no window manager to ask (" .. e .. ").")
+      return
+    end
+    local to = wm!
+    try
+      if command == "paste" then
+        Io.write(to.clipboardText())
+      elseif command == "copy" then
+        to.setClipboardText(Io.read("a") ?? "")
+      elseif command == "shot" then
+        to.screenshot(args[2] ?? "screen", args[3] ?? "", Main.number(args[4], 0))
+      elseif command == "play" then
+        if not to.playSound(args[2] ?? "") then
+          Main.fail("the sound could not be played.")
+        end
+      elseif command == "awake" then
+        to.stayAwake(Main.number(args[2], 60))
+      elseif command == "launch" then
+        local arguments: table<string> = {}
+        if args[3] != nil then
+          Table.insert(arguments, args[3]!)
+        end
+        if not to.launch(args[2] ?? "", arguments) then
+          Main.fail("there is no app “" .. (args[2] ?? "") .. "”.")
+        end
+      elseif command == "notify" then
+        to.notify(args[2] ?? "", args[3] ?? "")
+      elseif command == "drive" then
+        if not to.driveRequest(args[2] ?? "") then
+          Main.fail("the request could not be sent.")
+        end
+      else
+        Main.fail("usage: wmctl paste | copy | shot | play | awake | launch | drive | notify")
+      end
+    catch e: string
+      Main.fail(e)
+    end
+  end
+end
