@@ -14,6 +14,7 @@ export class InstallerApp extends App
     self.installation = Installation()
     -- Laid out for a tablet from the first page, where it is one.
     Form.check(0.0)
+    Look.useFonts()
     Look.setTablet(Form.tablet)
   end
 

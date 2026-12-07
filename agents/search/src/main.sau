@@ -1,0 +1,55 @@
+-- saule-search: what Spotlight finds among the person's files. The
+-- window manager runs as an account of its own and reads none of them,
+-- so this runs as the person (init starts it when the window manager
+-- asks: init/src/launcher.rs, "search"), offers itself to the window
+-- manager (`WmSettings.offerSearch`) and answers its questions
+-- (`SearchAgent.find`) with what it found (`WmSettings.found`).
+--
+-- It looks through the home folder by name and inside the text files
+-- (`Finder`), and ends when the window manager does: the next one asks
+-- for it again. Given a query (`saule-search notes`), it prints what it
+-- finds instead, a line each, and ends.
+
+from "wmapi" import FoundFile, SearchAgent, WmService, WmSettings
+from Finder import Finder
+
+class Agent implements SearchAgent
+  wm: WmSettings
+
+  fn init(wm: WmSettings)
+    self.wm = wm
+  end
+
+  fn find(serial: integer, query: string)
+    local files = Finder.find(query)
+    self.wm.found(serial, files)
+  end
+end
+
+class Main
+  static fn main()
+    local asked: string? = Os.args()[1]
+    if asked != nil then
+      for file in Finder.find(asked!) do
+        Io.write(file.app .. "\t" .. file.kind .. "\t" .. file.place .. "/" .. file.name .. "\t" .. file.line .. "\n")
+      end
+      return
+    end
+    local wm: WmSettings? = nil
+    try
+      wm = WmSettings.connect(WmService.name)
+    catch e: Error
+      Io.stderr.write("saule-search: there is no window manager (" .. e.message .. ")\n")
+      Os.exit(1)
+      return
+    end
+    local agent = Agent(wm!)
+    try
+      wm!.offerSearch(agent)
+      Looper.run()
+    catch e: Error
+      -- The window manager went: so does this.
+      Io.stderr.write("saule-search: " .. e.message .. "\n")
+    end
+  end
+end

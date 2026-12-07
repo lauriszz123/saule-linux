@@ -56,10 +56,37 @@ export class Look
   -- Keys on the screen under the page (a tablet's page with typing).
   static typing: boolean = false
 
+  -- The typeface of the system it installs: Inter where the stick has
+  -- it, its semibold for titles; else the engine's own.
+  static face: string = "/usr/share/fonts/truetype/inter/Inter-Regular.ttf"
+  static strong: string? = nil
+
+  static fn useFonts() -> nil
+    if not Os.exists(Look.face) then
+      return
+    end
+    TextStyle.systemFace = Look.face
+    local semibold = "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf"
+    if Os.exists(semibold) then
+      Look.strong = semibold
+    end
+  end
+
+  -- A title's style: large, in the semibold where there is one.
+  static fn titleStyle() -> TextStyle
+    return TextStyle(Look.text, Look.titleSize, Look.strong)
+  end
+
+  -- How wide a page's words run: no wider than reads well, on a tablet's
+  -- page as on a computer's card.
+  static fn textWidth() -> float
+    return Math.min(Look.width(440.0), 440.0)
+  end
+
   static fn setTablet(tablet: boolean) -> nil
     Look.tablet = tablet
     if tablet then
-      Look.titleSize = 28.0
+      Look.titleSize = 34.0
       Look.bodySize = 15.0
       Look.smallSize = 13.0
       Look.cardPadding = 24.0

@@ -11,10 +11,36 @@
 --   wmctl launch APP [ARGUMENT]     an app opened
 --   wmctl drive REQUEST             a drive request ("eject sdb1")
 --   wmctl notify TITLE BODY         a notification
+--   wmctl ask TITLE BODY [BUTTON…] [--reply WORD]
+--                                   a notification with buttons, or a
+--                                   field to answer in; waits, and
+--                                   prints the button's words, or the
+--                                   answer typed (nothing: clicked);
+--                                   exits 1 when it went unanswered
 --
 -- Exits 1 when there is no window manager to ask, or it refused.
 
-from "wmapi" import WmService, WmSettings
+from "wmapi" import WmAppEvents, WmService, WmSettings
+
+-- What `ask` hears back.
+class Answer implements WmAppEvents
+  notice: integer = 0
+  heard: boolean = false
+  said: string = ""
+
+  fn menuChosen(id: string)
+  end
+
+  fn noticeAnswered(notice: integer, action: string, reply: string)
+    if notice == self.notice then
+      self.heard = true
+      self.said = action
+      if action == "reply" then
+        self.said = reply
+      end
+    end
+  end
+end
 
 class Main
   static local fn fail(said: string) -> nil
@@ -24,6 +50,35 @@ class Main
 
   static local fn number(text: string?, otherwise: integer) -> integer
     return (text as integer?) ?? otherwise
+  end
+
+  -- A question as a notification, answered before this returns.
+  static local fn ask(to: WmSettings, args: table<string>) -> nil
+    local buttons: table<string> = {}
+    local reply = ""
+    local i = 4
+    while i <= #args do
+      if args[i] == "--reply" then
+        reply = args[i + 1] ?? "Reply"
+        i += 2
+      else
+        Table.insert(buttons, args[i]!)
+        i += 1
+      end
+    end
+    local answer = Answer()
+    to.listen(answer)
+    answer.notice = to.ask(args[2] ?? "", args[3] ?? "", buttons, reply)
+    if answer.notice == 0 then
+      Main.fail("the notification could not be shown.")
+    end
+    while not answer.heard do
+      Looper.dispatch(nil)
+    end
+    if answer.said == "dismissed" then
+      Os.exit(1)
+    end
+    Io.write(answer.said .. "\n")
   end
 
   static fn main()
@@ -60,12 +115,14 @@ class Main
         end
       elseif command == "notify" then
         to.notify(args[2] ?? "", args[3] ?? "")
+      elseif command == "ask" then
+        Main.ask(to, args)
       elseif command == "drive" then
         if not to.driveRequest(args[2] ?? "") then
           Main.fail("the request could not be sent.")
         end
       else
-        Main.fail("usage: wmctl paste | copy | shot | play | awake | launch | drive | notify")
+        Main.fail("usage: wmctl paste | copy | shot | play | awake | launch | drive | notify | ask")
       end
     catch e: Error
       Main.fail(e.message)

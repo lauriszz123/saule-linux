@@ -43,6 +43,8 @@
 #                  the build host (where Shine looks for them)
 #   FONTS_COMMON   optional: a directory of the fonts' common parts
 #                  (scripts/common-fonts.sh), installed beside them
+#   INTER          optional: the system's typeface (scripts/fetch-fonts.sh),
+#                  installed in /usr/share/fonts/truetype/inter
 #   WALLPAPERS     optional: a directory of wallpaper photographs (the
 #                  window manager's wallpapers/), installed in
 #                  /usr/share/saule/wallpapers
@@ -159,6 +161,19 @@ for font in $FONTS; do
         install -D -m 0644 "$part" "$STAGE$(dirname "$font")/$(basename "$part")"
     fi
 done
+
+# The system's typeface, its licence beside it, and the common parts.
+if [ -n "${INTER:-}" ] && [ -f "$INTER/Inter-Regular.ttf" ]; then
+    for font in "$INTER"/Inter-*.ttf; do
+        name=$(basename "$font")
+        install -D -m 0644 "$font" "$STAGE/usr/share/fonts/truetype/inter/$name"
+        part="${FONTS_COMMON:-}/${name%.*}.common.ttf"
+        if [ -n "${FONTS_COMMON:-}" ] && [ -f "$part" ]; then
+            install -D -m 0644 "$part" "$STAGE/usr/share/fonts/truetype/inter/$(basename "$part")"
+        fi
+    done
+    install -D -m 0644 "$INTER/LICENSE.txt" "$STAGE/usr/share/fonts/truetype/inter/LICENSE.txt"
+fi
 
 if [ -n "${WALLPAPERS:-}" ] && [ -d "$WALLPAPERS" ]; then
     for photo in "$WALLPAPERS"/*.jpg; do

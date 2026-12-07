@@ -21,6 +21,9 @@
 //!                               through ([`BRIDGE`]) run, or not
 //!   linux-app   ID              the Linux app whose desktop entry is
 //!                               ID opened, by the bridge (Spotlight)
+//!   search                      the search agent ([`SEARCH`]) run, if it
+//!                               is not: listed in the answer as the app
+//!                               `search`
 //!
 //! `ID` is the asker's own number for the app, by which it finds it in the
 //! answer: [`FOLDER`]`/apps`, a line for each app asked for and not yet
@@ -62,6 +65,12 @@ pub const FOLDER: &str = "/run/saule/launcher";
 pub const SERVICES: &str = "/run/saule/services";
 /// The apps that are installed: the only programs started.
 const APPS: &str = "/bin/apps";
+/// The search agent (saule-linux's `agents/search`): what Spotlight finds
+/// among the person's files, which the window manager does not read. It
+/// runs as the person, as the apps do, and is one of them in the answer,
+/// as `search`, so that it ends with the session and the window manager
+/// knows its process (it takes the agent's offer from that one only).
+const SEARCH: &str = "/bin/saule-search";
 
 /// The Wayland bridge (saule-linux's `wayland/`): Linux apps' windows as
 /// the display server's. Run as the person while Settings has Linux apps
@@ -467,6 +476,36 @@ fn act(request: &str) {
                 state.apps.retain(|app| &app.id != id);
                 state.apps.push(App {
                     id: id.clone(),
+                    pid: stands.0,
+                    stands: stands.1,
+                });
+            });
+            say();
+        }
+        ("search", _) => {
+            let running = with(|state| {
+                state
+                    .apps
+                    .iter()
+                    .any(|app| app.id == "search" && app.stands == Stands::Running)
+            });
+            if running == Some(true) {
+                return;
+            }
+            let stands = match spawn(Path::new(SEARCH), &[], standing::APP) {
+                Ok(pid) => {
+                    log::info(&format!("the search agent started as process {pid}"));
+                    (pid, Stands::Running)
+                }
+                Err(reason) => {
+                    log::warn(&format!("the search agent did not start: {reason}"));
+                    (0, Stands::Refused(reason))
+                }
+            };
+            with(|state| {
+                state.apps.retain(|app| app.id != "search");
+                state.apps.push(App {
+                    id: String::from("search"),
                     pid: stands.0,
                     stands: stands.1,
                 });

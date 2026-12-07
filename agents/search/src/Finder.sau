@@ -1,0 +1,274 @@
+-- Looking through the home folder for what Spotlight was asked: files and
+-- folders by name, and text files by what is in them.
+--
+-- What is in the home folder is read once and kept for a little while
+-- (`Finder.fresh`), as it changes far less often than letters are typed;
+-- and a text file's words are kept until it changes, up to `Finder.kept`
+-- bytes of them in all. Hidden folders, and what is too big to be text a
+-- person wrote, are left out.
+
+from "fileskit" import Entry, Folder, Places, Said
+from "wmapi" import FoundFile
+
+export class Finder
+  -- How long what was read of the folders is trusted, in seconds; how
+  -- much of them is read at most; how many answers are given.
+  static fresh: float = 15.0
+  static mostFolders: integer = 400
+  static mostEntries: integer = 5000
+  static mostFound: integer = 12
+
+  -- The largest file looked inside, and how much is kept in all.
+  static largest: integer = 256 * 1024
+  static kept: integer = 6 * 1024 * 1024
+
+  -- How many lines a preview has, and how long it may be.
+  static previewLines: integer = 14
+  static previewLength: integer = 1200
+
+  static local entries: table<Entry> = {}
+  static local readAt: float = -1000.0
+
+  -- A text file's words, in small letters, and when the file was changed
+  -- when they were read; and how many bytes are kept.
+  static local texts: table<string, string> = {}
+  static local textAt: table<string, integer> = {}
+  static local holding: integer = 0
+
+  static fn find(query: string) -> table<FoundFile>
+    local wanted = String.lower(String.trim(query))
+    local out: table<FoundFile> = {}
+    if String.len(wanted) < 2 then
+      return out
+    end
+    Finder.look()
+
+    -- By name: those whose names start with it first, as Spotlight puts
+    -- them.
+    local starts: table<Entry> = {}
+    local holds: table<Entry> = {}
+    for entry in Finder.entries do
+      local name = String.lower(entry.name)
+      if String.starts(name, wanted) then
+        Table.insert(starts, entry)
+      elseif String.contains(name, wanted) then
+        Table.insert(holds, entry)
+      end
+    end
+    local named: table<string, boolean> = {}
+    for group in {starts, holds} do
+      for entry in group do
+        if #out < Finder.mostFound then
+          named[entry.path] = true
+          Table.insert(out, Finder.found(entry, ""))
+        end
+      end
+    end
+
+    -- Inside: the text files, for the first line that holds it.
+    for entry in Finder.entries do
+      if #out >= Finder.mostFound then
+        break
+      end
+      if named[entry.path] == nil and Finder.texty(entry) then
+        local text = Finder.text(entry)
+        local at, ends = String.find(text, wanted, 1)
+        if at != nil then
+          Table.insert(out, Finder.found(entry, Finder.lineAt(entry, at!)))
+        end
+      end
+    end
+    return out
+  end
+
+  -- What is in the home folder, read again when it is no longer fresh:
+  -- folder by folder from the top, as far as the limits go.
+  static local fn look() -> nil
+    if Os.clock() - Finder.readAt < Finder.fresh then
+      return
+    end
+    Finder.readAt = Os.clock()
+    local all: table<Entry> = {}
+    local queue: table<string> = {Places.home()}
+    local at = 1
+    while at <= #queue and at <= Finder.mostFolders and #all < Finder.mostEntries do
+      local inside = Folder.list(queue[at]!, false, false)
+      at += 1
+      if inside != nil then
+        for entry in inside! do
+          if not entry.hidden() then
+            Table.insert(all, entry)
+            if entry.folder then
+              Table.insert(queue, entry.path)
+            end
+          end
+        end
+      end
+    end
+    Finder.entries = all
+  end
+
+  -- Whether `entry` is text a person would look inside.
+  static local fn texty(entry: Entry) -> boolean
+    if entry.folder or entry.size > Finder.largest then
+      return false
+    end
+    return match entry.extension()
+      case "txt" then true
+      case "md" then true
+      case "markdown" then true
+      case "sau" then true
+      case "conf" then true
+      case "config" then true
+      case "json" then true
+      case "toml" then true
+      case "yml" then true
+      case "yaml" then true
+      case "sh" then true
+      case "log" then true
+      case "rs" then true
+      case "c" then true
+      case "h" then true
+      case "py" then true
+      case "html" then true
+      case "css" then true
+      case "js" then true
+      case "xml" then true
+      case "csv" then true
+      case "ini" then true
+      case _ then false
+    end
+  end
+
+  -- `entry`'s words in small letters: kept from before, if it has not
+  -- changed since.
+  static local fn text(entry: Entry) -> string
+    local path = entry.path
+    local seen: integer? = Finder.textAt[path]
+    local kept: string? = Finder.texts[path]
+    if seen != nil and seen! == entry.modified and kept != nil then
+      return kept!
+    end
+    local words = String.lower(Finder.read(path))
+    local before: string? = Finder.texts[path]
+    if before != nil then
+      Finder.holding -= String.len(before!)
+    end
+    if Finder.holding + String.len(words) <= Finder.kept then
+      Finder.texts[path] = words
+      Finder.textAt[path] = entry.modified
+      Finder.holding += String.len(words)
+    end
+    return words
+  end
+
+  static local fn read(path: string) -> string
+    try
+      local file = Io.open(path, IoMode.Read)
+      if file == nil then
+        return ""
+      end
+      local text = file!.read("a") ?? ""
+      file!.close()
+      return text
+    catch e: Error
+      return ""
+    end
+  end
+
+  -- The line of `entry` that holds byte `at` of it, trimmed and cut
+  -- short.
+  static local fn lineAt(entry: Entry, at: integer) -> string
+    local text = Finder.read(entry.path)
+    local first = at
+    while first > 1 and String.sub(text, first - 1, first - 1) != "\n" do
+      first -= 1
+    end
+    local last = at
+    local length = String.len(text)
+    while last < length and String.sub(text, last + 1, last + 1) != "\n" do
+      last += 1
+    end
+    local line = String.trim(String.sub(text, first, last))
+    if String.len(line) > 120 then
+      line = String.sub(line, 1, 117) .. "…"
+    end
+    return line
+  end
+
+  -- `entry` as Spotlight shows it.
+  static local fn found(entry: Entry, line: string) -> FoundFile
+    local file = FoundFile()
+    file.path = entry.path
+    file.name = entry.name
+    file.place = Finder.place(entry.path)
+    file.kind = entry.kind()
+    file.line = line
+    file.modified = Said.date(entry.modified)
+    if entry.folder then
+      file.app = "files"
+      file.preview = Finder.inside(entry.path)
+    else
+      file.app = "editor"
+      if entry.previewed() then
+        file.app = "preview"
+      end
+      file.size = Said.size(entry.size)
+      -- Text shows its first lines, whichever app it opens in (Markdown
+      -- in Preview).
+      if Finder.texty(entry) then
+        file.preview = Finder.opening(entry.path)
+      end
+    end
+    return file
+  end
+
+  -- The folder `path` is in, the home written as "~".
+  static local fn place(path: string) -> string
+    local parts = String.split(path, "/")
+    Table.remove(parts, #parts)
+    local folder = String.join("/", parts)
+    local home = Places.home()
+    if String.starts(folder, home) then
+      folder = "~" .. String.sub(folder, String.len(home) + 1)
+    end
+    return folder
+  end
+
+  -- A text file's first lines.
+  static local fn opening(path: string) -> string
+    local lines = String.split(Finder.read(path), "\n")
+    local out: table<string> = {}
+    for line in lines do
+      if #out >= Finder.previewLines then
+        break
+      end
+      Table.insert(out, line)
+    end
+    local text = String.join("\n", out)
+    if String.len(text) > Finder.previewLength then
+      text = String.sub(text, 1, Finder.previewLength)
+    end
+    return text
+  end
+
+  -- What a folder holds, a name a line.
+  static local fn inside(path: string) -> string
+    local entries = Folder.list(path, false, true)
+    if entries == nil then
+      return ""
+    end
+    local out: table<string> = {}
+    for entry in entries! do
+      if #out >= Finder.previewLines then
+        break
+      end
+      local name = entry.name
+      if entry.folder then
+        name = name .. "/"
+      end
+      Table.insert(out, name)
+    end
+    return String.join("\n", out)
+  end
+end

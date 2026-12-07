@@ -95,6 +95,9 @@ IMAGE_APPS := $(BUILD)/image-apps
 # What a terminal asks the window manager (commands/): wmctl, and the
 # Mac's commands around it (open, pbcopy, say, …), beside the apps.
 WMCTL := $(BUILD)/wmctl
+# Spotlight's reader of the person's files (agents/search), which init
+# starts as the person when the window manager asks: beside wmctl.
+SEARCH_AGENT := $(BUILD)/saule-search
 # 1: the apps, and what only they run, are left out of the initramfs. A
 # stick and an installed system keep them as files beside it, which init
 # mounts (init/src/disk.rs), so that they are read from the disk when
@@ -246,6 +249,11 @@ XKB         ?= $(wildcard /usr/share/X11/xkb)
 FONTS       ?= $(wildcard /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
                           /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
                           /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf)
+# The system's typeface, Inter (scripts/fetch-fonts.sh): installed in
+# /usr/share/fonts/truetype/inter, the font every app draws in unless
+# another is chosen. INTER= leaves it out, and the system's is DejaVu.
+INTER       ?= $(BUILD)/inter
+INTER_FONTS  = $(if $(INTER),$(addprefix $(INTER)/,Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf Inter-Bold.ttf))
 # Where each font's common part is made (scripts/common-fonts.sh): the
 # few hundred characters most text is made of, which is all a program
 # reads of a font as it starts.
@@ -383,7 +391,8 @@ init:
 	$(if $(WIFI_DIR),scripts/fetch-wifi.sh $(WIFI_DIR))
 	$(if $(BLUETOOTH_DIR),scripts/fetch-bluetooth.sh $(BLUETOOTH_DIR))
 	scripts/fetch-graphics-firmware.sh $(GRAPHICS_FIRMWARE)
-	$(if $(FONTS),scripts/common-fonts.sh $(FONTS_COMMON) $(FONTS))
+	$(if $(INTER),scripts/fetch-fonts.sh $(INTER))
+	$(if $(FONTS),scripts/common-fonts.sh $(FONTS_COMMON) $(FONTS) $(INTER_FONTS))
 
 test:
 	cd init && cargo test
@@ -439,6 +448,7 @@ image-apps:
 		$(SAULE) build $$app -o $(IMAGE_APPS)/$${name:-$$(basename $$app)} --shared=$(RUNTIME) || exit 1; \
 	done
 	$(SAULE) build commands -o $(WMCTL) --shared=$(RUNTIME)
+	$(SAULE) build agents/search -o $(SEARCH_AGENT) --shared=$(RUNTIME)
 
 initramfs: init session image-apps $(GEN_CPIO)
 	@test "$(DEBUG)" != 1 -o -n "$(BUSYBOX)" || { echo "DEBUG=1 needs busybox (apt install busybox-static) or BUSYBOX=/path"; exit 1; }
@@ -446,7 +456,7 @@ initramfs: init session image-apps $(GEN_CPIO)
 	STAGE=$(BUILD)/rootfs GEN_INIT_CPIO=$(GEN_CPIO) INIT=$(INIT) SESSION=$(SESSION) \
 	ROOTFS=rootfs BUSYBOX=$(INITRAMFS_BUSYBOX) TOOLS_BUSYBOX=$(INITRAMFS_TOOLS) \
 	APPS_DIR=$(if $(filter 1,$(ON_DISK)),,$(IMAGE_APPS)) SAULE_RUNTIME="$(SAULE)" \
-	NATIVE_LIBS="$(NATIVE_LIBS)" FONTS="$(FONTS)" FONTS_COMMON="$(FONTS_COMMON)" DRIVERS_DIR="$(DRIVERS_DIR)" \
+	NATIVE_LIBS="$(NATIVE_LIBS)" FONTS="$(FONTS)" FONTS_COMMON="$(FONTS_COMMON)" INTER="$(INTER)" DRIVERS_DIR="$(DRIVERS_DIR)" \
 	FS_TOOLS="$(FS_TOOLS)" ZONEINFO="$(ZONEINFO)" \
 	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" SUDO="$(SUDO)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
 	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" PCI_IDS="$(PCI_IDS)" \
@@ -513,7 +523,7 @@ usb-image: kernel installer $(GEN_CPIO)
 	cp $(IMAGE_APPS)/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps/
 	install -m 0755 $(PDF) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-pdf
 	install -m 0755 $(PKG) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/pkg
-	install -m 0755 $(WMCTL) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
+	install -m 0755 $(WMCTL) $(SEARCH_AGENT) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
 	install -m 0755 $(WAYLAND) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-wayland
 	install -m 0755 commands/apps/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps/
 	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
