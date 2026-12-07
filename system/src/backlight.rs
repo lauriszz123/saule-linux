@@ -12,7 +12,9 @@
 //!                              monitor, a virtual machine)
 //!
 //! The request: `brightness 0..100`. Nothing asked for is dark: the
-//! lowest is the dimmest the screen can still be read at.
+//! lowest is the dimmest the screen can still be read at. Dark is its
+//! own request, `screen off` (and `screen on`): the light's power, as a
+//! tablet's power button turns the screen off.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,23 @@ impl Backlight {
             let _ = fs::write(folder.join("brightness"), raw(percent, most).to_string());
         }
         self.say();
+    }
+
+    /// `screen off`: the backlight's power cut, as a tablet's power
+    /// button does, its brightness kept for `screen on`. Where there is no
+    /// backlight (a monitor, a virtual machine) nothing is done: the
+    /// window manager covers the screen in black either way.
+    pub fn screen(&self, rest: &str) {
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        // The framebuffer blanking levels: 0 on, 4 powered down.
+        let level = match rest.trim() {
+            "off" => "4",
+            "on" => "0",
+            _ => return,
+        };
+        let _ = fs::write(folder.join("bl_power"), level);
     }
 
     fn say(&self) {

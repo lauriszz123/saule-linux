@@ -32,8 +32,8 @@ class Main
     local wm: WmSettings? = nil
     try
       wm = WmSettings.connect(WmService.name)
-    catch e: string
-      Main.fail("there is no window manager to ask (" .. e .. ").")
+    catch e: Error
+      Main.fail("there is no window manager to ask (" .. e.message .. ").")
       return
     end
     local to = wm!
@@ -67,8 +67,8 @@ class Main
       else
         Main.fail("usage: wmctl paste | copy | shot | play | awake | launch | drive | notify")
       end
-    catch e: string
-      Main.fail(e)
+    catch e: Error
+      Main.fail(e.message)
     end
   end
 end

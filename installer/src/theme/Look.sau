@@ -2,7 +2,8 @@
 -- system's own first wallpaper behind a dark card, as the desktop it
 -- installs will look.
 
-from uikit import Color, TextStyle, ThemeData
+import shine
+from uikit import Color, EdgeInsets, TextStyle, ThemeData
 
 export class Look
   -- The sky behind the card, from its top left to its bottom right.
@@ -36,6 +37,70 @@ export class Look
   static titleSize: float = 22.0
   static bodySize: float = 13.0
   static smallSize: float = 11.0
+
+  -- Typed text, a field's room round it, a button's, and its corners.
+  static entrySize: float = 14.0
+  static entryPadding: EdgeInsets = EdgeInsets.symmetric(horizontal: 10.0, vertical: 8.0)
+  static buttonPadding: EdgeInsets = EdgeInsets.symmetric(horizontal: 18.0, vertical: 8.0)
+  static buttonRadius: float = 8.0
+  -- A row in a list's room above and below its words, and the sun's size
+  -- at the top of a page.
+  static rowPadding: float = 7.0
+  static markSize: float = 56.0
+
+  -- Laid out for a tablet (`setTablet`): the page fills the screen,
+  -- upright, everything larger to be touched, the buttons one above
+  -- another across the foot, and keys on the screen where there is
+  -- typing.
+  static tablet: boolean = false
+  -- Keys on the screen under the page (a tablet's page with typing).
+  static typing: boolean = false
+
+  static fn setTablet(tablet: boolean) -> nil
+    Look.tablet = tablet
+    if tablet then
+      Look.titleSize = 28.0
+      Look.bodySize = 15.0
+      Look.smallSize = 13.0
+      Look.cardPadding = 24.0
+      Look.entrySize = 17.0
+      Look.entryPadding = EdgeInsets.symmetric(horizontal: 14.0, vertical: 12.0)
+      Look.buttonPadding = EdgeInsets.symmetric(horizontal: 18.0, vertical: 14.0)
+      Look.buttonRadius = 12.0
+      Look.rowPadding = 13.0
+      Look.markSize = 72.0
+    else
+      Look.titleSize = 22.0
+      Look.bodySize = 13.0
+      Look.smallSize = 11.0
+      Look.cardPadding = 28.0
+      Look.entrySize = 14.0
+      Look.entryPadding = EdgeInsets.symmetric(horizontal: 10.0, vertical: 8.0)
+      Look.buttonPadding = EdgeInsets.symmetric(horizontal: 18.0, vertical: 8.0)
+      Look.buttonRadius = 8.0
+      Look.rowPadding = 7.0
+      Look.markSize = 56.0
+    end
+  end
+
+  -- How wide something a page shows is: `width` on a computer's card, as
+  -- wide as the page is on a tablet's screen.
+  static fn width(width: float) -> float
+    if not Look.tablet then
+      return width
+    end
+    local w, _h = Window.getSize()
+    return (w as float) / Window.getScale() - 2.0 * Look.cardPadding
+  end
+
+  -- How tall a list is: `height` on a computer, taller on a tablet's
+  -- upright screen.
+  static fn listHeight(height: float) -> float
+    if Look.tablet then
+      return height * 1.6
+    end
+    return height
+  end
 
   -- uikit's own controls (the progress bar) in these colours.
   static fn theme() -> ThemeData

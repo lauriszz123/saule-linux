@@ -12,7 +12,9 @@
 #
 # For a PC with UEFI and no BIOS (most made since about 2012), EFI_IMAGE: a
 # small FAT file system holding GRUB as EFI/BOOT/BOOTX64.EFI, the one place
-# UEFI firmware looks on a disk nobody has told it about. It is written
+# UEFI firmware looks on a disk nobody has told it about; and beside it
+# EFI/BOOT/BOOTIA32.EFI, a 32-bit GRUB, for firmware that is 32-bit on a
+# 64-bit processor (Bay Trail tablets). It is written
 # whole to a partition of its own (the "EFI system partition").
 #
 # `saule-install` puts all three on a disk: install/src/grub.rs says how.
@@ -62,6 +64,11 @@ find_file() {
 mkimage=$(find_file usr/bin/grub-mkimage grub-common)
 bios=$(dirname "$(find_file usr/lib/grub/i386-pc/boot.img grub-pc-bin)")
 efi=$(dirname "$(find_file usr/lib/grub/x86_64-efi/normal.mod grub-efi-amd64-bin)")
+# Tablets of 2014–2016 (Intel's Bay Trail and Cherry Trail Atoms) have a
+# 64-bit processor and 32-bit UEFI firmware: they start EFI/BOOT/BOOTIA32.EFI
+# and nothing else. Their GRUB is a 32-bit one, which starts the same 64-bit
+# kernel (built with CONFIG_EFI_MIXED to call the 32-bit firmware).
+efi32=$(dirname "$(find_file usr/lib/grub/i386-efi/normal.mod grub-efi-ia32-bin)")
 mkfs_fat=$(find_file usr/sbin/mkfs.fat dosfstools)
 mcopy=$(find_file usr/bin/mcopy mtools)
 mmd=$(find_file usr/bin/mmd mtools)
@@ -84,11 +91,14 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$mkimage" --format=x86_64-efi --directory="$efi" --output="$work/BOOTX64.EFI" \
     --prefix="$prefix" $modules
+"$mkimage" --format=i386-efi --directory="$efi32" --output="$work/BOOTIA32.EFI" \
+    --prefix="$prefix" $modules
 
 rm -f "$efi_image"
 truncate -s "${efi_megabytes}M" "$efi_image"
 "$mkfs_fat" -F 32 -s 1 -n SAULE-EFI "$efi_image" >/dev/null
 "$mmd" -i "$efi_image" ::/EFI ::/EFI/BOOT
 "$mcopy" -i "$efi_image" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+"$mcopy" -i "$efi_image" "$work/BOOTIA32.EFI" ::/EFI/BOOT/BOOTIA32.EFI
 
 echo "grub: $out/core.img ($(du -h "$out/core.img" | cut -f1)), $efi_image ($(du -h "$work/BOOTX64.EFI" | cut -f1) of GRUB)"

@@ -5,3 +5,4 @@ export from Numbers import *
 export from Disk import *
 export from Tool import *
 export from Installation import *
+export from Form import *

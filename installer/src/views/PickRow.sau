@@ -26,7 +26,7 @@ export class PickRow extends View
       show(name.lineLimit(1))
       Spacer()
     end
-    local inset = EdgeInsets.symmetric(horizontal: 12.0, vertical: 7.0)
+    local inset = EdgeInsets.symmetric(horizontal: 12.0, vertical: Look.rowPadding)
     local shown = row.padding(insets: inset).background(fill, 8.0)
     return GestureArea(child: shown, onTap: self.onChosen)
   end

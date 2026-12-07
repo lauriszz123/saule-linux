@@ -57,7 +57,7 @@ export class ChooseDisk extends View
     return Step(
       title: "Select a Disk",
       said: "Saule Linux is installed on an entire disk.",
-      content: ScrollView(child: list).frame(width: 460.0, height: 176.0),
+      content: ScrollView(child: list).frame(width: Look.width(460.0), height: Look.listHeight(176.0)),
       aside: {Choice.quiet("Back", back)},
       forward: {Choice.main("Continue", onward, installation.chosen > 0)}
     )

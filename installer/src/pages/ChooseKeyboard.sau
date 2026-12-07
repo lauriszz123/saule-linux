@@ -92,14 +92,14 @@ export class ChooseKeyboard extends View
     local trial = Entry(tried.text(""), "Type here to test the layout", typed, entered)
     local content = VStack(alignment: fill, spacing: 8.0) do
       show(search)
-      ScrollView(child: list).frame(height: 104.0)
+      ScrollView(child: list).frame(height: Look.listHeight(104.0))
       show(trial)
     end
 
     return Step(
       title: "Select Your Keyboard Layout",
       said: "Choose the layout that matches this keyboard. Current layout: " .. installation.layoutName() .. ".",
-      content: content.frame(width: 400.0),
+      content: content.frame(width: Look.width(400.0)),
       aside: {Choice.quiet("Back", back)},
       forward: {Choice.main("Continue", onward)}
     )

@@ -37,6 +37,7 @@
 //!   input 0..100             the microphone's level; `input-mute 0|1`
 //!   output N                 play through sound card N
 //!   brightness 0..100        the screen's backlight (`backlight.rs`)
+//!   screen on|off            its light on or off (a tablet's power button)
 //!   eject DEVICE             let go of a drive that is plugged in
 //!                            (`disks.rs`)
 //!   clock sync               ask a time server the time now (`clock.rs`)
@@ -62,6 +63,7 @@ mod bluetooth;
 mod clock;
 mod disks;
 mod files;
+mod form;
 mod login;
 mod network;
 mod power;
@@ -102,6 +104,7 @@ fn main() {
     power::start();
     power::watch_lid();
     power::watch_supply();
+    form::watch();
 
     requests::serve(|request| {
         let (word, rest) = request.split_once(' ').unwrap_or((request, ""));
@@ -110,6 +113,7 @@ fn main() {
             "power" => power::ask(rest),
             "volume" | "mute" | "input" | "input-mute" | "output" => sound.ask(word, rest),
             "brightness" => backlight.ask(rest),
+            "screen" => backlight.screen(rest),
             "eject" | "mount" | "erase" => disks.ask(word, rest),
             "clock" => clock.ask(rest),
             "bluetooth" => bluetooth.ask(rest),

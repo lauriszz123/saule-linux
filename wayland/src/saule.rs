@@ -382,6 +382,13 @@ impl Display {
         self.tell(key, "setApp", vec![Wire::Str(format!("{entry}\t{name}"))]);
     }
 
+    /// Ask for window `key` to fill the screen, or to be shown as before:
+    /// what an app asks for with xdg_toplevel's set_fullscreen (a video, a
+    /// browser's F11).
+    pub fn set_fullscreen(&mut self, key: u64, on: bool) {
+        self.tell(key, "setFullscreen", vec![Wire::Bool(on)]);
+    }
+
     pub fn set_cursor(&mut self, key: u64, name: &str) {
         self.tell(key, "setCursor", vec![Wire::Str(name.to_string())]);
     }

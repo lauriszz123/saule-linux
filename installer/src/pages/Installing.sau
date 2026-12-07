@@ -20,7 +20,7 @@ export class Installing extends View
     local bar = ProgressView(value: installation.shown, height: 8.0)
 
     local content = VStack(alignment: StackAlignment.Center, spacing: 14.0) do
-      bar.frame(width: 380.0)
+      bar.frame(width: Look.width(380.0))
       show(advice.font(Look.smallSize).foregroundStyle(Look.dimText))
     end
 

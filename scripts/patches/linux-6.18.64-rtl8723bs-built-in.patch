@@ -1,0 +1,14 @@
+The RTL8723BS Wi-Fi driver (Bay Trail tablets: the Acer Iconia Tab 8W)
+may only be built as a module, and Saule Linux's kernel has none: every
+driver is built in. Nothing in the driver needs it to be a module.
+
+--- a/drivers/staging/rtl8723bs/Kconfig
++++ b/drivers/staging/rtl8723bs/Kconfig
+@@ -2,7 +2,6 @@
+ config RTL8723BS
+ 	tristate "Realtek RTL8723BS SDIO Wireless LAN NIC driver"
+ 	depends on WLAN && MMC && CFG80211
+-	depends on m
+ 	select CRYPTO
+ 	select CRYPTO_LIB_AES
+ 	select CRYPTO_LIB_ARC4

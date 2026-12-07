@@ -15,6 +15,8 @@
 #                    this terminal (Ctrl-A X quits)
 #   --bios-log FILE  write SeaBIOS's debug output to FILE
 #   --no-kvm         emulate the CPU in software even when KVM is available
+#   --screen WxH     the screen's pixels (default 1024x600, the netbook's);
+#                    800x1280 is the Iconia Tab 8W's panel, upright
 #   --memory SIZE    RAM, e.g. 2G for a netbook with its memory upgraded
 #                    (default 1G, as the 1001sa ships)
 #   --slow[=PERCENT] run about as fast as the real netbook: KVM, with the
@@ -130,7 +132,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 
 # What the options set. `append` grows as the machine is put together:
 # several parts of it need a kernel option of their own.
-usb= stick= kernel= initrd= append= nographic=0 bios_log= kvm=1 slow= memory=1G vesa=0 efi=0
+usb= stick= kernel= initrd= append= nographic=0 bios_log= kvm=1 slow= memory=1G screen=1024x600 vesa=0 efi=0
 # The 3D card: 1 or 0 as asked, `auto` to go by what this machine can do.
 # And the sound and the network cable, there unless turned off.
 gl=auto sound=1 net=1
@@ -171,6 +173,7 @@ parse_options() {
             --slow)      slow=8;                                   shift ;;
             --slow=*)    slow=${1#--slow=};                        shift ;;
             --memory)    memory=${2:?--memory needs a size, e.g. 2G}; shift 2 ;;
+            --screen)    screen=${2:?--screen needs WxH, e.g. 800x1280}; shift 2 ;;
             --)          shift; extra=("$@"); return ;;
             -h|--help)   sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *)           fail "unknown option $1 (try --help)" 2 ;;
@@ -393,9 +396,9 @@ add_screen() {
         args+=(-vga std)
         append="vga=0x318 initcall_blacklist=bochs_pci_driver_init $append"
     elif [ "$gl" = 1 ]; then
-        args+=(-vga none -device virtio-vga-gl,xres=1024,yres=600)
+        args+=(-vga none -device virtio-vga-gl,xres=${screen%x*},yres=${screen#*x})
     else
-        args+=(-vga none -device virtio-vga,xres=1024,yres=600)
+        args+=(-vga none -device virtio-vga,xres=${screen%x*},yres=${screen#*x})
     fi
 }
 
@@ -442,7 +445,7 @@ add_boot_medium() {
         # than the window growing to the netbook's screen. Shine takes a
         # mode given here over the preferred one.
         if [ "$vesa" = 0 ]; then
-            append="video=Virtual-1:1024x600 $append"
+            append="video=Virtual-1:$screen $append"
         fi
         # The last console= is the one /dev/console — and so the session —
         # uses.

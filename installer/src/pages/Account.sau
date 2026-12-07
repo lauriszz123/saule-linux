@@ -95,7 +95,7 @@ export class Account extends View
     return Step(
       title: "Create a Computer Account",
       said: "Enter a full name, an account name and a password. The password is required when the computer starts.",
-      content: content.frame(width: 320.0),
+      content: content.frame(width: Look.width(320.0)),
       aside: {Choice.quiet("Back", back)},
       forward: {Choice.main("Continue", onward, problem == "")}
     )

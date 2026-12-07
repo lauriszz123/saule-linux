@@ -6,11 +6,6 @@ from uikit import *
 from theme import Look
 
 export class Choice
-  static padding: EdgeInsets = EdgeInsets.symmetric(
-    horizontal: 18.0,
-    vertical: 8.0
-  )
-
   -- The way forward: in the accent, and where the keyboard starts.
   static fn main(label: string, onPressed: Action, enabled: boolean = true) -> View
     return Button(
@@ -19,8 +14,8 @@ export class Choice
       color: Look.accent,
       textColor: Look.text,
       textSize: Look.bodySize,
-      padding: Choice.padding,
-      radius: 8.0,
+      padding: Look.buttonPadding,
+      radius: Look.buttonRadius,
       enabled: enabled,
       autofocus: enabled
     )
@@ -34,8 +29,8 @@ export class Choice
       color: Look.quiet,
       textColor: Look.text,
       textSize: Look.bodySize,
-      padding: Choice.padding,
-      radius: 8.0
+      padding: Look.buttonPadding,
+      radius: Look.buttonRadius
     )
   end
 
@@ -48,8 +43,8 @@ export class Choice
       color: Look.danger,
       textColor: Look.text,
       textSize: Look.bodySize,
-      padding: Choice.padding,
-      radius: 8.0
+      padding: Look.buttonPadding,
+      radius: Look.buttonRadius
     )
   end
 end

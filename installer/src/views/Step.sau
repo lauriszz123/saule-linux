@@ -57,18 +57,36 @@ export class Step extends View
     local centred = said.lineLimit(4).multilineTextAlignment(TextAlign.Center)
 
     local foot: table<View> = {}
-    for button in self.aside do
-      Table.insert(foot, button)
+    local buttons: View = Spacer()
+    if Look.tablet then
+      -- On a tablet, one above another across the page, the way forward
+      -- on top, as an iPad's setup has them.
+      for button in self.forward do
+        Table.insert(foot, button)
+      end
+      for button in self.aside do
+        Table.insert(foot, button)
+      end
+      buttons = VStack(alignment: StackAlignment.Fill, spacing: 10.0, children: foot)
+    else
+      for button in self.aside do
+        Table.insert(foot, button)
+      end
+      Table.insert(foot, Spacer())
+      for button in self.forward do
+        Table.insert(foot, button)
+      end
+      buttons = HStack(
+        alignment: StackAlignment.Center,
+        spacing: 10.0,
+        children: foot
+      )
     end
-    Table.insert(foot, Spacer())
-    for button in self.forward do
-      Table.insert(foot, button)
+    -- Smaller over keys on the screen, to leave the room for typing.
+    local mark = Look.markSize
+    if Look.typing then
+      mark = 40.0
     end
-    local buttons = HStack(
-      alignment: StackAlignment.Center,
-      spacing: 10.0,
-      children: foot
-    )
 
     local content = self.content
     return VStack(alignment: StackAlignment.Center, spacing: 0.0) do
@@ -77,11 +95,11 @@ export class Step extends View
       if content == nil then
         Spacer()
       end
-      SunMark(self.done).frame(width: 56.0, height: 56.0)
+      SunMark(self.done).frame(width: mark, height: mark)
       Spacer().frame(height: 14.0)
-      show(title)
+      show(title.lineLimit(2).multilineTextAlignment(TextAlign.Center).frame(width: Look.width(500.0)))
       Spacer().frame(height: 8.0)
-      centred.frame(width: 440.0)
+      centred.frame(width: Look.width(440.0))
       Spacer().frame(height: 18.0)
       if content != nil then
         show(content!)

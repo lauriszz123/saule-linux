@@ -1,15 +1,19 @@
 -- The whole screen: the sky, and on it one card showing the page the
--- installation is on.
+-- installation is on; on a tablet (`Form`), the page fills the screen,
+-- with keys on the screen under a page that asks for typing. A new page
+-- comes in from the side it is on, the one before going (as a page of
+-- an iPad's setup does).
 --
 -- A page changes the installation and calls `refresh`, which builds the
 -- screen again from it. While installing nothing is clicked: every frame
 -- the installation is asked how far it is, and the screen is built again
 -- when the answer changed.
 
+import shine
 from uikit import *
-from model import Installation, Page
+from model import Form, Installation, Page
 from theme import Look
-from views import Sky
+from views import Sky, TouchKeys
 from pages import Account, ChooseDisk, ChooseKeyboard, Confirm, Done, Failed
 from pages import Installing, Welcome
 
@@ -26,9 +30,40 @@ export class InstallerView extends View
     return true
   end
 
+  -- How long a page takes to come in, in seconds, and from how far.
+  static turns: float = 0.35
+  static slide: float = 60.0
+
   fn tick(el: Element, dt: float) -> nil
     if self.installation.advance(dt) then
       el.markNeedsBuild()
+    end
+    -- A keyboard plugged in or taken out: laid out again for it.
+    if Form.check(dt) then
+      Look.setTablet(Form.tablet)
+      el.markNeedsBuild()
+    end
+    -- A page coming in.
+    local scratch = el.data.scratch
+    local turn = (scratch.turn as float?) ?? 1.0
+    if turn < 1.0 then
+      scratch.turn = Math.min(turn + dt / InstallerView.turns, 1.0)
+      el.markNeedsBuild()
+    end
+  end
+
+  -- Where a page is in the installation's order, for which side the next
+  -- comes from.
+  static fn place(page: Page) -> integer
+    return match page
+      case Page.Welcome then 1
+      case Page.Keyboard then 2
+      case Page.Account then 3
+      case Page.Disks then 4
+      case Page.Confirm then 5
+      case Page.Installing then 6
+      case Page.Done then 7
+      case Page.Failed then 7
     end
   end
 
@@ -38,9 +73,47 @@ export class InstallerView extends View
       revision.set(revision.int(0) + 1)
     end
 
+    -- A new page: it comes in (`tick`), from the right going on and from
+    -- the left going back.
+    local scratch = context.data().scratch
+    local at = InstallerView.place(self.installation.page)
+    local was = (scratch.page as integer?) ?? at
+    if at != was then
+      scratch.way = 1.0
+      if at < was then
+        scratch.way = -1.0
+      end
+      scratch.turn = 0.0
+    end
+    scratch.page = at
+    local turn = (scratch.turn as float?) ?? 1.0
+    -- Quick at first and settling, as a spring with no bounce.
+    local eased = 1.0 - (1.0 - turn) * (1.0 - turn) * (1.0 - turn)
+    local shift = ((scratch.way as float?) ?? 1.0) * InstallerView.slide * (1.0 - eased)
+
+    local typing = Look.tablet and (
+      self.installation.page == Page.Keyboard or self.installation.page == Page.Account
+    )
+    Look.typing = typing
     local page = self.page(refresh)
     local padded = page.padding(Look.cardPadding)
-    local sized = padded.frame(width: Look.cardWidth, height: Look.cardHeight)
+    local moving = ZStack(children: {
+      Positioned(left: shift, top: 0.0, right: -shift, bottom: 0.0, child: padded),
+    }).opacity(eased)
+
+    if Look.tablet then
+      -- The page is the screen, upright; keys under it where it asks
+      -- for typing.
+      local screen = VStack(alignment: StackAlignment.Fill) do
+        moving.background(Look.card).expanded()
+        if typing then
+          TouchKeys(key: "keys").frame(height: TouchKeys.height())
+        end
+      end
+      return Theme(data: Look.theme(), child: screen)
+    end
+
+    local sized = moving.frame(width: Look.cardWidth, height: Look.cardHeight)
     local card = sized.background(
       Look.card,
       radius: Look.cardRadius,

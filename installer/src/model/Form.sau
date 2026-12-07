@@ -1,0 +1,49 @@
+-- Whether the computer is a tablet: as the system says (the file `form`
+-- that ../system/src/form.rs writes, in `SAULE_SYSTEM` or
+-- /run/saule/system), or as `SAULE_FORM` says whatever the computer is.
+-- On a tablet the installer is laid out for fingers, upright, with keys
+-- on the screen. A keyboard plugged in makes a tablet a computer again
+-- and taking it out a tablet, so the file is read every few seconds.
+
+export class Form
+  static tablet: boolean = false
+
+  -- How often the file is read, in seconds.
+  static every: float = 3.0
+  static local waited: float = 0.0
+  static local read: boolean = false
+
+  -- Read again when it is time: whether the answer changed.
+  static fn check(dt: float) -> boolean
+    Form.waited = Form.waited + dt
+    if Form.read and Form.waited < Form.every then
+      return false
+    end
+    Form.read = true
+    Form.waited = 0.0
+    local was = Form.tablet
+    Form.tablet = Form.said() == "tablet"
+    return Form.tablet != was
+  end
+
+  -- "tablet" or "laptop" (or "" when nothing says).
+  static local fn said() -> string
+    local asked = Os.getenv("SAULE_FORM")
+    if asked != nil then
+      return asked!
+    end
+    local folder = Os.getenv("SAULE_SYSTEM") ?? "/run/saule/system"
+    local file = Io.open(folder .. "/form", IoMode.Read)
+    if file == nil then
+      return ""
+    end
+    local text = file!.read("a") ?? ""
+    file!.close()
+    for line in String.split(text, "\n") do
+      if String.starts(line, "form ") then
+        return String.trim(String.sub(line, 6))
+      end
+    end
+    return ""
+  end
+end

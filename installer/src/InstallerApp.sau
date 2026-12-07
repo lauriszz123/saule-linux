@@ -2,7 +2,8 @@
 -- of a computer started from the stick is the only window there is.
 
 from uikit import *
-from model import Installation
+from model import Form, Installation
+from theme import Look
 from InstallerView import InstallerView
 
 export class InstallerApp extends App
@@ -11,6 +12,9 @@ export class InstallerApp extends App
   fn init()
     self.super()
     self.installation = Installation()
+    -- Laid out for a tablet from the first page, where it is one.
+    Form.check(0.0)
+    Look.setTablet(Form.tablet)
   end
 
   fn body() -> Scene

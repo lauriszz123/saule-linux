@@ -1,0 +1,165 @@
+-- Keys on the screen, for a tablet with no keyboard: along the foot of a
+-- page that asks for typing, they type into its field with the focus
+-- (`Keyboard.typeText`, as keys on a keyboard would). Laid out as the
+-- system's own on-screen keyboard is: letters with shift, and numbers
+-- and symbols on two more pages.
+
+import shine
+from uikit import *
+from theme import Look
+
+export class TouchKeys extends View
+  -- The page shown: "letters", "numbers" or "symbols"; and whether the
+  -- next letter is a capital (`shift`, once) or every one is (`caps`).
+  static local page: string = "letters"
+  static local shift: boolean = false
+  static local caps: boolean = false
+
+  static rowHeight: float = 46.0
+  static gap: float = 6.0
+  static inset: float = 6.0
+
+  static local letters: table<table<string>> = {
+    {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
+    {"a", "s", "d", "f", "g", "h", "j", "k", "l"},
+    {"z", "x", "c", "v", "b", "n", "m"},
+  }
+  static local numbers: table<table<string>> = {
+    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+    {"-", "/", ":", ";", "(", ")", "€", "&", "@", "\""},
+    {".", ",", "?", "!", "'"},
+  }
+  static local symbols: table<table<string>> = {
+    {"[", "]", "{", "}", "#", "%", "^", "*", "+", "="},
+    {"_", "\\", "|", "~", "<", ">", "$", "£", "¥", "•"},
+    {".", ",", "?", "!", "'"},
+  }
+
+  static key: Color = Color(1.0, 1.0, 1.0, 0.22)
+  static other: Color = Color(1.0, 1.0, 1.0, 0.10)
+  static under: Color = Color(0.07, 0.07, 0.09, 0.96)
+
+  -- Four rows and the room round them.
+  static fn height() -> float
+    return 4.0 * TouchKeys.rowHeight + 5.0 * TouchKeys.gap
+  end
+
+  fn init(key: string? = nil)
+    self.super(key)
+  end
+
+  fn body(context: BuildContext) -> View
+    local refresh = context.state("shown", 0)
+    local again = fn()
+      refresh.set(refresh.int(0) + 1)
+    end
+    local rows = TouchKeys.letters
+    if TouchKeys.page == "numbers" then
+      rows = TouchKeys.numbers
+    elseif TouchKeys.page == "symbols" then
+      rows = TouchKeys.symbols
+    end
+    local upper = TouchKeys.shift or TouchKeys.caps
+
+    local lines: table<View> = {}
+    for i = 1, #rows do
+      local keys: table<View> = {}
+      -- The third row: the page's own key at the left, delete at the
+      -- right.
+      if i == 3 then
+        if TouchKeys.page == "letters" then
+          local label = "⇧"
+          if TouchKeys.caps then
+            label = "⇪"
+          end
+          Table.insert(keys, TouchKeys.button(label, 14, upper, fn()
+            if TouchKeys.shift then
+              TouchKeys.caps = not TouchKeys.caps
+              TouchKeys.shift = false
+            else
+              TouchKeys.shift = not TouchKeys.caps
+              TouchKeys.caps = false
+            end
+            again()
+          end))
+        else
+          local other = "#+="
+          if TouchKeys.page == "symbols" then
+            other = "123"
+          end
+          Table.insert(keys, TouchKeys.button(other, 14, false, fn()
+            if TouchKeys.page == "numbers" then
+              TouchKeys.page = "symbols"
+            else
+              TouchKeys.page = "numbers"
+            end
+            again()
+          end))
+        end
+      end
+      for character in rows[i] do
+        local shown = character
+        if upper then
+          shown = String.upper(character)
+        end
+        Table.insert(keys, TouchKeys.button(shown, 10, false, fn()
+          Keyboard.typeText(shown)
+          if TouchKeys.shift then
+            TouchKeys.shift = false
+            again()
+          end
+        end))
+      end
+      if i == 3 then
+        Table.insert(keys, TouchKeys.button("⌫", 14, false, fn()
+          Keyboard.pressKey("backspace")
+        end))
+      end
+      Table.insert(lines, HStack(spacing: TouchKeys.gap, children: keys).frame(height: TouchKeys.rowHeight))
+    end
+
+    -- The bottom row: the other page, the space bar, tab to the next
+    -- field, and return.
+    local pageLabel = "123"
+    if TouchKeys.page != "letters" then
+      pageLabel = "ABC"
+    end
+    local bottom = HStack(spacing: TouchKeys.gap) do
+      TouchKeys.button(pageLabel, 16, false, fn()
+        if TouchKeys.page == "letters" then
+          TouchKeys.page = "numbers"
+        else
+          TouchKeys.page = "letters"
+        end
+        again()
+      end)
+      TouchKeys.button("space", 50, false, fn()
+        Keyboard.typeText(" ")
+      end)
+      TouchKeys.button("next", 18, false, fn()
+        Keyboard.pressKey("tab")
+      end)
+      TouchKeys.button("return", 20, false, fn()
+        Keyboard.pressKey("return")
+      end)
+    end
+    Table.insert(lines, bottom.frame(height: TouchKeys.rowHeight))
+
+    local stack = VStack(alignment: StackAlignment.Fill, spacing: TouchKeys.gap, children: lines)
+    return stack.padding(TouchKeys.inset).background(TouchKeys.under)
+  end
+
+  -- A key `weight` tenths as wide as a letter's, `lit` while it holds
+  -- (shift).
+  static fn button(label: string, weight: integer, lit: boolean, tapped: Action) -> View
+    local face = TouchKeys.key
+    if weight != 10 then
+      face = TouchKeys.other
+    end
+    if lit then
+      face = Look.accent
+    end
+    local text = Text(label).font(18.0).foregroundStyle(Look.text).centered()
+    return GestureArea(child: text.background(face, 6.0), onTap: tapped).expanded(weight: weight)
+  end
+end

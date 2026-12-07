@@ -8,3 +8,4 @@ export from Choice import *
 export from Step import *
 export from PickRow import *
 export from Entry import *
+export from TouchKeys import *

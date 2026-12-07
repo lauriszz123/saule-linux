@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::Instant;
 
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::delegate_compositor;
 use smithay::delegate_data_device;
 use smithay::delegate_output;
@@ -228,6 +229,24 @@ impl State {
 
     fn time(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
+    }
+
+    /// Window `surface` to fill the screen (`on`) or not: said to the
+    /// window manager, and to the app in its toplevel's state.
+    fn fullscreen(&mut self, surface: ToplevelSurface, on: bool) {
+        let Some(at) = self.windows.iter().position(|w| w.toplevel == surface) else {
+            return;
+        };
+        surface.with_pending_state(|state| {
+            if on {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+            } else {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            }
+        });
+        let _ = surface.send_configure();
+        let key = self.windows[at].key;
+        self.display.set_fullscreen(key, on);
     }
 
     fn window_of(&self, surface: &WlSurface) -> Option<usize> {
@@ -906,6 +925,17 @@ impl XdgShellHandler for State {
         });
         surface.send_repositioned(token);
         let _ = surface.send_configure();
+    }
+
+    /// The app wants its window to fill the screen: the window manager is
+    /// asked, and the window told it is fullscreen; the size comes with the
+    /// configure the window manager sends as it lays the window out again.
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        self.fullscreen(surface, true);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.fullscreen(surface, false);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

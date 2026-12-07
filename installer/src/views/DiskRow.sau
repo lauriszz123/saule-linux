@@ -25,7 +25,7 @@ export class DiskRow extends View
       fill = Look.rowChosen
     end
 
-    local name = Text(self.disk.title()).font(14.0).foregroundStyle(Look.text)
+    local name = Text(self.disk.title()).font(Look.bodySize + 1.0).foregroundStyle(Look.text)
     local detail = Text(self.disk.detail()).font(Look.smallSize)
     local words = VStack(alignment: StackAlignment.Leading, spacing: 3.0) do
       show(name.lineLimit(1))
@@ -36,7 +36,7 @@ export class DiskRow extends View
       DiskGlyph(self.disk.usb).frame(width: 36.0, height: 36.0)
       words.expanded()
     end
-    local inset = EdgeInsets.symmetric(horizontal: 14.0, vertical: 10.0)
+    local inset = EdgeInsets.symmetric(horizontal: 14.0, vertical: Look.rowPadding + 3.0)
     local shown = row.padding(insets: inset).background(fill, Look.rowRadius)
     return GestureArea(child: shown, onTap: self.onChosen)
   end
