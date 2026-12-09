@@ -1,8 +1,9 @@
 //! The command-line tools the system comes with (`config/packages.list`,
 //! in the image as /usr/share/saule/packages.list).
 //!
-//! A machine installed from a stick has them from it: what the stick left
-//! on the data disk (`var/cache/pkg/incoming`) is installed here, at the
+//! A machine installed from a stick has them from it: what the stick (or
+//! an update, the web engine) left on the data disk
+//! (`var/cache/pkg/incoming`) is installed here, at the
 //! first start, in the background. One updated from before there were
 //! any, or since the list grew, gets what it is missing from Ubuntu's
 //! archive, once there is a network: tried a minute after the start, and
@@ -57,9 +58,14 @@ pub fn start() {
             wait = (wait * 2).min(RETRY_MOST);
         };
         loop {
-            // What the stick left first, for as long as it is there: no
-            // network is needed for it.
+            // What the stick or an update left first, for as long as it
+            // is there: no network is needed for it. A package of the
+            // system's own (the web engine, `saule-webkit`) can come
+            // without the Ubuntu libraries it needs, which the list
+            // names: they come from the archive below, and the folder
+            // is tried again after them.
             let incoming = Path::new(INCOMING);
+            let mut held = false;
             if incoming.join("index").is_file() {
                 let total = fs::read_to_string(incoming.join("index"))
                     .map(|t| t.lines().count())
@@ -69,12 +75,11 @@ pub fn start() {
                 pkg.args(["install", "--from"])
                     .arg(incoming)
                     .args(["--all", "-y"]);
-                if !run(pkg) {
-                    say("failed", 0, total, "");
-                    failed();
-                    continue;
+                if run(pkg) {
+                    let _ = fs::remove_dir_all(incoming);
+                } else {
+                    held = true;
                 }
-                let _ = fs::remove_dir_all(incoming);
             } else if first {
                 // The network, which the rest comes over, is a moment
                 // behind the start.
@@ -82,20 +87,50 @@ pub fn start() {
             }
             first = false;
             let missing = missing(&fs::read_to_string(LIST).unwrap_or_default(), &installed());
-            if missing.is_empty() {
-                say("done", 0, 0, "");
-                settled();
-                return;
+            if !missing.is_empty() && !install(&missing) {
+                say("failed", 0, missing.len(), "");
+                failed();
+                continue;
             }
-            if install(&missing) {
-                say("done", missing.len(), missing.len(), "");
-                settled();
-                return;
+            if held {
+                if missing.is_empty() {
+                    // Nothing came that it was waiting for.
+                    say("failed", 0, 0, "");
+                    failed();
+                }
+                continue;
             }
-            say("failed", 0, missing.len(), "");
-            failed();
+            retire();
+            say("done", missing.len(), missing.len(), "");
+            settled();
+            return;
         }
     });
+}
+
+/// Packages the system once came with and has replaced: taken away from
+/// a machine that has them, once what replaced each is installed, with
+/// what only they needed. GNOME Web (epiphany-browser) was the browser
+/// until Web had its own engine.
+const RETIRED: [(&str, &str); 1] = [("epiphany-browser", "saule-webkit")];
+
+fn retire() {
+    let have = installed();
+    let going: Vec<&str> = RETIRED
+        .iter()
+        .filter(|(old, new)| have.contains(*old) && have.contains(*new))
+        .map(|(old, _)| *old)
+        .collect();
+    if going.is_empty() {
+        return;
+    }
+    let mut pkg = background(PKG);
+    pkg.args(["remove", "-y"]).args(&going);
+    if run(pkg) {
+        let mut pkg = background(PKG);
+        pkg.args(["autoremove", "-y"]);
+        run(pkg);
+    }
 }
 
 /// Once the tools are in: the certificates they trust, the language their

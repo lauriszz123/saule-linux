@@ -22,7 +22,7 @@ use crate::cmdline::{self, Cmdline, OnExit};
 use crate::output::Output;
 use crate::power::{self, Request};
 use crate::standing;
-use crate::{console, disk, launcher, log, person, storage, system};
+use crate::{console, disk, failure, launcher, log, person, storage, system};
 
 const SHELL: &str = "/bin/sh";
 
@@ -114,10 +114,15 @@ pub fn supervise(cmdline: &Cmdline) -> ! {
         if quick_crashes >= MAX_QUICK_CRASHES {
             log::warn("the session keeps failing; giving up on it");
             quick_crashes = 0;
+            // Kept where another computer can read it, and left on the
+            // screen a while: otherwise it goes with the power.
+            failure::keep();
 
             if has_shell() {
                 shell();
             } else {
+                log::warn("powering off in 30 seconds");
+                std::thread::sleep(Duration::from_secs(30));
                 power::shutdown(Request::PowerOff);
             }
         } else {
@@ -227,7 +232,7 @@ fn run(program: &str, args: &[&str], env: &[(String, String)], account: &Account
         });
     }
 
-    let child = match command.spawn() {
+    let child = match crate::children::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
             if let Some(output) = output {
@@ -353,18 +358,17 @@ fn home_of(account: &Account) -> PathBuf {
 
 /// Wait until process `pid` ends. Not `Child::wait`: init must also reap
 /// orphans, so it waits for any process and only stops when the one it
-/// started is among them.
+/// started is among them (`children::reap_next`, which leaves alone those
+/// another of init's threads waits for).
 fn wait_for(pid: libc::pid_t) -> Outcome {
     loop {
-        let mut status = 0;
-
-        // SAFETY: `status` is a valid out-pointer.
-        let reaped = unsafe { libc::waitpid(-1, &mut status, 0) };
+        let (reaped, status) = match crate::children::reap_next() {
+            Ok(next) => next,
+            Err(error) => (-1, error.raw_os_error().unwrap_or(0)),
+        };
 
         if reaped < 0 {
-            let error = std::io::Error::last_os_error();
-
-            if error.raw_os_error() == Some(libc::EINTR) {
+            if status == libc::EINTR {
                 if let Some(request) = power::requested() {
                     return Outcome::Power(request);
                 }

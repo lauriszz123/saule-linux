@@ -266,10 +266,10 @@ pub fn session_ended() {
 /// Init's main loop reaped process `pid`, which ended with `status` (as
 /// `waitpid` gives it). Most are not apps: those are ignored.
 pub fn reaped(pid: libc::pid_t, status: libc::c_int) {
-    if bridge_ended(pid) {
+    let code = ended_with(status);
+    if bridge_ended(pid, code) {
         return;
     }
-    let code = ended_with(status);
     let ours = with(|state| {
         let app = state
             .apps
@@ -299,6 +299,16 @@ fn ended_with(status: libc::c_int) -> i32 {
         -libc::WTERMSIG(status)
     } else {
         -1
+    }
+}
+
+/// `ended_with`'s number in words: "exit 1", "signal 11, a crash".
+fn how_it_ended(code: i32) -> String {
+    match code {
+        0.. => format!("exit {code}"),
+        -11 | -6 | -4 | -7 | -8 => format!("signal {}, a crash", -code),
+        -9 => "signal 9, killed".to_string(),
+        _ => format!("signal {}", -code),
     }
 }
 
@@ -619,9 +629,10 @@ fn start_bridge() {
     }
 }
 
-/// Whether `pid` was the bridge; if it was, and is still wanted, it is
-/// started again, unless it keeps failing.
-fn bridge_ended(pid: libc::pid_t) -> bool {
+/// Whether `pid` was the bridge, which ended with `code` (`ended_with`);
+/// if it was, and is still wanted, it is started again, unless it keeps
+/// failing. How it ended is logged, for a report to say why.
+fn bridge_ended(pid: libc::pid_t, code: i32) -> bool {
     let again = with(|state| {
         let bridge = &mut state.bridge;
         if bridge.pid != Some(pid) {
@@ -636,12 +647,18 @@ fn bridge_ended(pid: libc::pid_t) -> bool {
     match again {
         None => false,
         Some(true) => {
-            log::warn("Linux apps: the bridge ended; starting it again");
+            log::warn(&format!(
+                "Linux apps: the bridge ended ({}); starting it again",
+                how_it_ended(code)
+            ));
             start_bridge();
             true
         }
         Some(false) => {
-            log::warn("Linux apps: the bridge keeps ending; it is not started again");
+            log::warn(&format!(
+                "Linux apps: the bridge keeps ending ({}); it is not started again",
+                how_it_ended(code)
+            ));
             true
         }
     }
@@ -771,7 +788,7 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
             switch.apply()
         });
     }
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    let child = crate::children::spawn(&mut command).map_err(|error| error.to_string())?;
     Ok(child.id() as libc::pid_t)
 }
 
@@ -807,6 +824,15 @@ fn say() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn how_a_process_ended_is_said_in_words() {
+        assert_eq!(super::how_it_ended(0), "exit 0");
+        assert_eq!(super::how_it_ended(101), "exit 101");
+        assert_eq!(super::how_it_ended(-11), "signal 11, a crash");
+        assert_eq!(super::how_it_ended(-9), "signal 9, killed");
+        assert_eq!(super::how_it_ended(-15), "signal 15");
+    }
+
     #[test]
     fn only_the_drawing_names_the_bridge_may_set_are_taken() {
         let said = "GSK_RENDERER=cairo\nLD_PRELOAD=/tmp/x.so\nWEBKIT_SKIA_ENABLE_CPU_RENDERING=1\nGSK_RENDERER=gl";

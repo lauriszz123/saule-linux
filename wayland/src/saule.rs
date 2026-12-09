@@ -54,10 +54,14 @@ pub fn open_in_running(id: &str) -> bool {
 pub enum Said {
     Configure(i64, i64),
     Key(String, bool),
+    Text(String),
     Pointer(f64, f64),
     Leave,
     Button(i64, bool),
     Wheel(f64, f64),
+    /// Two fingers drawn apart (above 1) or together since the last, about
+    /// a point of the window: a pinch.
+    Zoom(f64, f64, f64),
     Focus(bool),
     Close,
     Timing(f64, f64),
@@ -114,17 +118,20 @@ impl Handler for Inbox {
         let said = match (method, args.as_slice()) {
             ("configure", [w, h]) => Said::Configure(int(w).unwrap_or(0), int(h).unwrap_or(0)),
             ("key", [Wire::Str(name), down, ..]) => Said::Key(name.clone(), boolean(down)),
+            ("text", [Wire::Str(text)]) => Said::Text(text.clone()),
             ("pointer", [x, y]) => Said::Pointer(float(x).unwrap_or(0.0), float(y).unwrap_or(0.0)),
             ("leave", []) => Said::Leave,
             ("button", [b, down]) => Said::Button(int(b).unwrap_or(0), boolean(down)),
             ("wheel", [dx, dy]) => Said::Wheel(float(dx).unwrap_or(0.0), float(dy).unwrap_or(0.0)),
+            ("zoom", [scale, x, y]) => {
+                Said::Zoom(float(scale).unwrap_or(1.0), float(x).unwrap_or(0.0), float(y).unwrap_or(0.0))
+            }
             ("focus", [focused]) => Said::Focus(boolean(focused)),
             ("close", []) => Said::Close,
             ("timing", [delay, interval, ..]) => {
                 Said::Timing(float(delay).unwrap_or(0.5), float(interval).unwrap_or(0.03))
             }
-            // Typed text, the scale: the keymap and the app see to the one,
-            // and frames are drawn at the size asked, whatever the other.
+            // The scale: frames are drawn at the size asked, whatever it.
             _ => return Ok(Vec::new()),
         };
         self.said.push((key, said));

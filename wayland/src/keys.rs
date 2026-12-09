@@ -4,6 +4,47 @@
 //! Wayland app is sent, and reads through the keymap it was given, so
 //! that it types what the person's layout says.
 
+use smithay::input::keyboard::xkb;
+
+/// Shift, and AltGr (what a layout's third level is reached by).
+pub const SHIFT: u32 = 42;
+pub const ALT_GR: u32 = 100;
+
+/// Is `code` a modifier: held with another key rather than typing?
+pub fn is_modifier(code: u32) -> bool {
+    matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
+}
+
+/// The key that types `c` in `keymap`'s first layout, and the
+/// modifiers it is typed with (`SHIFT`, `ALT_GR`): how text typed on the
+/// on-screen keyboard, which comes as text and not as keys, reaches a
+/// Wayland app. None for a character the layout has no key for.
+pub fn find(keymap: &xkb::Keymap, c: char) -> Option<(u32, &'static [u32])> {
+    match c {
+        '\n' | '\r' => return Some((28, &[])),
+        '\t' => return Some((15, &[])),
+        _ => {}
+    }
+    let wanted = xkb::utf32_to_keysym(c as u32);
+    // The plainest way to type it first: no modifier, then Shift, AltGr,
+    // and both.
+    const LEVELS: [&[u32]; 4] = [&[], &[SHIFT], &[ALT_GR], &[SHIFT, ALT_GR]];
+    for (level, held) in LEVELS.iter().enumerate() {
+        let first = keymap.min_keycode().raw();
+        let last = keymap.max_keycode().raw();
+        for keycode in first..=last {
+            let key = xkb::Keycode::new(keycode);
+            if keycode < 8 || level as u32 >= keymap.num_levels_for_key(key, 0) {
+                continue;
+            }
+            if keymap.key_get_syms_by_level(key, 0, level as u32) == [wanted] {
+                return Some((keycode - 8, held));
+            }
+        }
+    }
+    None
+}
+
 /// The Linux key code (`linux/input-event-codes.h`) of the key Shine
 /// calls `name`.
 pub fn code(name: &str) -> Option<u32> {
@@ -144,5 +185,39 @@ mod tests {
         assert_eq!(code("\\"), Some(43));
         assert_eq!(code("nothing"), None);
         assert_eq!(button(2), Some(0x111));
+    }
+}
+
+#[cfg(test)]
+mod finding {
+    use super::*;
+
+    fn keymap(layout: &str) -> xkb::Keymap {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_names(&context, "", "", layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .expect("the layout")
+    }
+
+    #[test]
+    fn us_letters_digits_and_shifted_signs() {
+        let us = keymap("us");
+        assert_eq!(find(&us, 'a'), Some((30, &[][..])));
+        assert_eq!(find(&us, 'A'), Some((30, &[SHIFT][..])));
+        assert_eq!(find(&us, '1'), Some((2, &[][..])));
+        assert_eq!(find(&us, '!'), Some((2, &[SHIFT][..])));
+        assert_eq!(find(&us, ' '), Some((57, &[][..])));
+        assert_eq!(find(&us, '/'), Some((53, &[][..])));
+        assert_eq!(find(&us, ':'), Some((39, &[SHIFT][..])));
+        assert_eq!(find(&us, '\n'), Some((28, &[][..])));
+        assert_eq!(find(&us, 'ą'), None);
+    }
+
+    #[test]
+    fn the_layouts_own_letters() {
+        let lt = keymap("lt");
+        // Lithuanian letters are on the number row, unshifted.
+        assert_eq!(find(&lt, 'ą'), Some((2, &[][..])));
+        assert_eq!(find(&lt, 'Ą'), Some((2, &[SHIFT][..])));
+        assert_eq!(find(&lt, 'a'), Some((30, &[][..])));
     }
 }

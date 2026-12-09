@@ -13,21 +13,33 @@
 //!   lid-action sleep|lock|nothing   what closing the lid does: sleep;
 //!                  only lock the screen (the window manager does, seeing
 //!                  `lid closed`); or nothing
-//!   saving on|off|none   whether the processor is held to its slowest
-//!                  speed, to last longer on a battery; `none` where its
-//!                  speed can't be set
+//!   saving on|off|none   whether the processor is held to its base
+//!                  speed (no turbo), to last longer on a battery; `none`
+//!                  where its speed can't be set
+//!   locked on|off  whether the screen is locked (the window manager says)
 //!
-//! How the processor's speed is chosen follows the power: flat out while
-//! the computer is plugged in (or has no battery), so a frame never waits
-//! for the processor to speed up; chosen by load (`schedutil`) on the
-//! battery or when saving. See `watch_supply`.
+//! The processor's speed is chosen by its load (`schedutil`), up to a
+//! limit that saves power as far as what it is used for allows (`limit`):
 //!
-//! The requests (`power …`): `lid sleep|lock|nothing`, `saving on|off`.
+//!   locked              its slowest: nothing is being done on it
+//!   Low Power Mode      its base speed, no turbo
+//!   otherwise           all it has, as the load asks
+//!
+//! While a finger is on the screen, and as the screen wakes, the window
+//! manager says so (`power busy`, every half second or so): the processor
+//! is then kept at its base speed at least, locked or not (`boost`), for
+//! `BOOST_HOLD` after the last, so that a swipe (the lock screen's too)
+//! does not start at the slowest speed and wait for the load to raise it,
+//! as an iPad's and a phone's do.
+//!
+//! The requests (`power …`): `lid sleep|lock|nothing`, `saving on|off`,
+//! `locked on|off`, `busy`.
 
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::files;
@@ -43,6 +55,7 @@ struct Power {
     lid: &'static str,
     lid_action: &'static str,
     saving: &'static str,
+    locked: bool,
 }
 
 static POWER: Mutex<Power> = Mutex::new(Power {
@@ -50,6 +63,7 @@ static POWER: Mutex<Power> = Mutex::new(Power {
     lid: "none",
     lid_action: "sleep",
     saving: "none",
+    locked: false,
 });
 
 fn say(power: &Power) {
@@ -60,6 +74,7 @@ fn say(power: &Power) {
             format!("lid {}", power.lid),
             format!("lid-action {}", power.lid_action),
             format!("saving {}", power.saving),
+            format!("locked {}", if power.locked { "on" } else { "off" }),
         ],
     );
 }
@@ -88,25 +103,123 @@ fn speed_folders() -> Vec<std::path::PathBuf> {
     folders
 }
 
-/// Hold every processor to its slowest speed (`on`), or let it go as fast
-/// as it can again. False where no speed can be set.
-fn hold_speed(on: bool) -> bool {
-    let folders = speed_folders();
+fn read_khz(path: &std::path::Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// A processor's base speed, in kHz: what it runs at without turbo, and
+/// what saving holds it to. Where the kernel says (`base_frequency`);
+/// else nearly three quarters of the most it reaches, as the Atoms and
+/// Celerons this runs on have it (Z3735G: 1.33 of 1.83 GHz); never under
+/// the least.
+fn base_speed(folder: &std::path::Path) -> Option<u64> {
+    let least = read_khz(&folder.join("cpuinfo_min_freq"))?;
+    let most = read_khz(&folder.join("cpuinfo_max_freq"))?;
+    let base = read_khz(&folder.join("base_frequency")).unwrap_or(most * 73 / 100);
+    Some(base.clamp(least, most))
+}
+
+/// The most and the least a processor that runs from `least` to `most`
+/// kHz, with its base speed `base`, is let run at (kHz): see the module's
+/// account. Boosted (`busy`), at its base speed at least, locked or not.
+///
+/// Low Power Mode holds it to its base speed, not its slowest: held at
+/// 500 MHz (the Z3735G's least) the tablet was a third as fast as it can
+/// be, every frame of every animation late; base speed leaves out only
+/// the turbo, which is where the power goes. Locked, nothing is drawn but
+/// the lock screen, and a finger on it boosts it.
+fn limit(least: u64, base: u64, most: u64, saving: bool, locked: bool, boosted: bool) -> (u64, u64) {
+    let cap = if boosted {
+        if saving || locked { base } else { most }
+    } else if locked {
+        least
+    } else if saving {
+        base
+    } else {
+        most
+    };
+    let floor = if boosted { base.min(cap) } else { least };
+    (cap, floor)
+}
+
+/// Whether a finger has the processor kept up just now (`boost`).
+static BOOSTED: AtomicBool = AtomicBool::new(false);
+
+/// Every processor's limits set as `power` and a finger have them
+/// (`limit`). False where no speed can be set.
+fn apply_speed(power: &Power) -> bool {
+    let boosted = BOOSTED.load(Ordering::Relaxed);
+    let saving = power.saving == "on";
     let mut done = false;
-    for folder in &folders {
-        let limit = if on {
-            "cpuinfo_min_freq"
-        } else {
-            "cpuinfo_max_freq"
-        };
-        let Ok(speed) = fs::read_to_string(folder.join(limit)) else {
+    for folder in speed_folders() {
+        let (Some(least), Some(most), Some(base)) = (
+            read_khz(&folder.join("cpuinfo_min_freq")),
+            read_khz(&folder.join("cpuinfo_max_freq")),
+            base_speed(&folder),
+        ) else {
             continue;
         };
-        if fs::write(folder.join("scaling_max_freq"), speed.trim()).is_ok() {
+        let (cap, floor) = limit(least, base, most, saving, power.locked, boosted);
+        // The floor down first, so that no cap is ever under it, then the
+        // cap, then the floor up to where it goes.
+        let _ = fs::write(folder.join("scaling_min_freq"), least.to_string());
+        if fs::write(folder.join("scaling_max_freq"), cap.to_string()).is_ok() {
             done = true;
+        }
+        if floor != least {
+            let _ = fs::write(folder.join("scaling_min_freq"), floor.to_string());
         }
     }
     done
+}
+
+/// The limits set again as the power now stands.
+fn reapply() {
+    if let Ok(power) = POWER.lock() {
+        if power.saving != "none" {
+            apply_speed(&power);
+        }
+    }
+}
+
+/// How long the processor is kept at base speed at least after the last
+/// `power busy`: the swipe's motion going on after the finger lifts.
+const BOOST_HOLD: Duration = Duration::from_millis(1200);
+
+/// Until when it is kept up, and whether a thread is keeping it.
+static BOOST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A finger on the screen, or the screen waking: the processor kept at
+/// its base speed at least for `BOOST_HOLD` (`limit`), then let down
+/// again. `BOOST` is never held while `POWER` is taken, nor the other
+/// way round.
+fn boost() {
+    let until = std::time::Instant::now() + BOOST_HOLD;
+    let Ok(mut boost) = BOOST.lock() else {
+        return;
+    };
+    let running = boost.is_some();
+    *boost = Some(until);
+    drop(boost);
+    if running {
+        return;
+    }
+    BOOSTED.store(true, Ordering::Relaxed);
+    reapply();
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let Ok(mut boost) = BOOST.lock() else {
+            return;
+        };
+        if boost.is_some_and(|until| std::time::Instant::now() < until) {
+            continue;
+        }
+        *boost = None;
+        drop(boost);
+        BOOSTED.store(false, Ordering::Relaxed);
+        reapply();
+        return;
+    });
 }
 
 /// How often the power supply is looked at, for the speed policy.
@@ -114,40 +227,11 @@ const SUPPLY_EVERY: Duration = Duration::from_secs(4);
 
 const SUPPLIES: &str = "/sys/class/power_supply";
 
-/// Whether the computer runs from the wall: an adapter that is online, or
-/// no battery at all (a desktop, a virtual machine).
-fn plugged_in() -> bool {
-    plugged_in_at(std::path::Path::new(SUPPLIES))
-}
-
-fn plugged_in_at(supplies: &std::path::Path) -> bool {
-    let Ok(entries) = fs::read_dir(supplies) else {
-        return true;
-    };
-    let (mut battery, mut mains) = (false, false);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
-        match kind.trim() {
-            "Battery" => battery = true,
-            "Mains" | "USB" => {
-                let online = fs::read_to_string(path.join("online")).unwrap_or_default();
-                mains |= online.trim() == "1";
-            }
-            _ => {}
-        }
-    }
-    mains || !battery
-}
-
-/// The policy each processor's speed should follow.
-fn governor_for(plugged: bool, saving: bool) -> &'static str {
-    if plugged && !saving {
-        "performance"
-    } else {
-        "schedutil"
-    }
-}
+/// The policy each processor's speed follows: by its load, up to the
+/// limit (`limit`). Plugged in it was flat out (`performance`): power
+/// spent, and heat, for nothing most of the time; a finger on the screen
+/// raises it at once all the same (`boost`).
+const GOVERNOR: &str = "schedutil";
 
 /// Set every processor's policy to `wanted`, where the kernel offers it
 /// and it is not that already.
@@ -165,19 +249,58 @@ fn set_governor(wanted: &str) {
     }
 }
 
-/// Keep the speed policy in step with the power supply, in a thread.
+/// Keep the speed policy set (the kernel's own may be put back by a
+/// processor coming back online), and a charger's input open wide enough
+/// to charge, in a thread.
 pub fn watch_supply() {
-    if speed_folders().is_empty() {
-        return;
-    }
-    std::thread::spawn(|| loop {
-        let saving = POWER
-            .lock()
-            .map(|power| power.saving == "on")
-            .unwrap_or(false);
-        set_governor(governor_for(plugged_in(), saving));
+    let speeds = !speed_folders().is_empty();
+    std::thread::spawn(move || loop {
+        if speeds {
+            set_governor(GOVERNOR);
+        }
+        widen_chargers(std::path::Path::new(SUPPLIES));
         std::thread::sleep(SUPPLY_EVERY);
     });
+}
+
+/// What a USB charger's input is opened to: what a wall charger is given
+/// (axp288_charger's own figure for one), and the Iconia's own charger.
+const CHARGER_INPUT: u64 = 2_000_000;
+
+/// A USB charger online but held to less than `CHARGER_INPUT` (µA) opened
+/// to it. The X-Powers AXP288 (Bay Trail tablets) is told the charger's
+/// kind by a detection that on some boards never finishes or says a
+/// computer's port: held at 0.5 A, less than the tablet uses with its
+/// screen on, it does not charge while it runs (and does when off,
+/// where the chip decides alone). The chip holds its input voltage up
+/// (4.4 V) by drawing less, so a port that gives less is not overdrawn.
+fn widen_chargers(supplies: &std::path::Path) -> usize {
+    let Ok(entries) = fs::read_dir(supplies) else {
+        return 0;
+    };
+    let mut widened = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let read = |name: &str| fs::read_to_string(path.join(name)).unwrap_or_default();
+        if read("type").trim() != "USB" || read("online").trim() != "1" {
+            continue;
+        }
+        let Ok(limit) = read("input_current_limit").trim().parse::<u64>() else {
+            continue;
+        };
+        if limit < CHARGER_INPUT
+            && fs::write(path.join("input_current_limit"), CHARGER_INPUT.to_string()).is_ok()
+        {
+            eprintln!(
+                "power: {} let in {} mA, now {} mA",
+                entry.file_name().to_string_lossy(),
+                limit / 1000,
+                CHARGER_INPUT / 1000
+            );
+            widened += 1;
+        }
+    }
+    widened
 }
 
 /// Look at what can be set, and say how it stands: at the start.
@@ -185,12 +308,15 @@ pub fn start() {
     if let Ok(mut power) = POWER.lock() {
         if !speed_folders().is_empty() {
             power.saving = "off";
+            set_governor(GOVERNOR);
+            apply_speed(&power);
         }
         say(&power);
     }
 }
 
-/// `power lid sleep|lock|nothing` and `power saving on|off`.
+/// `power lid sleep|lock|nothing`, `power saving on|off`, `power locked
+/// on|off` and `power busy`.
 pub fn ask(rest: &str) {
     let (word, value) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
     let Ok(mut power) = POWER.lock() else {
@@ -200,10 +326,21 @@ pub fn ask(rest: &str) {
         ("lid", "sleep") => power.lid_action = "sleep",
         ("lid", "lock") => power.lid_action = "lock",
         ("lid", "nothing") => power.lid_action = "nothing",
+        ("busy", "") => {
+            drop(power);
+            boost();
+            return;
+        }
         ("saving", on @ ("on" | "off")) => {
-            if power.saving != "none" && hold_speed(on == "on") {
+            if power.saving != "none" {
                 power.saving = if on == "on" { "on" } else { "off" };
-                set_governor(governor_for(plugged_in(), on == "on"));
+                apply_speed(&power);
+            }
+        }
+        ("locked", on @ ("on" | "off")) => {
+            power.locked = on == "on";
+            if power.saving != "none" {
+                apply_speed(&power);
             }
         }
         _ => {
@@ -316,37 +453,63 @@ fn lid_switch() -> Option<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_usb_charger_held_low_is_opened_up() {
+        let dir = std::env::temp_dir().join(format!("saule-chargers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let low = dir.join("axp288_charger");
+        let off = dir.join("other_charger");
+        let battery = dir.join("battery");
+        for (folder, kind, online, limit) in [
+            (&low, "USB", "1", "500000"),
+            (&off, "USB", "0", "500000"),
+            (&battery, "Battery", "1", "500000"),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("type"), format!("{kind}\n")).unwrap();
+            fs::write(folder.join("online"), format!("{online}\n")).unwrap();
+            fs::write(folder.join("input_current_limit"), format!("{limit}\n")).unwrap();
+        }
+        assert_eq!(super::widen_chargers(&dir), 1);
+        let now = fs::read_to_string(low.join("input_current_limit")).unwrap();
+        assert_eq!(now.trim(), "2000000");
+        let left = fs::read_to_string(off.join("input_current_limit")).unwrap();
+        assert_eq!(left.trim(), "500000");
+        // Opened, it is left alone.
+        assert_eq!(super::widen_chargers(&dir), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
-    fn supplies(name: &str, each: &[(&str, &str, &str)]) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("supplies-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        for (supply, kind, online) in each {
-            let folder = root.join(supply);
-            fs::create_dir_all(&folder).unwrap();
-            fs::write(folder.join("type"), format!("{kind}\n")).unwrap();
-            if !online.is_empty() {
-                fs::write(folder.join("online"), format!("{online}\n")).unwrap();
-            }
-        }
-        fs::create_dir_all(&root).unwrap();
-        root
+    #[test]
+    fn saving_holds_to_the_base_speed_not_the_slowest() {
+        let dir = std::env::temp_dir().join(format!("saule-speed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cpuinfo_min_freq"), "499800\n").unwrap();
+        fs::write(dir.join("cpuinfo_max_freq"), "1832600\n").unwrap();
+        // The Z3735G: no base_frequency file, 1.33 of 1.83 GHz.
+        assert_eq!(base_speed(&dir), Some(1_337_798));
+        fs::write(dir.join("base_frequency"), "1333000\n").unwrap();
+        assert_eq!(base_speed(&dir), Some(1_333_000));
+        fs::write(dir.join("base_frequency"), "100\n").unwrap();
+        assert_eq!(base_speed(&dir), Some(499_800));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn plugged_in_is_an_online_adapter_or_no_battery_at_all() {
-        let on_battery = supplies("battery", &[("BAT0", "Battery", ""), ("AC", "Mains", "0")]);
-        assert!(!plugged_in_at(&on_battery));
-        let charging = supplies("charging", &[("BAT0", "Battery", ""), ("AC", "Mains", "1")]);
-        assert!(plugged_in_at(&charging));
-        let desktop = supplies("desktop", &[]);
-        assert!(plugged_in_at(&desktop));
-    }
-
-    #[test]
-    fn flat_out_only_when_plugged_in_and_not_saving() {
-        assert_eq!(governor_for(true, false), "performance");
-        assert_eq!(governor_for(true, true), "schedutil");
-        assert_eq!(governor_for(false, false), "schedutil");
+    fn locked_is_slowest_saving_is_base_and_otherwise_all_of_it() {
+        // The Z3735G: 0.5, 1.33 and 1.83 GHz.
+        let (least, base, most) = (499_800, 1_333_000, 1_832_600);
+        let limits = |saving, locked, boosted| limit(least, base, most, saving, locked, boosted);
+        assert_eq!(limits(false, false, false), (most, least));
+        assert_eq!(limits(true, false, false), (base, least));
+        assert_eq!(limits(false, true, false), (least, least));
+        assert_eq!(limits(true, true, false), (least, least));
+        // A finger: base speed at least, and no more than saving allows.
+        assert_eq!(limits(false, false, true), (most, base));
+        assert_eq!(limits(true, false, true), (base, base));
+        assert_eq!(limits(false, true, true), (base, base));
     }
 }

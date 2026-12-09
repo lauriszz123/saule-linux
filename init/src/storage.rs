@@ -162,13 +162,14 @@ const FSCK_UNCORRECTED: i32 = 4;
 
 /// Run `e2fsck` with `mode` on `device`, quietly; its exit code.
 fn e2fsck(device: &Path, mode: &str) -> std::io::Result<i32> {
-    let status = Command::new(E2FSCK)
-        .arg(mode)
-        .arg(device)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+    let status = crate::children::status(
+        Command::new(E2FSCK)
+            .arg(mode)
+            .arg(device)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
     status
         .code()
         .ok_or_else(|| std::io::Error::other("e2fsck was killed"))
@@ -438,11 +439,12 @@ fn format(partition: &Path) -> bool {
         log::warn("no mke2fs in this image: the disk stays unformatted");
         return false;
     };
-    let status = command
-        .args(["-q", "-L", LABEL, "-m", "1", "-i", "1048576"])
-        .arg(partition)
-        .stdin(Stdio::null())
-        .status();
+    let status = crate::children::status(
+        command
+            .args(["-q", "-L", LABEL, "-m", "1", "-i", "1048576"])
+            .arg(partition)
+            .stdin(Stdio::null()),
+    );
     match status {
         Ok(status) if status.success() => true,
         Ok(status) => {

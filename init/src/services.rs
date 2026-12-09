@@ -34,11 +34,8 @@ pub fn start(account: &str, person: &str) {
                 Ok(())
             });
         }
-        let child = command
-            .arg(&account)
-            .arg(&person)
-            .stdin(Stdio::null())
-            .spawn();
+        command.arg(&account).arg(&person).stdin(Stdio::null());
+        let child = crate::children::spawn(&mut command);
         let pid = match child {
             Ok(child) => child.id(),
             Err(error) => {

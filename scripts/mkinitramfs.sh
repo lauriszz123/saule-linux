@@ -44,11 +44,15 @@
 #   FONTS_COMMON   optional: a directory of the fonts' common parts
 #                  (scripts/common-fonts.sh), installed beside them
 #   INTER          optional: the system's typeface (scripts/fetch-fonts.sh),
-#                  installed in /usr/share/fonts/truetype/inter
+#                  installed in /usr/share/fonts/truetype/inter, and the
+#                  icon font, in /usr/share/fonts/truetype/material
 #   WALLPAPERS     optional: a directory of wallpaper photographs (the
 #                  window manager's wallpapers/), installed in
 #                  /usr/share/saule/wallpapers
 #   PKG            optional: pkg (../pkg), installed as /bin/pkg
+#   COMMANDS       optional: what a terminal asks the window manager with
+#                  (wmctl, and commands/bin's pbcopy, screencapture, …),
+#                  each installed as /bin/<its name>
 #   SUDO           optional: sudo (../sudo), installed setuid as
 #                  /bin/sudo
 #   PDF            optional: saule-pdf (../pdf), installed as
@@ -70,6 +74,11 @@
 #   GRAPHICS_FIRMWARE  optional: a directory holding what Intel's graphics
 #                  chips load when they start
 #                  (scripts/fetch-graphics-firmware.sh)
+#   SOUND_FIRMWARE optional: a directory holding what Bay Trail's audio
+#                  DSP loads (scripts/fetch-sound-firmware.sh)
+#   SOUND_ROUTES   optional: how the codecs of tablets are led to their
+#                  speakers (config/sound), installed in
+#                  /usr/share/saule/sound for saule-system
 #   PCI_IDS        optional: the list of what PCI devices are called
 #                  (the pci.ids package's /usr/share/misc/pci.ids). The
 #                  makers of graphics chips are kept of it, installed at
@@ -175,6 +184,12 @@ if [ -n "${INTER:-}" ] && [ -f "$INTER/Inter-Regular.ttf" ]; then
     install -D -m 0644 "$INTER/LICENSE.txt" "$STAGE/usr/share/fonts/truetype/inter/LICENSE.txt"
 fi
 
+# The icon font, for apps that carry none (uikit's `IconFont`).
+if [ -n "${INTER:-}" ] && [ -f "$INTER/MaterialIcons-Regular.ttf" ]; then
+    install -D -m 0644 "$INTER/MaterialIcons-Regular.ttf" "$STAGE/usr/share/fonts/truetype/material/MaterialIcons-Regular.ttf"
+    install -D -m 0644 "$INTER/LICENSE-MaterialIcons" "$STAGE/usr/share/fonts/truetype/material/LICENSE"
+fi
+
 if [ -n "${WALLPAPERS:-}" ] && [ -d "$WALLPAPERS" ]; then
     for photo in "$WALLPAPERS"/*.jpg; do
         install -D -m 0644 "$photo" "$STAGE/usr/share/saule/wallpapers/$(basename "$photo")"
@@ -203,6 +218,13 @@ if [ -n "${SYSTEM:-}" ]; then
     if [ -n "${PKG:-}" ] && [ -f "$PKG" ]; then
         add_program "$PKG" /bin/pkg
     fi
+    # And the commands for the window manager, where there is no disk to
+    # carry them (`make usb` puts them on it).
+    for command in ${COMMANDS:-}; do
+        if [ -f "$command" ]; then
+            add_program "$command" "/bin/$(basename "$command")"
+        fi
+    done
     # And sudo, setuid root: the one program that is (the disks are
     # mounted without setuid, so it can only be here).
     if [ -n "${SUDO:-}" ] && [ -f "$SUDO" ]; then
@@ -229,6 +251,15 @@ fi
 if [ -n "${GRAPHICS_FIRMWARE:-}" ] && [ -d "$GRAPHICS_FIRMWARE/lib/firmware" ]; then
     mkdir -p "$STAGE/lib/firmware"
     cp -a "$GRAPHICS_FIRMWARE/lib/firmware/." "$STAGE/lib/firmware/"
+fi
+if [ -n "${SOUND_FIRMWARE:-}" ] && [ -d "$SOUND_FIRMWARE/lib/firmware" ]; then
+    mkdir -p "$STAGE/lib/firmware"
+    cp -a "$SOUND_FIRMWARE/lib/firmware/." "$STAGE/lib/firmware/"
+fi
+if [ -n "${SOUND_ROUTES:-}" ] && [ -d "$SOUND_ROUTES" ]; then
+    for routes in "$SOUND_ROUTES"/*.conf; do
+        install -D -m 0644 "$routes" "$STAGE/usr/share/saule/sound/$(basename "$routes")"
+    done
 fi
 if [ -n "${PCI_IDS:-}" ] && [ -f "$PCI_IDS" ]; then
     mkdir -p "$STAGE/usr/share/misc"

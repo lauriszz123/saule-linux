@@ -44,13 +44,14 @@ pub fn ask(name: &str, at: i64) -> Option<Offset> {
     if !known(name) {
         return None;
     }
-    let mut child = Command::new("/init")
-        .args(["zone", name, &at.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::children::spawn(
+        Command::new("/init")
+            .args(["zone", name, &at.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
 
     // Its answer is read from the pipe, which is whole when the copy has
     // ended. Not `Command::output`, which also waits for the process and

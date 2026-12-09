@@ -49,13 +49,15 @@ impl Report {
         let made = self.made;
         let notes = notes.to_string();
         std::thread::spawn(move || {
-            let name = format!("saule-report-{}.txt", stamp());
+            let moment = stamp();
+            let name = format!("saule-report-{moment}.txt");
             let text = gather(&notes);
             let mut drives = 0;
             if let Ok(entries) = fs::read_dir(MEDIA) {
                 for entry in entries.flatten() {
                     if fs::write(entry.path().join(&name), &text).is_ok() {
                         drives += 1;
+                        firmware_tables(Path::new(TABLES), &entry.path().join(format!("saule-firmware-{moment}")));
                     }
                 }
             }
@@ -66,6 +68,103 @@ impl Report {
             files::say("report", &[format!("written {made} {said}")]);
         });
     }
+}
+
+/// Where the kernel shows the firmware's ACPI tables.
+const TABLES: &str = "/sys/firmware/acpi/tables";
+
+/// The firmware's tables of what the machine has and how its devices are
+/// switched (DSDT, SSDT1, SSDT2 …), copied into `to`, to be read with
+/// `iasl -d`: where the report cannot say why something does not work
+/// (the port charging, for one), these do. A few hundred kilobytes.
+fn firmware_tables(tables: &Path, to: &Path) {
+    let names: Vec<String> = fs::read_dir(tables)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name == "DSDT" || name.starts_with("SSDT"))
+        .collect();
+    if names.is_empty() || fs::create_dir_all(to).is_err() {
+        return;
+    }
+    for name in names {
+        if let Ok(bytes) = fs::read(tables.join(&name)) {
+            let _ = fs::write(to.join(format!("{name}.dat")), bytes);
+        }
+    }
+}
+
+/// "INT33F4:00 15, INT3496:00 0, …": every firmware device with its
+/// status, those the firmware does not give one as "?".
+fn acpi_devices(root: &Path) -> String {
+    let mut all = Vec::new();
+    for (name, path) in sorted(&root.to_string_lossy()) {
+        let status = first_line(&path.join("status").to_string_lossy());
+        let status = if status.is_empty() { "?".to_string() } else { status };
+        all.push(format!("{name} {status}"));
+    }
+    all.join(", ")
+}
+
+/// What the AXP288 charger chip says of its USB input, read through the
+/// kernel's register map in debugfs (mounted where it isn't): register
+/// 0x00 (bit 5 power at the port, bit 4 usable), 0x01 and 0x30 (bit 7:
+/// the input shut, as it is while the port powers a stick). Then the
+/// firmware's event pins (GPO2 0x12 is the Iconia W1-810's USB ID pin)
+/// with their level, and how often each has fired.
+fn charger_chip(debug: &Path, interrupts: &str) -> String {
+    if fs::read_dir(debug).map(|mut d| d.next().is_none()).unwrap_or(false) {
+        let at = std::ffi::CString::new(debug.as_os_str().as_encoded_bytes()).unwrap_or_default();
+        let kind = c"debugfs";
+        // SAFETY: NUL-terminated strings that outlive the call.
+        unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), libc::MS_RDONLY, std::ptr::null()) };
+    }
+    let mut text = String::new();
+    for (name, path) in sorted(&debug.join("regmap").to_string_lossy()) {
+        if !name.contains("INT33F4") {
+            continue;
+        }
+        let registers = read(&path.join("registers").to_string_lossy());
+        let _ = writeln!(text, "pmic {name} {}", pmic_registers(&registers));
+    }
+    for line in read(&debug.join("gpio").to_string_lossy()).lines() {
+        if line.contains("ACPI:") {
+            let _ = writeln!(text, "gpio {}", line.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    for line in interrupts.lines() {
+        if line.contains("ACPI:Event") {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let fired: u64 = words.iter().skip(1).map_while(|w| w.parse::<u64>().ok()).sum();
+            let _ = writeln!(text, "irq {} fired {fired}", words.first().unwrap_or(&"?").trim_end_matches(':'));
+        }
+    }
+    text
+}
+
+/// Registers 0x00, 0x01 and 0x30 from a regmap dump ("30: 81" a line),
+/// with what 0x00 and 0x30 say of the USB input.
+fn pmic_registers(dump: &str) -> String {
+    let value = |at: &str| {
+        dump.lines()
+            .find_map(|line| line.strip_prefix(&format!("{at}: ")))
+            .and_then(|v| u8::from_str_radix(v.trim(), 16).ok())
+    };
+    let (status, mode, ipsout) = (value("00"), value("01"), value("30"));
+    let hex = |v: Option<u8>| v.map(|v| format!("{v:02x}")).unwrap_or("-".into());
+    let mut said = format!("00={} 01={} 30={}", hex(status), hex(mode), hex(ipsout));
+    if let Some(v) = status {
+        said.push_str(match (v & 0x20 != 0, v & 0x10 != 0) {
+            (false, _) => "; nothing at the port",
+            (true, false) => "; power at the port, not usable",
+            (true, true) => "; power at the port, usable",
+        });
+    }
+    if let Some(v) = ipsout {
+        said.push_str(if v & 0x80 != 0 { "; input shut (bit 7)" } else { "; input open" });
+    }
+    said
 }
 
 /// The moment, for the file's name: "2026-11-25-184502".
@@ -90,7 +189,13 @@ fn gather(notes: &str) -> String {
     let before = threads(Path::new("/proc"));
     let stat_before = read("/proc/stat");
     std::thread::sleep(NOW);
-    let now = busy_now(&before, &threads(Path::new("/proc")), &stat_before, &read("/proc/stat"));
+    let now = busy_now(
+        &before,
+        &threads(Path::new("/proc")),
+        &stat_before,
+        &read("/proc/stat"),
+        NOW.as_secs_f64(),
+    );
     let mut text = String::new();
     let _ = writeln!(text, "Saule Linux report");
     section(&mut text, "System");
@@ -141,6 +246,20 @@ fn gather(notes: &str) -> String {
     section(&mut text, "USB devices (vendor:product name driver)");
     text.push_str(&usb(Path::new("/sys/bus/usb/devices")));
 
+    // A tablet's Wi-Fi is on SDIO, on none of the buses above.
+    section(&mut text, "SDIO devices (address vendor:device class driver)");
+    text.push_str(&sdio(Path::new("/sys/bus/sdio/devices")));
+
+    section(
+        &mut text,
+        "Sensors (name, readings x y z as the report was made, mount matrix)",
+    );
+    text.push_str(&sensors(Path::new("/sys/bus/iio/devices")));
+
+    // What the firmware boots: its entries, as the installer left them.
+    section(&mut text, "UEFI boot entries");
+    text.push_str(&boot_entries(Path::new("/sys/firmware/efi")));
+
     section(&mut text, "Screens and graphics");
     for (name, _) in sorted("/sys/class/drm") {
         let folder = format!("/sys/class/drm/{name}");
@@ -187,6 +306,10 @@ fn gather(notes: &str) -> String {
     for card in read("/proc/asound/cards").lines() {
         let _ = writeln!(text, "sound {}", card.trim());
     }
+    // Every dial and switch as it is, and what is playing at what rate.
+    for line in crate::sound::describe().lines() {
+        let _ = writeln!(text, "mixer {line}");
+    }
     for input in read("/proc/bus/input/devices").lines() {
         if let Some(name) = input.strip_prefix("N: Name=") {
             let _ = writeln!(text, "input {name}");
@@ -200,6 +323,10 @@ fn gather(notes: &str) -> String {
         // that is changing, in whichever units it uses.
         let mut said = Vec::new();
         for field in [
+            "online",
+            "input_current_limit",
+            "constant_charge_current",
+            "health",
             "capacity",
             "energy_now",
             "energy_full",
@@ -218,6 +345,24 @@ fn gather(notes: &str) -> String {
             let _ = writeln!(text, "power {name}: {}", said.join(" "));
         }
     }
+    // The USB connector as the kernel sees it: which cable is in (a
+    // charger's kind, or a device for the computer to drive, by the ID
+    // pin). A charger's input is turned off while the ID pin says a
+    // device is in, so a wrong reading there stops the charging.
+    for (name, path) in sorted("/sys/class/extcon") {
+        let called = first_line(&path.join("name").to_string_lossy());
+        let state = read(&path.join("state").to_string_lossy());
+        let state: Vec<&str> = state.lines().map(str::trim).collect();
+        let _ = writeln!(text, "extcon {name} {called} {}", state.join(" "));
+    }
+    // The firmware's devices, each with its hardware ID and whether it
+    // is there (`status`: 15 present and on, 0 absent): what the
+    // firmware has for the USB port (INT3496's ID pin and VBUS, a power
+    // resource of its own) decides how its power is switched.
+    let _ = writeln!(text, "acpi {}", acpi_devices(Path::new("/sys/bus/acpi/devices")));
+    // The charger chip's own word on its USB input, and whether the
+    // firmware's handler for the port's ID pin has run (`charger_chip`).
+    text.push_str(&charger_chip(Path::new("/sys/kernel/debug"), &read("/proc/interrupts")));
     // The processor's speed and the limit set on it (Low power mode).
     for field in [
         "scaling_cur_freq",
@@ -271,6 +416,15 @@ fn gather(notes: &str) -> String {
     section(&mut text, "Where each Saule program's time went");
     text.push_str(&profiles(Path::new("/tmp")));
 
+    section(&mut text, "Processor spikes since the system started (busy threads in the 2 s after)");
+    text.push_str(&end_of(&read(crate::watch::SPIKES)));
+
+    section(&mut text, "Battery, processor and memory, a line a minute (kept across starts)");
+    text.push_str(&end_of(&read(crate::watch::HISTORY)));
+
+    section(&mut text, "The window manager's flight recorder (frames, touches, gestures, what changed)");
+    text.push_str(&end_of(&flight()));
+
     section(&mut text, "What init said");
     text.push_str(&end_of(&read("/run/saule/init.log")));
 
@@ -282,6 +436,22 @@ fn gather(notes: &str) -> String {
     section(&mut text, "What the kernel said");
     text.push_str(&end_of(&run(&["dmesg"])));
     text
+}
+
+/// The window manager's flight recorder (its `Flight`): written to the
+/// session's own folder, `/run/user/ID` (else `/tmp`) as it asks for the
+/// report.
+fn flight() -> String {
+    let mut found = Vec::new();
+    for (_, folder) in sorted("/run/user") {
+        found.push(folder.join("saule-flight.log"));
+    }
+    found.push(std::path::PathBuf::from("/tmp/saule-flight.log"));
+    found
+        .iter()
+        .map(|path| read(&path.to_string_lossy()))
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
 }
 
 /// Every PCI device under `root`, a line each, in the order of their
@@ -336,6 +506,126 @@ fn usb(root: &Path) -> String {
     text
 }
 
+fn sdio(root: &Path) -> String {
+    let mut text = String::new();
+    for (name, path) in sorted(&root.to_string_lossy()) {
+        let value = |file: &str| first_line(&path.join(file).to_string_lossy());
+        let mut driver = link_name(&path.join("driver"));
+        if driver.is_empty() {
+            driver = "(no driver)".to_string();
+        }
+        let vendor = value("vendor").trim_start_matches("0x").to_string();
+        let device = value("device").trim_start_matches("0x").to_string();
+        let _ = writeln!(text, "{name} {vendor}:{device} {} {driver}", value("class"));
+    }
+    text
+}
+
+/// Each IIO sensor that measures acceleration: what it reads now, along
+/// each of its axes, and how it lies in the machine as the kernel says
+/// ("" where the firmware does not say). The window manager turns the
+/// screen from these.
+fn sensors(root: &Path) -> String {
+    let mut text = String::new();
+    for (name, path) in sorted(&root.to_string_lossy()) {
+        let value = |file: &str| first_line(&path.join(file).to_string_lossy());
+        let x = value("in_accel_x_raw");
+        if x.is_empty() {
+            continue;
+        }
+        let mut matrix = value("in_accel_mount_matrix");
+        if matrix.is_empty() {
+            matrix = value("mount_matrix");
+        }
+        let _ = writeln!(
+            text,
+            "{name} {}: {x} {} {} ({matrix})",
+            value("name"),
+            value("in_accel_y_raw"),
+            value("in_accel_z_raw"),
+        );
+    }
+    text
+}
+
+/// The UEFI firmware's width, boot order and entries, each with the
+/// partition and file it starts; or that a BIOS started the machine.
+/// The variables are reached through efivarfs, mounted where it isn't.
+fn boot_entries(efi: &Path) -> String {
+    if !efi.is_dir() {
+        return "started by a BIOS\n".into();
+    }
+    let variables = efi.join("efivars");
+    if fs::read_dir(&variables).map(|mut d| d.next().is_none()).unwrap_or(true) {
+        let at = std::ffi::CString::new(variables.as_os_str().as_encoded_bytes()).unwrap_or_default();
+        let kind = c"efivarfs";
+        // SAFETY: NUL-terminated strings that outlive the call.
+        unsafe { libc::mount(kind.as_ptr(), at.as_ptr(), kind.as_ptr(), libc::MS_RDONLY, std::ptr::null()) };
+    }
+    let mut text = String::new();
+    let _ = writeln!(text, "width: {} bits", first_line(&efi.join("fw_platform_size").to_string_lossy()));
+    let global = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    let value = |name: &str| fs::read(variables.join(format!("{name}-{global}"))).ok().map(|b| b.get(4..).unwrap_or_default().to_vec());
+    let numbers = |bytes: &[u8]| -> String {
+        bytes.chunks_exact(2).map(|c| format!("{:04X}", u16::from_le_bytes([c[0], c[1]]))).collect::<Vec<_>>().join(",")
+    };
+    let _ = writeln!(text, "current: {}", value("BootCurrent").map(|b| numbers(&b)).unwrap_or("-".into()));
+    let _ = writeln!(text, "order: {}", value("BootOrder").map(|b| numbers(&b)).unwrap_or("-".into()));
+    let mut names: Vec<String> = fs::read_dir(&variables)
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    for name in names {
+        let Some(entry) = name.strip_suffix(&format!("-{global}")) else { continue };
+        let is_entry = entry.len() == 8 && entry.starts_with("Boot") && entry[4..].chars().all(|c| c.is_ascii_hexdigit());
+        if !is_entry {
+            continue;
+        }
+        if let Some(bytes) = value(entry) {
+            let _ = writeln!(text, "{entry} {}", load_option(&bytes));
+        }
+    }
+    text
+}
+
+/// An `EFI_LOAD_OPTION`, told: active or not, its name, and the nodes of
+/// its device path that say where (a partition, a file), the rest by type.
+fn load_option(option: &[u8]) -> String {
+    if option.len() < 6 {
+        return "(too short)".into();
+    }
+    let attributes = u32::from_le_bytes([option[0], option[1], option[2], option[3]]);
+    let path_length = u16::from_le_bytes([option[4], option[5]]) as usize;
+    let utf16 = |bytes: &[u8]| -> (String, usize) {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        (String::from_utf16_lossy(&units), units.len() * 2 + 2)
+    };
+    let (name, used) = utf16(&option[6..]);
+    let path = option.get(6 + used..6 + used + path_length).unwrap_or_default();
+    let mut nodes = Vec::new();
+    let mut at = 0;
+    while at + 4 <= path.len() {
+        let (kind, sub) = (path[at], path[at + 1]);
+        let length = u16::from_le_bytes([path[at + 2], path[at + 3]]) as usize;
+        if length < 4 || at + length > path.len() || kind == 0x7F {
+            break;
+        }
+        let node = &path[at + 4..at + length];
+        nodes.push(match (kind, sub) {
+            (4, 1) if node.len() >= 38 => format!(
+                "partition {} {}",
+                u32::from_le_bytes([node[0], node[1], node[2], node[3]]),
+                if node[37] == 2 { "GPT" } else { "MBR" }
+            ),
+            (4, 4) => utf16(node).0,
+            _ => format!("{kind}/{sub}"),
+        });
+        at += length;
+    }
+    let active = if attributes & 1 != 0 { "" } else { " (inactive)" };
+    format!("\"{name}\"{active} {}", nodes.join(" "))
+}
+
 /// A process's nice, from its `/proc/PID/stat`: the 19th field, counted
 /// past the name in brackets (which may hold spaces).
 fn nice_of(stat: &str) -> String {
@@ -357,6 +647,10 @@ fn memory_by_program(proc: &Path) -> String {
             .and_then(|n| n.parse::<f64>().ok())
             .unwrap_or(0.0)
     };
+    // Of what is resident: the program's own (its heap: an interpreter's
+    // objects), the files it maps (its code, its fonts), and what it
+    // shares (pictures it hands the graphics chip, a window's pixels).
+    let mb = |status: &str, field: &str| kb(status, field) / 1024.0;
     let mut rows: Vec<(f64, f64, String)> = Vec::new();
     for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -376,10 +670,19 @@ fn memory_by_program(proc: &Path) -> String {
         // says who is ended first when memory runs out.
         let nice = nice_of(&read(&entry.path().join("stat").to_string_lossy()));
         let score = first_line(&entry.path().join("oom_score_adj").to_string_lossy());
-        rows.push((resident, swapped, format!("{nice:>4} {score:>5} {pid:>5} {command}")));
+        let (own, files, shared) = (
+            mb(&status, "RssAnon:"),
+            mb(&status, "RssFile:"),
+            mb(&status, "RssShmem:"),
+        );
+        rows.push((
+            resident,
+            swapped,
+            format!("{own:5.0} {files:5.0} {shared:6.0}   {nice:>4} {score:>5} {pid:>5} {command}"),
+        ));
     }
     rows.sort_by(|a, b| (b.0 + b.1).total_cmp(&(a.0 + a.1)));
-    let mut text = String::from("  resident  swapped  nice score   pid\n");
+    let mut text = String::from("  resident  swapped    own files shared   nice score   pid\n");
     for (resident, swapped, who) in rows {
         let _ = writeln!(text, "{resident:7.0} MB {swapped:5.0} MB  {who}");
     }
@@ -483,7 +786,7 @@ fn busy(proc: &Path) -> String {
 /// One thread's processor time so far, in ticks: in programs (user) and
 /// in the kernel for it (system); and who it is.
 #[derive(Clone, Debug, PartialEq)]
-struct Thread {
+pub(crate) struct Thread {
     user: u64,
     system: u64,
     /// The process's number and command, and the thread's own name.
@@ -493,7 +796,7 @@ struct Thread {
 }
 
 /// Every thread of every process under `proc`, by thread number.
-fn threads(proc: &Path) -> std::collections::HashMap<u32, Thread> {
+pub(crate) fn threads(proc: &Path) -> std::collections::HashMap<u32, Thread> {
     let mut all = std::collections::HashMap::new();
     for entry in fs::read_dir(proc).into_iter().flatten().flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -538,11 +841,12 @@ fn thread_of(stat: &str, pid: u32, command: &str) -> Option<Thread> {
 /// What was busy between two looks: each thread that used the processor,
 /// its share of one core, in programs and in the kernel; busiest first.
 /// And the machine as a whole, from the two `/proc/stat`s.
-fn busy_now(
+pub(crate) fn busy_now(
     before: &std::collections::HashMap<u32, Thread>,
     after: &std::collections::HashMap<u32, Thread>,
     stat_before: &str,
     stat_after: &str,
+    seconds: f64,
 ) -> String {
     let ticks = |stat: &str| -> Vec<u64> {
         stat.lines()
@@ -569,8 +873,9 @@ fn busy_now(
             share(3)
         );
     }
-    // Ticks are hundredths of a second: a share of one core over NOW.
-    let window = NOW.as_secs_f64() * 100.0;
+    // Ticks are hundredths of a second: a share of one core over the
+    // `seconds` between the two looks.
+    let window = seconds * 100.0;
     let mut rows: Vec<(u64, String)> = Vec::new();
     for (tid, now) in after {
         let (user, system) = match before.get(tid) {
@@ -740,6 +1045,25 @@ fn end_of(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_boot_entry_is_told() {
+        let mut option = vec![1, 0, 0, 0];
+        let name: Vec<u8> = "Saule".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let mut path = vec![4, 1, 42, 0];
+        path.extend_from_slice(&3u32.to_le_bytes());
+        path.extend_from_slice(&[0; 16 + 16]);
+        path.extend_from_slice(&[2, 2]);
+        let file: Vec<u8> = "\\EFI\\BOOT\\BOOTIA32.EFI".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        path.extend_from_slice(&[4, 4]);
+        path.extend_from_slice(&((4 + file.len()) as u16).to_le_bytes());
+        path.extend_from_slice(&file);
+        path.extend_from_slice(&[0x7F, 0xFF, 4, 0]);
+        option.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        option.extend_from_slice(&name);
+        option.extend_from_slice(&path);
+        assert_eq!(load_option(&option), "\"Saule\" partition 3 GPT \\EFI\\BOOT\\BOOTIA32.EFI");
+    }
+
 
     #[test]
     fn a_thread_s_share_is_of_one_core_over_the_window() {
@@ -751,7 +1075,7 @@ mod tests {
         now.system += 100;
         let before = std::collections::HashMap::from([(7, was)]);
         let after = std::collections::HashMap::from([(7, now)]);
-        let text = super::busy_now(&before, &after, "cpu 0 0 0 0 0 0 0", "cpu 600 0 400 0 0 0 0");
+        let text = super::busy_now(&before, &after, "cpu 0 0 0 0 0 0 0", "cpu 600 0 400 0 0 0 0", 5.0);
         assert!(text.contains("all cores: user 60.0%, system 40.0%"), "{text}");
         assert!(text.contains(" 70.0%  user  50.0% kernel  20.0%      5 saule worker"), "{text}");
     }
@@ -847,6 +1171,81 @@ mod tests {
         fs::create_dir_all(root.join("1-4:1.0")).unwrap();
 
         assert_eq!(usb(&root), "0a5c:219c  Bluetooth Module btusb\n");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sdio_functions_are_listed_with_their_ids() {
+        let root = folder("sdio");
+        let function = root.join("mmc0:0001:1");
+        fs::create_dir_all(&function).unwrap();
+        fs::write(function.join("vendor"), "0x02d0\n").unwrap();
+        fs::write(function.join("device"), "0x4324\n").unwrap();
+        fs::write(function.join("class"), "0x00\n").unwrap();
+
+        assert_eq!(sdio(&root), "mmc0:0001:1 02d0:4324 0x00 (no driver)\n");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_charger_chips_registers_are_read_and_told() {
+        let dump = "00: 30\n01: 70\n2f: 00\n30: e1\n31: 03\n";
+        assert_eq!(
+            pmic_registers(dump),
+            "00=30 01=70 30=e1; power at the port, usable; input shut (bit 7)"
+        );
+        assert_eq!(pmic_registers("00: 20\n30: 61\n"), "00=20 01=- 30=61; power at the port, not usable; input open");
+        let base = std::env::temp_dir().join(format!("saule-report-pmic-{}", std::process::id()));
+        let chip = base.join("regmap/i2c-INT33F4:00");
+        fs::create_dir_all(&chip).unwrap();
+        fs::write(chip.join("registers"), dump).unwrap();
+        fs::write(base.join("gpio"), " gpio-562 (                    |ACPI:Event          ) in  hi IRQ ACTIVE LOW\n gpio-1 (x) in lo\n").unwrap();
+        let interrupts = "           CPU0       CPU1\n 171:          2          1  INT33FC:02   18  ACPI:Event\n";
+        assert_eq!(
+            charger_chip(&base, interrupts),
+            "pmic i2c-INT33F4:00 00=30 01=70 30=e1; power at the port, usable; input shut (bit 7)\n\
+             gpio gpio-562 ( |ACPI:Event ) in hi IRQ ACTIVE LOW\n\
+             irq 171 fired 3\n"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn firmware_tables_are_copied_and_devices_listed_with_their_status() {
+        let tables = folder("tables");
+        fs::write(tables.join("DSDT"), b"dsdt").unwrap();
+        fs::write(tables.join("SSDT2"), b"ssdt").unwrap();
+        fs::write(tables.join("FACP"), b"facp").unwrap();
+        let to = folder("copied").join("saule-firmware-now");
+        firmware_tables(&tables, &to);
+        assert_eq!(fs::read(to.join("DSDT.dat")).unwrap(), b"dsdt");
+        assert_eq!(fs::read(to.join("SSDT2.dat")).unwrap(), b"ssdt");
+        assert!(!to.join("FACP.dat").exists());
+
+        let devices = folder("acpi");
+        fs::create_dir_all(devices.join("INT33F4:00")).unwrap();
+        fs::write(devices.join("INT33F4:00").join("status"), "15\n").unwrap();
+        fs::create_dir_all(devices.join("LNXSYSTM:00")).unwrap();
+        assert_eq!(acpi_devices(&devices), "INT33F4:00 15, LNXSYSTM:00 ?");
+    }
+
+    #[test]
+    fn accelerometers_are_listed_with_their_readings() {
+        let root = folder("iio");
+        let accel = root.join("iio:device0");
+        fs::create_dir_all(&accel).unwrap();
+        fs::write(accel.join("name"), "bmc150_accel\n").unwrap();
+        fs::write(accel.join("in_accel_x_raw"), "12\n").unwrap();
+        fs::write(accel.join("in_accel_y_raw"), "-500\n").unwrap();
+        fs::write(accel.join("in_accel_z_raw"), "40\n").unwrap();
+        let light = root.join("iio:device1");
+        fs::create_dir_all(&light).unwrap();
+        fs::write(light.join("in_illuminance_raw"), "300\n").unwrap();
+
+        assert_eq!(
+            sensors(&root),
+            "iio:device0 bmc150_accel: 12 -500 40 ()\n"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

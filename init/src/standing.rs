@@ -17,6 +17,10 @@
 //! |                     |      |                | pages                      |
 //! | background work     | +19  | only when idle | as any                     |
 //!
+//! The window manager's memory is also the last the kernel takes when it
+//! runs short (a group of its own, `groups.rs`): swapped out, it would be
+//! taken back a page at a time in the middle of its frames.
+//!
 //! A nice of −10 weighs about nine times 0, so the window manager gets its
 //! frame in, but a window manager stuck in a loop still leaves the rest
 //! some processor. What a program starts inherits its standing (the
@@ -25,6 +29,7 @@
 //! `Standing::apply` runs in the child between `fork` and `exec`, while it
 //! is still root: only root may raise a share or lower the score.
 
+use crate::groups;
 use crate::log;
 
 /// `ioprio_set`'s numbers (`linux/ioprio.h`), which the libc crate does
@@ -53,36 +58,44 @@ pub struct Standing {
     /// What `/proc/self/oom_score_adj` is set to, NUL-free, `None` to
     /// leave it: from −1000 (never) to 1000 (first).
     pub memory: Option<&'static [u8]>,
+    /// The memory group joined (its `cgroup.procs`), whose memory the
+    /// kernel takes last (`groups.rs`); `None` for none.
+    pub group: Option<&'static std::ffi::CStr>,
 }
 
 pub const WINDOW_MANAGER: Standing = Standing {
     nice: -10,
     disk: Disk::First,
     memory: Some(b"-900"),
+    group: Some(groups::JOIN),
 };
 
 pub const SERVICE: Standing = Standing {
     nice: 0,
     disk: Disk::AsAny,
     memory: Some(b"-900"),
+    group: None,
 };
 
 pub const APP: Standing = Standing {
     nice: 0,
     disk: Disk::AsAny,
     memory: None,
+    group: None,
 };
 
 pub const LINUX_APPS: Standing = Standing {
     nice: 4,
     disk: Disk::AsAny,
     memory: Some(b"500"),
+    group: None,
 };
 
 pub const BACKGROUND: Standing = Standing {
     nice: 19,
     disk: Disk::WhenIdle,
     memory: None,
+    group: None,
 };
 
 impl Standing {
@@ -114,6 +127,9 @@ impl Standing {
                     libc::close(fd);
                 }
             }
+        }
+        if let Some(procs) = self.group {
+            groups::join(procs);
         }
     }
 }

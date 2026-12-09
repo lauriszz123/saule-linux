@@ -18,12 +18,13 @@
 //! put back when the machine starts: a card wakes up silent, or at
 //! whatever its maker liked.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::files;
+use crate::routes::{self, Routes, Setting};
 
 /// Where the volume is kept across restarts.
 const KEPT: &str = "/data/system/sound";
@@ -112,11 +113,24 @@ const ELEM_LIST: libc::Ioctl = iowr(0x10, std::mem::size_of::<ElemList>());
 const ELEM_INFO: libc::Ioctl = iowr(0x11, std::mem::size_of::<ElemInfo>());
 const ELEM_READ: libc::Ioctl = iowr(0x12, std::mem::size_of::<ElemValue>());
 const ELEM_WRITE: libc::Ioctl = iowr(0x13, std::mem::size_of::<ElemValue>());
+/// A dial's decibel scale: `struct snd_ctl_tlv` is its number and the
+/// room after it (two `unsigned int`s), the scale following.
+const TLV_READ: libc::Ioctl = iowr(0x1a, 8);
+
+/// The kinds of decibel scale (`<sound/tlv.h>`): steps of the same size
+/// from a least value, or a least and a greatest value with the steps
+/// even between them (the second also silent at its least).
+const TLV_DB_SCALE: u32 = 1;
+const TLV_DB_MINMAX: u32 = 4;
+const TLV_DB_MINMAX_MUTE: u32 = 5;
 
 /// The kind of control a mixer's dials and switches are, and the kind
 /// that says what is plugged into the card's sockets.
 const IFACE_MIXER: i32 = 2;
 const IFACE_CARD: i32 = 0;
+
+/// A control that is a choice between named items (a multiplexer).
+const TYPE_ENUMERATED: i32 = 3;
 
 // ---------------------------------------------------------------------------
 // A card's mixer
@@ -126,9 +140,36 @@ const IFACE_CARD: i32 = 0;
 #[derive(Clone, Copy)]
 struct Elem {
     id: ElemId,
+    kind: i32,
     min: i64,
     max: i64,
     channels: usize,
+    /// For a dial whose card says so: the decibels at its least value and
+    /// of each step, in hundredths of a decibel.
+    scale: Option<Scale>,
+}
+
+/// A dial's decibels: at its least value, and of each step up (both in
+/// hundredths of a decibel).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scale {
+    least: i64,
+    step: i64,
+}
+
+impl Scale {
+    fn decibels(&self, raw: i64, min: i64) -> f64 {
+        (self.least + (raw - min) * self.step) as f64 / 100.0
+    }
+
+    /// The value nearest `decibels`, within `min` to `max`.
+    fn raw(&self, decibels: f64, min: i64, max: i64) -> i64 {
+        if self.step <= 0 {
+            return max;
+        }
+        let steps = ((decibels * 100.0 - self.least as f64) / self.step as f64).round() as i64;
+        (min + steps).clamp(min, max)
+    }
 }
 
 struct Mixer {
@@ -143,6 +184,12 @@ struct Mixer {
     capture_switch: Option<Elem>,
     /// What says whether headphones are in their socket.
     jack: Option<Elem>,
+    /// How its sound is led, for a card that needs telling (`routes`),
+    /// and whether it was last led to the headphones.
+    routes: Option<Routes>,
+    routed_to_headphones: Option<bool>,
+    /// The value the volume was last set to here, and the volume that was.
+    set: std::cell::Cell<Option<(i64, u8)>>,
 }
 
 fn name_of(id: &ElemId) -> String {
@@ -169,10 +216,15 @@ impl Mixer {
             .write(true)
             .open(format!("/dev/snd/controlC{index}"))
             .ok()?;
-        Mixer::on(file, index)
+        let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+        let routes = card_kinds(&cards)
+            .into_iter()
+            .filter(|(number, _)| *number == index)
+            .find_map(|(_, kind)| routes::of(&kind));
+        Mixer::on(file, index, routes)
     }
 
-    fn on(card: File, index: u32) -> Option<Mixer> {
+    fn on(card: File, index: u32, routes: Option<Routes>) -> Option<Mixer> {
         let elems = elems(&card);
         let find = |name: String| {
             elems
@@ -181,13 +233,25 @@ impl Mixer {
                 .and_then(|id| info(&card, *id))
         };
 
-        let (volume, switch) = VOLUMES.iter().find_map(|dial| {
+        // A card that plays nothing until told: told, before its dials
+        // are looked at.
+        if let Some(routes) = &routes {
+            set_all(&card, &elems, &routes.start);
+            set_all(&card, &elems, &routes.microphone);
+        }
+
+        let chosen = routes.as_ref().and_then(|routes| routes.volume.as_deref());
+        let (volume, switch) = chosen.into_iter().chain(VOLUMES).find_map(|dial| {
             let volume = find(format!("{dial} Playback Volume"))?;
             Some((volume, find(format!("{dial} Playback Switch"))))
         })?;
 
-        // Everything behind the volume: up and on.
-        for dial in BEHIND {
+        // Everything behind the volume: up and on. Not on a card whose
+        // settings say how each is set (`routes`): turned all the way up,
+        // the RT5640's speaker amplifier was at +12 dB where its file has
+        // +6, and the sound clipped with the volume at the top.
+        let behind: &[&str] = if routes.is_some() { &[] } else { &BEHIND };
+        for dial in behind {
             for (suffix, full) in [("Volume", true), ("Switch", false)] {
                 let Some(elem) = find(format!("{dial} Playback {suffix}")) else {
                     continue;
@@ -195,7 +259,8 @@ impl Mixer {
                 if name_of(&elem.id) == name_of(&volume.id) {
                     continue;
                 }
-                let value = if full { elem.max } else { 1 };
+                // Up to 0 dB, not past it, where the card says.
+                let value = if full { unity(&elem) } else { 1 };
                 write(&card, &elem, value);
             }
         }
@@ -218,7 +283,7 @@ impl Mixer {
             })
             .and_then(|id| info(&card, *id));
 
-        Some(Mixer {
+        let mut mixer = Mixer {
             index,
             card,
             volume,
@@ -226,7 +291,26 @@ impl Mixer {
             capture,
             capture_switch,
             jack,
-        })
+            routes,
+            routed_to_headphones: None,
+            set: std::cell::Cell::new(None),
+        };
+        mixer.follow_socket();
+        Some(mixer)
+    }
+
+    /// Lead the sound to the headphones while they are plugged in, and to
+    /// the speaker while not, on a card that is told where (`routes`).
+    fn follow_socket(&mut self) {
+        let Some(routes) = &self.routes else {
+            return;
+        };
+        let headphones = self.headphones().unwrap_or(false);
+        if self.routed_to_headphones == Some(headphones) {
+            return;
+        }
+        set_all(&self.card, &elems(&self.card), &routes.playing_through(headphones));
+        self.routed_to_headphones = Some(headphones);
     }
 
     /// The microphone's level and whether it is off; `None` on a card
@@ -262,12 +346,20 @@ impl Mixer {
 
     fn volume(&self) -> u8 {
         let raw = read(&self.card, &self.volume).unwrap_or(self.volume.min);
-        percent_of(raw, self.volume.min, self.volume.max)
+        // Set here: the volume it was set to, which a dial's steps may not
+        // give back exactly.
+        if let Some((set, percent)) = self.set.get() {
+            if set == raw {
+                return percent;
+            }
+        }
+        percent_for(raw, &self.volume)
     }
 
     fn set_volume(&self, percent: u8) {
-        let raw = raw_of(percent, self.volume.min, self.volume.max);
+        let raw = raw_for(percent, &self.volume);
         write(&self.card, &self.volume, raw);
+        self.set.set(Some((raw, percent)));
     }
 
     /// Whether the card's own switch says it is silent; `None` on a card
@@ -315,10 +407,87 @@ fn info(card: &File, id: ElemId) -> Option<Elem> {
         }
         Some(Elem {
             id: info.id,
+            kind: info.kind,
             min: info.value[0],
             max: info.value[1],
             channels: (info.count as usize).clamp(1, 128),
+            scale: scale_of(card, &info.id, info.value[0], info.value[1]),
         })
+    }
+}
+
+/// A dial's decibel scale, if the card has one for it that is even
+/// steps (`TLV_DB_SCALE`, `TLV_DB_MINMAX`); `None` for others (a dial
+/// made of ranges, a switch).
+fn scale_of(card: &File, id: &ElemId, min: i64, max: i64) -> Option<Scale> {
+    let mut buffer = [0u32; 66];
+    buffer[0] = id.numid;
+    buffer[1] = (64 * 4) as u32;
+    // SAFETY: the kernel writes at most `buffer[1]` bytes after the two
+    // numbers at the start, which is the room the buffer has.
+    let done = unsafe { libc::ioctl(card.as_raw_fd(), TLV_READ, buffer.as_mut_ptr()) };
+    if done != 0 {
+        return None;
+    }
+    scale_from(&buffer[2..], min, max)
+}
+
+fn scale_from(tlv: &[u32], min: i64, max: i64) -> Option<Scale> {
+    let kind = *tlv.first()?;
+    let length = *tlv.get(1)? as usize;
+    if length < 8 {
+        return None;
+    }
+    let first = *tlv.get(2)? as i32 as i64;
+    let second = *tlv.get(3)?;
+    match kind {
+        TLV_DB_SCALE => Some(Scale { least: first, step: i64::from(second & 0xffff) }),
+        TLV_DB_MINMAX | TLV_DB_MINMAX_MUTE if max > min => {
+            let greatest = second as i32 as i64;
+            Some(Scale { least: first, step: (greatest - first) / (max - min) })
+        }
+        _ => None,
+    }
+}
+
+/// Where a volume of `percent` puts a dial with decibels: along a curve
+/// that sounds even to the ear (the share cubed, as PulseAudio's), with
+/// all of it at 0 dB, or the dial's top if that is lower; never over, so
+/// a song recorded to the full never clips. A dial without decibels:
+/// its share of its range.
+fn raw_for(percent: u8, elem: &Elem) -> i64 {
+    let Some(scale) = elem.scale else {
+        return raw_of(percent, elem.min, elem.max);
+    };
+    if percent == 0 {
+        return elem.min;
+    }
+    let top = scale.decibels(elem.max, elem.min).min(0.0);
+    let share = f64::from(percent.min(100)) / 100.0;
+    // Below the dial's least, as the lowest few are on a short dial: its
+    // first step, still heard.
+    scale.raw(top + 60.0 * share.log10(), elem.min, elem.max).max((elem.min + 1).min(elem.max))
+}
+
+/// The volume a dial with decibels is at: as `raw_for` puts it.
+fn percent_for(raw: i64, elem: &Elem) -> u8 {
+    let Some(scale) = elem.scale else {
+        return percent_of(raw, elem.min, elem.max);
+    };
+    if raw <= elem.min {
+        return 0;
+    }
+    let top = scale.decibels(elem.max, elem.min).min(0.0);
+    let below = scale.decibels(raw, elem.min) - top;
+    (100.0 * 10f64.powf(below.min(0.0) / 60.0)).round().clamp(0.0, 100.0) as u8
+}
+
+/// The value at 0 dB of a dial that goes over it, else its top: what a
+/// dial behind the volume is set to.
+fn unity(elem: &Elem) -> i64 {
+    match elem.scale {
+        Some(scale) if scale.decibels(elem.max, elem.min) > 0.0 => scale.raw(0.0, elem.min, elem.max),
+        _ => elem.max,
     }
 }
 
@@ -346,6 +515,111 @@ fn write(card: &File, elem: &Elem, to: i64) {
         }
         libc::ioctl(card.as_raw_fd(), ELEM_WRITE, &mut value);
     }
+}
+
+/// The number of the item called `name` of a choice.
+fn item_of(card: &File, elem: &Elem, name: &str) -> Option<u32> {
+    // SAFETY: as above. The info's value is, for a choice, its number of
+    // items, the item asked about and that item's name (64 bytes).
+    unsafe {
+        let mut info: ElemInfo = std::mem::zeroed();
+        info.id = elem.id;
+        if libc::ioctl(card.as_raw_fd(), ELEM_INFO, &mut info) != 0 {
+            return None;
+        }
+        let items = *(info.value.as_ptr() as *const u32);
+        for item in 0..items {
+            info.id = elem.id;
+            *(info.value.as_mut_ptr() as *mut u32).add(1) = item;
+            if libc::ioctl(card.as_raw_fd(), ELEM_INFO, &mut info) != 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts((info.value.as_ptr() as *const u8).add(8), 64);
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if &bytes[..end] == name.as_bytes() {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+/// Item `item` of a choice, on every channel.
+fn write_item(card: &File, elem: &Elem, item: u32) {
+    // SAFETY: as above; a choice's values are `unsigned int`s.
+    unsafe {
+        let mut value: ElemValue = std::mem::zeroed();
+        value.id = elem.id;
+        let items = value.value.as_mut_ptr() as *mut u32;
+        for channel in 0..elem.channels {
+            *items.add(channel) = item;
+        }
+        libc::ioctl(card.as_raw_fd(), ELEM_WRITE, &mut value);
+    }
+}
+
+/// Set each of `settings` that the card has (see `routes`).
+fn set_all(card: &File, elems: &[ElemId], settings: &[Setting]) {
+    for (name, value) in settings {
+        let Some(elem) = elems
+            .iter()
+            .find(|id| id.iface == IFACE_MIXER && name_of(id) == *name)
+            .and_then(|id| info(card, *id))
+        else {
+            continue;
+        };
+        if elem.kind == TYPE_ENUMERATED {
+            if let Some(item) = item_of(card, &elem, value) {
+                write_item(card, &elem, item);
+            }
+        } else if let Some(number) = routes::number(value, elem.min, elem.max) {
+            write(card, &elem, number);
+        }
+    }
+}
+
+/// Every dial and switch of every card, with its value and range (and
+/// for a dial with decibels, those too): for a report.
+pub fn describe() -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+    for (index, name) in card_names(&cards) {
+        let Ok(card) = OpenOptions::new().read(true).open(format!("/dev/snd/controlC{index}")) else {
+            continue;
+        };
+        let _ = writeln!(text, "card {index} {name}");
+        for id in elems(&card) {
+            let Some(elem) = info(&card, id) else {
+                continue;
+            };
+            let value = read(&card, &elem).unwrap_or(0);
+            let mut line = format!("  {} = {value} [{}..{}]", name_of(&id), elem.min, elem.max);
+            if let Some(scale) = elem.scale {
+                let _ = write!(
+                    line,
+                    " {:.2} dB ({:.2}..{:.2})",
+                    scale.decibels(value, elem.min),
+                    scale.decibels(elem.min, elem.min),
+                    scale.decibels(elem.max, elem.min)
+                );
+            }
+            let _ = writeln!(text, "{line}");
+        }
+        for stream in ["pcm0p", "pcm1p", "pcm2p"] {
+            let params = fs::read_to_string(format!("/proc/asound/card{index}/{stream}/sub0/hw_params")).unwrap_or_default();
+            if !params.trim().is_empty() && params.trim() != "closed" {
+                let _ = writeln!(text, "  {stream} playing: {}", params.split_whitespace().collect::<Vec<_>>().join(" "));
+                // How far ahead the player is (`avail_max` near the buffer's
+                // size: it fell behind, and the sound broke up).
+                let status = fs::read_to_string(format!("/proc/asound/card{index}/{stream}/sub0/status")).unwrap_or_default();
+                let _ = writeln!(text, "  {stream} status: {}", status.split_whitespace().collect::<Vec<_>>().join(" "));
+                let sw = fs::read_to_string(format!("/proc/asound/card{index}/{stream}/sub0/sw_params")).unwrap_or_default();
+                let _ = writeln!(text, "  {stream} sw: {}", sw.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    text
 }
 
 fn percent_of(raw: i64, min: i64, max: i64) -> u8 {
@@ -481,7 +755,13 @@ impl Sound {
             stands.mixer = Mixer::open(stands.chosen);
             // A card just found plays as was chosen, not as it woke.
             apply(&stands);
-        } else if let Some(mixer) = &stands.mixer {
+        } else {
+            if let Some(mixer) = &mut stands.mixer {
+                mixer.follow_socket();
+            }
+            let Some(mixer) = &stands.mixer else {
+                return;
+            };
             let muted = mixer.muted();
             // With no switch, silence is the volume at nothing: what the
             // card says then is not the volume to go back to.
@@ -571,12 +851,92 @@ fn card_names(cards: &str) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// ` 0 [bytcrrt5640    ]: bytcr-rt5640 - bytcr-rt5640`: each card's
+/// number, with its driver's name and its own (before and after the
+/// dash), which a card's `routes` file may be named by.
+fn card_kinds(cards: &str) -> Vec<(u32, String)> {
+    let mut kinds = Vec::new();
+    for line in cards.lines() {
+        let Some((number, rest)) = line.trim_start().split_once(' ') else {
+            continue;
+        };
+        let Ok(index) = number.parse::<u32>() else {
+            continue;
+        };
+        let Some((_, described)) = rest.split_once("]: ") else {
+            continue;
+        };
+        for name in described.split(" - ") {
+            kinds.push((index, name.trim().to_string()));
+        }
+    }
+    kinds
+}
+
 /// Have the sound library play through `card` by default.
 fn tell_library(card: u32) {
-    let text = format!("defaults.pcm.card {card}\ndefaults.ctl.card {card}\n");
-    if let Err(error) = fs::write(LIBRARY, text) {
+    if let Err(error) = fs::write(LIBRARY, library_text(card)) {
         eprintln!("saule-system: could not choose the sound card: {error}");
     }
+}
+
+/// What the sound library is told of `card`: every program that plays
+/// shares it, mixed (`dmix`) at 48 kHz, which the cards here run at (the
+/// Iconia's RT5640 behind Intel's SST takes nothing else), each program's
+/// own rate and format converted to that (`plug`).
+///
+/// Without it, a card the library has no file of its own for (the
+/// RT5640 has none) is played through as it is (`plughw`): one program
+/// at a time. A web page's advert played, and the video after it,
+/// opening the card while the advert still held it, had no sound at all.
+///
+/// The buffer is long (170 ms, in 21 ms periods): a slow processor
+/// busy decoding a video falls behind with a short one, and a buffer
+/// run dry is heard as crackling.
+fn library_text(card: u32) -> String {
+    format!(
+        "defaults.pcm.card {card}
+defaults.ctl.card {card}
+
+pcm.!default {{
+    type asym
+    playback.pcm \"saule_out\"
+    capture.pcm {{
+        type plug
+        slave.pcm \"hw:{card},0\"
+    }}
+}}
+
+pcm.saule_out {{
+    type plug
+    slave.pcm \"saule_mix\"
+}}
+
+pcm.saule_mix {{
+    type dmix
+    ipc_key 5317
+    ipc_key_add_uid false
+    ipc_perm 0666
+    slave {{
+        pcm \"hw:{card},0\"
+        rate 48000
+        format S16_LE
+        channels 2
+        period_size 1024
+        buffer_size 8192
+    }}
+    bindings {{
+        0 0
+        1 1
+    }}
+}}
+
+ctl.!default {{
+    type hw
+    card {card}
+}}
+"
+    )
 }
 
 fn lines(card: bool, volume: u8, muted: bool) -> Vec<String> {
@@ -626,6 +986,19 @@ fn parse_kept(text: &str) -> Option<(u8, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_program_shares_the_card_mixed_at_48_khz() {
+        let text = super::library_text(1);
+        assert!(text.contains("defaults.pcm.card 1\n"));
+        assert!(text.contains("type dmix"));
+        assert!(text.contains("pcm \"hw:1,0\""));
+        assert!(text.contains("rate 48000"));
+        assert!(text.contains("playback.pcm \"saule_out\""));
+        // Braces balanced: the library reads none of a file with a
+        // stray one.
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
+    }
+
     use super::*;
 
     #[test]
@@ -681,6 +1054,22 @@ mod tests {
     }
 
     #[test]
+    fn a_card_is_known_by_its_driver_s_name_and_its_own() {
+        let cards = " 0 [bytcrrt5640    ]: bytcr-rt5640 - bytcr-rt5640\n\
+                     \x20                     bytcr-rt5640-stereo-spk-dmic1-mic\n\
+                     \x201 [PCH            ]: HDA-Intel - HDA Intel PCH\n";
+        assert_eq!(
+            card_kinds(cards),
+            vec![
+                (0, "bytcr-rt5640".to_string()),
+                (0, "bytcr-rt5640".to_string()),
+                (1, "HDA-Intel".to_string()),
+                (1, "HDA Intel PCH".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn a_volume_is_a_share_of_the_dial_s_range() {
         // A Realtek master: 0 to 87.
         assert_eq!(raw_of(0, 0, 87), 0);
@@ -693,6 +1082,60 @@ mod tests {
         assert_eq!(percent_of(-32, -64, 0), 50);
         // No range at all.
         assert_eq!(percent_of(5, 3, 3), 0);
+    }
+
+    #[test]
+    fn a_dial_s_decibels_are_read_from_its_scale() {
+        // The RT5640's DAC1: -65.625 dB in 0.375 dB steps (stored as
+        // -6562 and 37), 0 to 175.
+        let dac = scale_from(&[TLV_DB_SCALE, 8, (-6562i32) as u32, 37], 0, 175).unwrap();
+        assert_eq!(dac, Scale { least: -6562, step: 37 });
+        // Its speaker amplifier: -46.5 dB in 1.5 dB steps, 0 to 39.
+        let speaker = scale_from(&[TLV_DB_SCALE, 8, (-4650i32) as u32, 150], 0, 39).unwrap();
+        assert_eq!(speaker.raw(0.0, 0, 39), 31);
+        let minmax = scale_from(&[TLV_DB_MINMAX, 8, (-6000i32) as u32, 0], 0, 60).unwrap();
+        assert_eq!(minmax.step, 100);
+        assert_eq!(scale_from(&[3, 24, 0, 0], 0, 10), None);
+    }
+
+    fn dial(min: i64, max: i64, scale: Option<Scale>) -> Elem {
+        Elem {
+            id: unsafe { std::mem::zeroed() },
+            kind: 1,
+            min,
+            max,
+            channels: 2,
+            scale,
+        }
+    }
+
+    #[test]
+    fn a_dial_behind_the_volume_goes_to_0_db_not_past_it() {
+        let speaker = dial(0, 39, Some(Scale { least: -4650, step: 150 }));
+        assert_eq!(unity(&speaker), 31);
+        let pcm = dial(0, 255, Some(Scale { least: -5100, step: 20 }));
+        assert_eq!(unity(&pcm), 255);
+        assert_eq!(unity(&dial(0, 87, None)), 87);
+    }
+
+    #[test]
+    fn a_volume_with_decibels_follows_the_ear() {
+        let dac = dial(0, 175, Some(Scale { least: -6562, step: 37 }));
+        // All of it at its top (-0.87 dB), half of it about 18 dB below
+        // that, none silent.
+        assert_eq!(raw_for(100, &dac), 175);
+        let half = dac.scale.unwrap().decibels(raw_for(50, &dac), 0);
+        assert!((half + 0.87 + 18.06).abs() < 0.4, "{half}");
+        assert_eq!(raw_for(0, &dac), 0);
+        assert_eq!(raw_for(5, &dac), 1);
+        // Read back within a step's worth.
+        for percent in [10u8, 20, 50, 76, 90, 100] {
+            let back = percent_for(raw_for(percent, &dac), &dac);
+            assert!((i32::from(back) - i32::from(percent)).abs() <= 2, "{percent} -> {back}");
+        }
+        // A dial whose top is over 0 dB stops at 0 dB.
+        let speaker = dial(0, 39, Some(Scale { least: -4650, step: 150 }));
+        assert_eq!(raw_for(100, &speaker), 31);
     }
 
     #[test]

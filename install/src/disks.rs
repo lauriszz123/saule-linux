@@ -443,17 +443,13 @@ pub fn file_system_in(start: &[u8]) -> Option<FileSystem> {
 /// number and where it is.
 pub fn labelled_partition(disk: &Disk, label: &str) -> Option<(u32, Partition)> {
     let mut file = File::open(&disk.device).ok()?;
-    let mut sector = [0u8; 512];
-    file.read_exact(&mut sector).ok()?;
-
-    layout::partitions_in(&sector)
+    crate::gpt::entries(&mut file)
         .into_iter()
-        .enumerate()
-        .find(|(_, (_, partition))| {
-            file_system_at(&mut file, partition.offset())
+        .find(|entry| {
+            file_system_at(&mut file, entry.partition.offset())
                 == Some(FileSystem::Ext(label.to_string()))
         })
-        .map(|(index, (_, partition))| (index as u32 + 1, partition))
+        .map(|entry| (entry.number, entry.partition))
 }
 
 #[cfg(test)]

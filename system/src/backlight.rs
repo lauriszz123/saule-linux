@@ -16,6 +16,7 @@
 //! own request, `screen off` (and `screen on`): the light's power, as a
 //! tablet's power button turns the screen off.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,11 +26,15 @@ const FOLDER: &str = "/sys/class/backlight";
 
 pub struct Backlight {
     folder: Option<PathBuf>,
+    /// The brightness the light had when the screen was turned off, to
+    /// have again when it is turned on.
+    before_off: Cell<Option<u32>>,
 }
 
 pub fn start() -> Backlight {
     let backlight = Backlight {
         folder: find(Path::new(FOLDER)),
+        before_off: Cell::new(None),
     };
     backlight.say();
     backlight
@@ -49,18 +54,34 @@ impl Backlight {
     /// `screen off`: the backlight's power cut, as a tablet's power
     /// button does, its brightness kept for `screen on`. Where there is no
     /// backlight (a monitor, a virtual machine) nothing is done: the
-    /// window manager covers the screen in black either way.
+    /// window manager covers the screen in black either way, and powers
+    /// the screen down where the driver can.
+    ///
+    /// Not every driver acts on `bl_power` (i915 only for panels with a
+    /// power switch of their own; not the DSI panels of Bay Trail
+    /// tablets), so the brightness is set to nothing as well.
     pub fn screen(&self, rest: &str) {
         let Some(folder) = &self.folder else {
             return;
         };
+        let brightness = folder.join("brightness");
         // The framebuffer blanking levels: 0 on, 4 powered down.
-        let level = match rest.trim() {
-            "off" => "4",
-            "on" => "0",
-            _ => return,
-        };
-        let _ = fs::write(folder.join("bl_power"), level);
+        match rest.trim() {
+            "off" => {
+                if self.before_off.get().is_none() {
+                    self.before_off.set(number(&brightness));
+                }
+                let _ = fs::write(folder.join("bl_power"), "4");
+                let _ = fs::write(&brightness, "0");
+            }
+            "on" => {
+                let _ = fs::write(folder.join("bl_power"), "0");
+                if let Some(was) = self.before_off.take() {
+                    let _ = fs::write(&brightness, was.to_string());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn say(&self) {

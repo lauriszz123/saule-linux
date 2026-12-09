@@ -48,6 +48,19 @@
 #                    Internet through this machine. The netbook's card is
 #                    Atheros's; this one is Intel's (e1000e), the nearest
 #                    QEMU has. (--net, which this once took, is accepted.)
+#   --tablet         dressed as the Acer Iconia Tab 8W (W1-810) instead:
+#                    four cores named as its Atom Z3735G, its name in the
+#                    firmware's tables (what the system reads to know the
+#                    board), its 800x1280 panel upright and its
+#                    touchscreen (--touch). --slow then defaults to 16:
+#                    a Silvermont core is about one and a half N450
+#                    threads, and there are four (an estimate, as 8 is;
+#                    calibrate it with `examples/bench` on the tablet)
+#   --touch          a touchscreen (virtio-multitouch) in place of the USB
+#                    tablet: touches, as the Iconia Tab 8W's screen gives,
+#                    with no mouse button. Driven through QMP (`mtt`
+#                    events and the `touch` button); the window's own
+#                    pointer then does nothing
 #   --efi            UEFI firmware (OVMF) in place of the BIOS. Not the
 #                    netbook, which has no EFI: a newer PC, most of which
 #                    have nothing else. What is checked is that the stick
@@ -132,7 +145,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 
 # What the options set. `append` grows as the machine is put together:
 # several parts of it need a kernel option of their own.
-usb= stick= kernel= initrd= append= nographic=0 bios_log= kvm=1 slow= memory=1G screen=1024x600 vesa=0 efi=0
+usb= stick= kernel= initrd= append= nographic=0 bios_log= kvm=1 slow= memory=1G screen=1024x600 vesa=0 efi=0 touch=0 tablet=0
 # The 3D card: 1 or 0 as asked, `auto` to go by what this machine can do.
 # And the sound and the network cable, there unless turned off.
 gl=auto sound=1 net=1
@@ -165,12 +178,14 @@ parse_options() {
             --no-gl)     gl=0;                                     shift ;;
             --no-sound)  sound=0;                                  shift ;;
             --efi)       efi=1;                                    shift ;;
+            --touch)     touch=1;                                  shift ;;
+            --tablet)    tablet=1; touch=1; screen=800x1280;       shift ;;
             --stick)     stick=${2:?--stick needs an image};        shift 2 ;;
             --net)       net=1;                                    shift ;;
             --no-net)    net=0;                                    shift ;;
             --disk)      disk=${2:?--disk needs an image file};    shift 2 ;;
             --no-disk)   disk=;                                    shift ;;
-            --slow)      slow=8;                                   shift ;;
+            --slow)      slow=default;                             shift ;;
             --slow=*)    slow=${1#--slow=};                        shift ;;
             --memory)    memory=${2:?--memory needs a size, e.g. 2G}; shift 2 ;;
             --screen)    screen=${2:?--screen needs WxH, e.g. 800x1280}; shift 2 ;;
@@ -195,6 +210,10 @@ check_options() {
 
 # --slow needs a percentage, KVM, and systemd's user manager to cap it with.
 check_slow() {
+    # Plain --slow: the machine's own estimate.
+    if [ "$slow" = default ]; then
+        if [ "$tablet" = 1 ]; then slow=16; else slow=8; fi
+    fi
     case $slow in
         '' | *[!0-9]* | 0)
             fail "--slow takes a percentage of one core, e.g. --slow=8" 2 ;;
@@ -305,6 +324,12 @@ add_machine() {
     # KVM when it's there and allowed: the same CPU model, run by the real CPU.
     local cpu="n270,+lm,+syscall,+nx,+lahf-lm,model-id=Intel(R) Atom(TM) CPU N450   @ 1.66GHz"
     local smp="2,sockets=1,cores=1,threads=2"
+    local name="HP Mini 210-1001sa"
+    if [ "$tablet" = 1 ]; then
+        cpu="n270,+lm,+syscall,+nx,+lahf-lm,+sse4.1,+sse4.2,+popcnt,model-id=Intel(R) Atom(TM) CPU  Z3735G  @ 1.33GHz"
+        smp="4,sockets=1,cores=4,threads=1"
+        name="Acer Iconia W1-810"
+    fi
     local accel=tcg
     if [ "$kvm" = 1 ] && [ -w /dev/kvm ]; then
         accel=kvm
@@ -314,6 +339,9 @@ add_machine() {
         # instead.
         cpu="$cpu,-ss"
         smp="2,sockets=1,cores=2,threads=1"
+        if [ "$tablet" = 1 ]; then
+            smp="4,sockets=1,cores=4,threads=1"
+        fi
     elif [ "$kvm" = 1 ] && [ -e /dev/kvm ]; then
         echo "qemu-netbook.sh: no access to /dev/kvm, emulating the CPU in software" \
              "(slow; \`sudo usermod -aG kvm \$USER\` and log in again for KVM)" >&2
@@ -321,7 +349,7 @@ add_machine() {
 
     args+=(
         # Named threads: how --slow finds the virtual CPUs ("CPU 0/KVM").
-        -name "HP Mini 210-1001sa",debug-threads=on
+        -name "$name",debug-threads=on
         -machine q35,accel=$accel
         -cpu "$cpu"
         -smp "$smp"
@@ -338,7 +366,6 @@ add_machine() {
         # controller, since a tablet is a USB 1.1 device and EHCI only
         # speaks 2.0.
         -device qemu-xhci,id=xhci
-        -device usb-tablet,bus=xhci.0
 
         # HD Audio, played through this machine's sound system.
         -audiodev "$(sound_backend),id=snd"
@@ -350,6 +377,14 @@ add_machine() {
         args+=(-nic user,model=e1000e)
     else
         args+=(-nic none)
+    fi
+    # The tablet's names where the system looks for them (DMI): what
+    # turns its accelerometer the right way up (saule-wm's `Rotation`).
+    if [ "$tablet" = 1 ]; then
+        args+=(
+            -smbios "type=1,manufacturer=Acer,product=Iconia W1-810"
+            -smbios "type=2,manufacturer=Acer,product=Aigner"
+        )
     fi
 }
 
@@ -613,12 +648,22 @@ run() {
     exec "$QEMU" "${args[@]}"
 }
 
+# The pointer: a USB tablet, or with --touch a touchscreen.
+add_pointer() {
+    if [ "$touch" = 1 ]; then
+        args+=(-device virtio-multitouch-pci,id=touch)
+    else
+        args+=(-device usb-tablet,bus=xhci.0)
+    fi
+}
+
 parse_options "$@"
 check_options
 choose_gl
 add_machine
 add_firmware
 add_screen
+add_pointer
 add_hard_disk
 add_boot_medium
 add_stick

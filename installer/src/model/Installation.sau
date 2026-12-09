@@ -141,14 +141,13 @@ export class Installation
     end
   end
 
-  -- The short name was typed. Emptied again, it follows the full name
-  -- as before.
+  -- The short name was typed: from then on it is the person's own, and
+  -- emptied it stays empty for another to be typed, as a Mac's does.
+  -- (Filled again from the full name as it emptied, it could never be
+  -- cleared.)
   fn accountNamed(account: string) -> nil
     self.account = String.lower(String.trim(account))
-    self.accountTyped = self.account != ""
-    if not self.accountTyped then
-      self.account = Installation.shortFrom(self.person)
-    end
+    self.accountTyped = true
   end
 
   -- Letters with marks on them, and the letter each is without: a short
@@ -223,6 +222,9 @@ export class Installation
   fn accountProblem() -> string
     if String.trim(self.person) == "" then
       return "Enter a name."
+    end
+    if self.account == "" then
+      return "Enter an account name."
     end
     if not Installation.validAccount(self.account) then
       return "The account name must start with a letter and contain only lowercase letters and digits."

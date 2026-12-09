@@ -27,5 +27,11 @@ if [ -z "$version" ]; then
 fi
 
 out=$out_dir/saule-linux-$version.update
-"$tool" bundle "$out" "$root" --key "$key" --version "$version"
+# The packages of the system's own (PACKAGES_OWN, a folder as `pkg fetch`
+# makes: the web engine), carried to the data disk.
+if [ -n "${PACKAGES_OWN:-}" ]; then
+    "$tool" bundle "$out" "$root" --key "$key" --version "$version" --packages "$PACKAGES_OWN"
+else
+    "$tool" bundle "$out" "$root" --key "$key" --version "$version"
+fi
 echo "update: $out ($(du -h "$out" | cut -f1))"

@@ -45,6 +45,8 @@ mod answers;
 mod cpio;
 mod disks;
 mod drivers;
+mod efi;
+mod gpt;
 mod grub;
 mod image;
 mod layout;
@@ -72,7 +74,10 @@ fn main() -> ExitCode {
         ["update", file] => update::apply(Path::new(file)),
         ["update-version", file] => update::version_of(Path::new(file)).map(|v| println!("{v}")),
         ["bundle", out, root, "--key", key, "--version", version] => {
-            update::bundle(Path::new(out), Path::new(root), Path::new(key), version)
+            update::bundle(Path::new(out), Path::new(root), Path::new(key), version, None)
+        }
+        ["bundle", out, root, "--key", key, "--version", version, "--packages", packages] => {
+            update::bundle(Path::new(out), Path::new(root), Path::new(key), version, Some(Path::new(packages)))
         }
         ["keygen", private, public] => update::keygen(Path::new(private), Path::new(public)),
         ["live-drivers"] => target::live_drivers(),

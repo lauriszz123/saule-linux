@@ -14,8 +14,8 @@
 # the one that matters is gathered here: the certificates HTTPS is checked
 # against (curl, git, Python).
 #
-# A package already in TREE is left as it is, so building again only adds
-# what the list gained.
+# A package already in TREE at the folder's version is left as it is, so
+# building again only changes what the list or the archive changed.
 
 set -euo pipefail
 
@@ -24,7 +24,19 @@ packages=${2:?}
 tree=${3:?}
 
 mkdir -p "$tree"
-"$pkg" install --from "$packages" --all -y --root "$tree" >"$tree.log"
+# What the tree has that the folder does not, or has at another version
+# (GNOME Web, which Web replaced; Mesa built against an LLVM the folder
+# no longer has), taken away first: the tree is only ever added to
+# otherwise, and the folder is what the list says now.
+if [ -f "$tree/var/lib/pkg/installed" ]; then
+    stale=$(awk -F'\t' 'NR == FNR { kept[$1] = $2; next } !($1 in kept) || kept[$1] != $2 { print $1 }' \
+        "$packages/index" "$tree/var/lib/pkg/installed")
+    if [ -n "$stale" ]; then
+        # shellcheck disable=SC2086
+        "$pkg" remove -y --root "$tree" $stale >"$tree.log"
+    fi
+fi
+"$pkg" install --from "$packages" --all -y --root "$tree" >>"$tree.log"
 
 authorities="$tree/usr/share/ca-certificates"
 if [ -d "$authorities" ]; then
@@ -44,7 +56,8 @@ fi
 run() {
     if command -v "$1" >/dev/null 2>&1; then "$@" >/dev/null 2>&1 || true; fi
 }
-[ -d "$tree/usr/share/glib-2.0/schemas" ] && run glib-compile-schemas "$tree/usr/share/glib-2.0/schemas"
+schemas="$tree/usr/share/glib-2.0/schemas"
+[ -d "$schemas" ] && run glib-compile-schemas "$schemas"
 [ -d "$tree/usr/share/mime/packages" ] && run update-mime-database "$tree/usr/share/mime"
 for theme in hicolor Adwaita; do
     [ -d "$tree/usr/share/icons/$theme" ] && run gtk-update-icon-cache -q -f -t "$tree/usr/share/icons/$theme"

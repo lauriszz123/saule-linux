@@ -31,7 +31,9 @@
 //!
 //!   sleep                    suspend to memory (`power.rs`)
 //!   power lid sleep|lock|nothing   what closing the lid does
-//!   power saving on|off      hold the processor to its slowest speed
+//!   power saving on|off      hold the processor to its base speed (no turbo)
+//!   power locked on|off      the screen locked: the processor at its slowest
+//!   power busy               a finger on the screen: kept up for a moment
 //!   volume 0..100            the sound card's volume (`sound.rs`)
 //!   mute 0|1
 //!   input 0..100             the microphone's level; `input-mute 0|1`
@@ -69,9 +71,11 @@ mod network;
 mod power;
 mod report;
 mod requests;
+mod routes;
 mod sound;
 mod tools;
 mod update;
+mod watch;
 mod wifi;
 
 fn main() {
@@ -105,6 +109,7 @@ fn main() {
     power::watch_lid();
     power::watch_supply();
     form::watch();
+    watch::start();
 
     requests::serve(|request| {
         let (word, rest) = request.split_once(' ').unwrap_or((request, ""));

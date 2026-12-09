@@ -18,6 +18,17 @@ pub const NEVER: [&str; 7] = [
     "base-files",
 ];
 
+/// Installed with the package before them, which works without them but
+/// not well: Ubuntu only recommends them, and pkg does not install what
+/// is recommended.
+///
+/// - The graphics chip's video driver, with libva (what decodes video on
+///   the chip): without it every video is decoded on the processor, which
+///   an Atom cannot keep up with. `i965-va-driver` is Intel's for the
+///   chips from the GMA X4500 to Coffee Lake, these computers' (Bay
+///   Trail's, Skylake's).
+pub const COMPANIONS: [(&str, &str); 1] = [("libva2", "i965-va-driver")];
+
 pub struct Plan {
     pub order: Vec<String>,
     /// Asked for, and not there to be had.
@@ -37,6 +48,12 @@ pub fn plan(index: &Index, installed: &HashSet<String>, wanted: &[String]) -> Pl
         match state.real(name) {
             Some(real) => state.visit(&real),
             None => missing.push(name.clone()),
+        }
+    }
+    // Also for one there before, that came before its companion.
+    for (with, companion) in COMPANIONS {
+        if state.installed.contains(with) || state.seen.contains(with) {
+            state.visit(companion);
         }
     }
     Plan {
@@ -91,6 +108,11 @@ impl State<'_> {
             }
         }
         self.order.push(name.to_string());
+        for (with, companion) in COMPANIONS {
+            if name == with {
+                self.visit(companion);
+            }
+        }
     }
 }
 
@@ -128,5 +150,24 @@ mod tests {
         let has: HashSet<String> = ["libc6".to_string(), "perl-base".to_string()].into();
         let plan = super::plan(&index, &has, &["git".into()]);
         assert_eq!(plan.order, ["git-man", "git"]);
+    }
+
+    #[test]
+    fn the_video_driver_comes_with_libva() {
+        let index = Index::from([
+            p("libc6", "", &[]),
+            p("libva2", "libc6", &[]),
+            p("i965-va-driver", "libc6", &[]),
+            p("gst-va", "libva2", &[]),
+            p("nano", "libc6", &[]),
+        ]);
+        let none = HashSet::new();
+        let plan = plan(&index, &none, &["gst-va".into()]);
+        assert_eq!(plan.order, ["libc6", "libva2", "i965-va-driver", "gst-va"]);
+        // libva there from before the driver was a companion: the next
+        // install brings it.
+        let has: HashSet<String> = ["libc6".to_string(), "libva2".to_string()].into();
+        let plan = super::plan(&index, &has, &["nano".into()]);
+        assert_eq!(plan.order, ["nano", "i965-va-driver"]);
     }
 }

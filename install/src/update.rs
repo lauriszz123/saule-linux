@@ -27,6 +27,13 @@
 //! Of the driver packs, the one this machine has is replaced. The kernel
 //! options the machine starts with are left as they are.
 //!
+//! **Packages of the system's own** (the web engine, `saule-webkit`, which
+//! Ubuntu's archive does not have) travel as `packages/index` and
+//! `packages/<name>.deb`: a folder as `pkg fetch` makes one. They are not
+//! the system partition's: they are written to the data disk, where
+//! saule-system installs from (`var/cache/pkg/incoming`, see
+//! `../system/src/tools.rs`), and their index joins any already there.
+//!
 //! **The apps** are kept on the disk and not in memory
 //! (`../init/src/disk.rs`): `disk/<version>/` in the system's partition,
 //! beside the initramfs of that version. In an update they are the first
@@ -69,6 +76,9 @@ const INITRAMFS: &str = "initramfs.cpio.gz";
 const DISK: &str = "disk";
 /// What the running system says its version is.
 const RELEASE: &str = "/etc/saule-release";
+/// Where an update's packages go: the folder saule-system installs from.
+const INCOMING: &str = "/data/system/var/cache/pkg/incoming";
+const PACKAGES: &str = "packages/";
 
 /// The public half of the key updates are signed with, in hexadecimal.
 const PUBLIC: &str = include_str!("../../config/update.pub");
@@ -90,8 +100,15 @@ fn refuse<T>(why: impl Into<String>) -> io::Result<T> {
 /// Whether `name` is one of the files an update may carry: nothing that
 /// could be written anywhere but where the system's files go.
 fn allowed(name: &str) -> bool {
-    if matches!(name, "vmlinuz" | "initramfs.cpio.gz" | "drivers.list") {
+    if matches!(name, "vmlinuz" | "initramfs.cpio.gz" | "drivers.list" | "packages/index") {
         return true;
+    }
+    if let Some(deb) = name.strip_prefix(PACKAGES) {
+        return deb.ends_with(".deb")
+            && !deb.starts_with('.')
+            && deb
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_' | '~'));
     }
     name.strip_prefix("drivers/")
         .and_then(|pack| pack.strip_suffix(".cpio.gz"))
@@ -210,7 +227,13 @@ pub fn check(file: &mut File, public: &str) -> io::Result<Header> {
 
 /// Make the update file `out` from the folder `root`, laid out as the
 /// stick is, signed with the private key in `key_file`.
-pub fn bundle(out: &Path, root: &Path, key_file: &Path, version: &str) -> io::Result<()> {
+pub fn bundle(
+    out: &Path,
+    root: &Path,
+    key_file: &Path,
+    version: &str,
+    packages: Option<&Path>,
+) -> io::Result<()> {
     let private = fs::read_to_string(key_file)?;
     let Some(private) = key_from_hex(&private) else {
         return refuse(format!("{} is not a signing key", key_file.display()));
@@ -231,6 +254,25 @@ pub fn bundle(out: &Path, root: &Path, key_file: &Path, version: &str) -> io::Re
     packs.sort();
     names.extend(packs);
 
+    // The packages of the system's own, from their folder: its debs, then
+    // its index (written last, so a folder cut short has none).
+    if let Some(folder) = packages {
+        let mut debs: Vec<String> = fs::read_dir(folder)?
+            .flatten()
+            .map(|entry| format!("{PACKAGES}{}", entry.file_name().to_string_lossy()))
+            .filter(|name| name.ends_with(".deb") && allowed(name))
+            .collect();
+        debs.sort();
+        names.extend(debs);
+        names.push(format!("{PACKAGES}index"));
+    }
+    let source = |name: &str| -> PathBuf {
+        match (name.strip_prefix(PACKAGES), packages) {
+            (Some(file), Some(folder)) => folder.join(file),
+            _ => root.join(name),
+        }
+    };
+
     // The apps a stick keeps beside its initramfs, in front of it.
     let apps = match root.join(DISK).is_dir() {
         true if !root.join(DISK).join(version).is_dir() => {
@@ -245,7 +287,7 @@ pub fn bundle(out: &Path, root: &Path, key_file: &Path, version: &str) -> io::Re
 
     let mut head = format!("{MAGIC}\nversion {version}\n");
     for name in &names {
-        let mut length = fs::metadata(root.join(name))?.len();
+        let mut length = fs::metadata(source(name))?.len();
         if name == INITRAMFS {
             length += apps.len() as u64;
         }
@@ -264,9 +306,9 @@ pub fn bundle(out: &Path, root: &Path, key_file: &Path, version: &str) -> io::Re
             file.write_all(&apps)?;
             hash.update(&apps);
         }
-        let mut source = File::open(root.join(name))?;
+        let mut from = File::open(source(name))?;
         loop {
-            let read = source.read(&mut buffer)?;
+            let read = from.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
@@ -319,6 +361,14 @@ pub fn apply(path: &Path) -> io::Result<()> {
     println!("step verify");
     let mut file = File::open(path)?;
     let header = check(&mut file, PUBLIC)?;
+    let running = fs::read_to_string(RELEASE).unwrap_or_default();
+    let running = running.lines().next().unwrap_or("").trim().to_string();
+    if older(&header.version, &running) {
+        return refuse(format!(
+            "Version {} is older than the version installed ({running}).",
+            header.version
+        ));
+    }
 
     let device = disks::all().into_iter().find_map(|disk| {
         let (number, _) = disks::labelled_partition(&disk, SYSTEM_LABEL)?;
@@ -331,8 +381,7 @@ pub fn apply(path: &Path) -> io::Result<()> {
     println!("step write");
     // Init keeps this partition mounted, read only, for the apps on it.
     let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
-    let running = fs::read_to_string(RELEASE).unwrap_or_default();
-    let written = write_into(&mut file, &header, target.path(), running.trim());
+    let written = write_into(&mut file, &header, target.path(), &running, Path::new(INCOMING));
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
     target.unmount()?;
@@ -341,13 +390,41 @@ pub fn apply(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `version` comes before `than`: both numbers between dots
+/// (2026.12.08.1310), compared number by number, a missing one as 0. An
+/// update older than the system running is not taken: it would put back
+/// what the newer one fixed. One that is not such a number either way
+/// cannot be told, and is not held back. The same version again is taken,
+/// to mend a system whose files were damaged.
+pub fn older(version: &str, than: &str) -> bool {
+    let numbers = |text: &str| -> Option<Vec<u64>> {
+        if text.is_empty() {
+            return None;
+        }
+        text.split('.').map(|part| part.parse::<u64>().ok()).collect()
+    };
+    let (Some(mut version), Some(mut than)) = (numbers(version), numbers(than)) else {
+        return false;
+    };
+    let length = version.len().max(than.len());
+    version.resize(length, 0);
+    than.resize(length, 0);
+    version < than
+}
+
 /// Put the update's files in `target`, the system partition's folder:
 /// each written beside its old self and flushed, then all of them
 /// renamed into place. The apps in front of the initramfs go into the
 /// folder for the update's version, which is in place before the
 /// initramfs is. `running` is the version of the system doing this,
 /// whose apps are left where they are.
-fn write_into(file: &mut File, header: &Header, target: &Path, running: &str) -> io::Result<()> {
+fn write_into(
+    file: &mut File,
+    header: &Header,
+    target: &Path,
+    running: &str,
+    incoming: &Path,
+) -> io::Result<()> {
     // The driver packs this machine has: those are replaced, no others
     // are added.
     let has_pack = |name: &str| target.join(name).is_file();
@@ -369,8 +446,14 @@ fn write_into(file: &mut File, header: &Header, target: &Path, running: &str) ->
     for (name, length) in &header.files {
         let wanted = !name.starts_with("drivers/") || has_pack(name);
         if wanted {
-            let place = target.join(name);
-            let part = target.join(format!("{name}.new"));
+            let place = match name.strip_prefix(PACKAGES) {
+                Some(file) => incoming.join(file),
+                None => target.join(name),
+            };
+            let part = place.with_file_name(format!(
+                "{}.new",
+                place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
             if let Some(folder) = part.parent() {
                 fs::create_dir_all(folder)?;
             }
@@ -420,6 +503,10 @@ fn write_into(file: &mut File, header: &Header, target: &Path, running: &str) ->
         File::open(target.join(DISK))?.sync_all()?;
     }
     for (part, place) in &made {
+        if place == &incoming.join("index") {
+            join_index(part, place)?;
+            continue;
+        }
         fs::rename(part, place)?;
     }
     fs::write(target.join("version"), format!("{}\n", header.version))?;
@@ -436,6 +523,27 @@ fn write_into(file: &mut File, header: &Header, target: &Path, running: &str) ->
         }
     }
     Ok(())
+}
+
+/// An update's package index, `part`, made the folder's `index`: added
+/// to one already there (packages a stick left, not yet installed), each
+/// package's line the update's where both have one.
+fn join_index(part: &Path, index: &Path) -> io::Result<()> {
+    let new = fs::read_to_string(part)?;
+    let named = |line: &str| line.split('\t').next().unwrap_or("").to_string();
+    let brought: Vec<String> = new.lines().filter(|l| !l.is_empty()).map(named).collect();
+    let mut lines: Vec<String> = fs::read_to_string(index)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty() && !brought.contains(&named(line)))
+        .map(String::from)
+        .collect();
+    lines.extend(new.lines().filter(|l| !l.is_empty()).map(String::from));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    fs::write(part, text)?;
+    File::open(part)?.sync_all()?;
+    fs::rename(part, index)
 }
 
 #[cfg(test)]
@@ -468,8 +576,55 @@ mod tests {
             keygen(&private, &public).unwrap();
         }
         let out = work.join("saule.update");
-        bundle(&out, &root, &private, version).unwrap();
+        bundle(&out, &root, &private, version, None).unwrap();
         (out, fs::read_to_string(public).unwrap())
+    }
+
+    #[test]
+    fn an_update_s_packages_go_to_the_data_disk_and_join_its_index() {
+        let work = folder("packages");
+        let root = work.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("vmlinuz"), b"new kernel").unwrap();
+        fs::write(root.join("initramfs.cpio.gz"), b"new initramfs").unwrap();
+        let packages = work.join("webkit");
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("saule-webkit_2.54.4-saule1_amd64.deb"), b"the engine").unwrap();
+        fs::write(packages.join("index"), b"saule-webkit\t2.54.4-saule1\tnew\n").unwrap();
+        let (private, public) = (work.join("update.key"), work.join("update.pub"));
+        keygen(&private, &public).unwrap();
+        let out = work.join("saule.update");
+        bundle(&out, &root, &private, "2026.12.09", Some(&packages)).unwrap();
+        let public = fs::read_to_string(public).unwrap();
+
+        // A stick's packages not yet installed, one of them an older engine.
+        let target = work.join("target");
+        let incoming = work.join("incoming");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(incoming.join("index"), b"saule-webkit\t2.54.3-saule1\told\nfoot\t1.0\tx\n").unwrap();
+
+        let mut file = File::open(&out).unwrap();
+        let header = check(&mut file, &public).unwrap();
+        write_into(&mut file, &header, &target, "2026.12.08", &incoming).unwrap();
+
+        assert_eq!(fs::read(incoming.join("saule-webkit_2.54.4-saule1_amd64.deb")).unwrap(), b"the engine");
+        assert_eq!(
+            fs::read_to_string(incoming.join("index")).unwrap(),
+            "foot\t1.0\tx\nsaule-webkit\t2.54.4-saule1\tnew\n"
+        );
+        assert!(!target.join("packages").exists());
+        assert_eq!(fs::read(target.join("vmlinuz")).unwrap(), b"new kernel");
+    }
+
+    #[test]
+    fn only_debs_and_their_index_are_packages() {
+        assert!(allowed("packages/index"));
+        assert!(allowed("packages/saule-webkit_2.54.4-saule1_amd64.deb"));
+        assert!(!allowed("packages/../../etc/passwd.deb"));
+        assert!(!allowed("packages/.deb"));
+        assert!(!allowed("packages/run.sh"));
+        assert!(!allowed("packages/a/b.deb"));
     }
 
     #[test]
@@ -491,7 +646,7 @@ mod tests {
         let header = check(&mut file, &public).unwrap();
         assert_eq!(header.version, "2026.11.25");
         assert_eq!(header.files.len(), 5);
-        write_into(&mut file, &header, &target, "2026.11.01").unwrap();
+        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming")).unwrap();
 
         assert_eq!(fs::read(target.join("vmlinuz")).unwrap(), b"new kernel");
         assert_eq!(
@@ -555,7 +710,7 @@ mod tests {
 
         let mut file = File::open(&update).unwrap();
         let header = check(&mut file, &public).unwrap();
-        write_into(&mut file, &header, &target, "2026.11.01").unwrap();
+        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming")).unwrap();
 
         // The initramfs is the stick's own, with nothing in front of it.
         assert_eq!(
@@ -582,7 +737,7 @@ mod tests {
         // The same update again, by the system it made: its apps are the
         // ones in use, and are left as they are.
         fs::write(apps.join("apps/editor"), b"in use").unwrap();
-        write_into(&mut file, &header, &target, "2026.12.01").unwrap();
+        write_into(&mut file, &header, &target, "2026.12.01", &target.join("incoming")).unwrap();
         assert_eq!(fs::read(apps.join("apps/editor")).unwrap(), b"in use");
         assert!(!target.join("disk/2026.11.01").exists());
         assert!(!target.join("disk/2026.12.01.new").exists());
@@ -638,8 +793,8 @@ mod tests {
         fs::write(root.join("initramfs.cpio.gz"), b"i").unwrap();
         keygen(&work.join("update.key"), &work.join("update.pub")).unwrap();
         let out = work.join("saule.update");
-        assert!(bundle(&out, &root, &work.join("update.key"), "2026.12.02").is_err());
-        assert!(bundle(&out, &root, &work.join("update.key"), "2026.12.01").is_ok());
+        assert!(bundle(&out, &root, &work.join("update.key"), "2026.12.02", None).is_err());
+        assert!(bundle(&out, &root, &work.join("update.key"), "2026.12.01", None).is_ok());
         fs::remove_dir_all(work).unwrap();
     }
 
@@ -672,6 +827,19 @@ mod tests {
         assert!(check(&mut File::open(&update).unwrap(), &public).is_ok());
         fs::remove_dir_all(work).unwrap();
         fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn an_older_version_is_held_back_and_the_same_or_newer_taken() {
+        assert!(older("2026.12.08.0250", "2026.12.08.1310"));
+        assert!(older("2026.11.30.2359", "2026.12.01.0000"));
+        assert!(older("2026.12.8", "2026.12.08.1"));
+        assert!(!older("2026.12.08.1310", "2026.12.08.1310"));
+        assert!(!older("2026.12.09.0001", "2026.12.08.1310"));
+        assert!(!older("2026.12.08.1310", "2026.12.08"));
+        assert!(!older("2026.12.08", "unknown"));
+        assert!(!older("2026.12.08", ""));
+        assert!(!older("test", "2026.12.08"));
     }
 
     #[test]

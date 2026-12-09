@@ -34,7 +34,9 @@ const SETTLED: Duration = Duration::from_secs(30);
 const OWNERS: &[(&str, &[&str])] = &[
     ("iwlwifi", &["iwlwifi-", "LICENCE.iwlwifi_firmware"]),
     ("b43", &["b43/"]),
-    ("brcmsmac", &["brcm/"]),
+    // Broadcom's PCIe radios, and its SDIO ones (tablets), share a folder.
+    ("brcmsmac", &["brcm/bcm43xx"]),
+    ("brcmfmac", &["brcm/brcmfmac"]),
     ("i915", &["i915/"]),
     // Intel's Bluetooth, on USB inside the laptop.
     ("btusb", &["intel/"]),
@@ -97,14 +99,19 @@ fn has_device(buses: &Path, driver: &str) -> bool {
 }
 
 /// Delete what `name` names in `firmware`: a folder (`b43/`) whole, or
-/// every file whose name starts with it. The bytes freed.
+/// every file whose name starts with it, in a folder where it has one
+/// (`brcm/brcmfmac`). The bytes freed.
 fn remove(firmware: &Path, name: &str) -> u64 {
     if let Some(folder) = name.strip_suffix('/') {
         let folder = firmware.join(folder);
         let bytes = size_of(&folder);
         return if fs::remove_dir_all(&folder).is_ok() { bytes } else { 0 };
     }
-    let Ok(entries) = fs::read_dir(firmware) else {
+    let (folder, name) = match name.rsplit_once('/') {
+        Some((folder, name)) => (firmware.join(folder), name),
+        None => (firmware.to_path_buf(), name),
+    };
+    let Ok(entries) = fs::read_dir(&folder) else {
         return 0;
     };
     let mut bytes = 0;
@@ -150,11 +157,16 @@ mod tests {
         fs::create_dir_all(firmware.join("brcm")).unwrap();
         fs::write(firmware.join("b43/ucode15.fw"), [0u8; 100]).unwrap();
         fs::write(firmware.join("brcm/bcm43xx-0.fw"), [0u8; 10]).unwrap();
+        fs::write(firmware.join("brcm/brcmfmac43241b4-sdio.bin"), [0u8; 3]).unwrap();
         fs::write(firmware.join("iwlwifi-7265-17.ucode"), [0u8; 1000]).unwrap();
         fs::write(firmware.join("regulatory.db"), [0u8; 5]).unwrap();
 
-        // b43 has the radio; iwlwifi only its module; brcmsmac nothing.
+        // b43 has the radio, and brcmfmac one on SDIO; iwlwifi only its
+        // module; brcmsmac nothing.
         let b43 = buses.join("ssb/drivers/b43");
+        let brcmfmac = buses.join("sdio/drivers/brcmfmac");
+        fs::create_dir_all(&brcmfmac).unwrap();
+        symlink("../../devices/mmc0:0001:1", brcmfmac.join("mmc0:0001:1")).unwrap();
         let iwlwifi = buses.join("pci/drivers/iwlwifi");
         fs::create_dir_all(&b43).unwrap();
         fs::create_dir_all(&iwlwifi).unwrap();
@@ -167,7 +179,8 @@ mod tests {
         assert_eq!(bytes, 1010);
         assert!(firmware.join("b43/ucode15.fw").exists());
         assert!(firmware.join("regulatory.db").exists());
-        assert!(!firmware.join("brcm").exists());
+        assert!(!firmware.join("brcm/bcm43xx-0.fw").exists());
+        assert!(firmware.join("brcm/brcmfmac43241b4-sdio.bin").exists());
         assert!(!firmware.join("iwlwifi-7265-17.ucode").exists());
         let _ = fs::remove_dir_all(&base);
     }

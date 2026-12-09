@@ -424,9 +424,9 @@ fn locale() {
         return;
     }
     log::info("software: making the en_US.UTF-8 locale, once");
-    let _ = Command::new(localedef)
-        .args(["-i", "en_US", "-f", "UTF-8", "en_US.UTF-8"])
-        .status();
+    let _ = crate::children::status(
+        Command::new(localedef).args(["-i", "en_US", "-f", "UTF-8", "en_US.UTF-8"]),
+    );
 }
 
 /// The loader's cache of where the installed libraries are: the one the
@@ -450,7 +450,8 @@ fn libraries(cache: &Path) {
                 // `-X`: the links the packages came with stay as they are;
                 // making them anew is most of ldconfig's time, all of it
                 // writes to the disk.
-                let _ = Command::new(tool).arg("-X").arg("-C").arg(&cache).status();
+                let _ =
+                    crate::children::status(Command::new(tool).arg("-X").arg("-C").arg(&cache));
                 break;
             }
         }

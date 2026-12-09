@@ -8,6 +8,7 @@
 --   wmctl shot MODE NAME DELAY      a screenshot (WmSettings.screenshot)
 --   wmctl play PATH                 a sound file played
 --   wmctl awake SECONDS             no dimming or locking for that long
+--   wmctl rotate TURNS              the screen turned 0-3 quarter turns clockwise
 --   wmctl launch APP [ARGUMENT]     an app opened
 --   wmctl drive REQUEST             a drive request ("eject sdb1")
 --   wmctl notify TITLE BODY         a notification
@@ -29,6 +30,10 @@ class Answer implements WmAppEvents
   said: string = ""
 
   fn menuChosen(id: string)
+  end
+
+  -- Not said to it: it does not take opens (`WmSettings.takeOpens`).
+  fn opened(arguments: table<string>)
   end
 
   fn noticeAnswered(notice: integer, action: string, reply: string)
@@ -103,6 +108,10 @@ class Main
         if not to.playSound(args[2] ?? "") then
           Main.fail("the sound could not be played.")
         end
+      elseif command == "rotate" then
+        if not to.rotate(Main.number(args[2], 0)) then
+          Main.fail("this screen cannot be turned.")
+        end
       elseif command == "awake" then
         to.stayAwake(Main.number(args[2], 60))
       elseif command == "launch" then
@@ -122,7 +131,7 @@ class Main
           Main.fail("the request could not be sent.")
         end
       else
-        Main.fail("usage: wmctl paste | copy | shot | play | awake | launch | drive | notify | ask")
+        Main.fail("usage: wmctl paste | copy | shot | play | awake | rotate | launch | drive | notify | ask")
       end
     catch e: Error
       Main.fail(e.message)

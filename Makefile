@@ -215,6 +215,11 @@ WAYLAND := $(call cargo_out,wayland)/release/saule-wayland
 # first start installs them on the data disk.
 PACKAGES_LIST  := config/packages.list
 PACKAGES       := $(BUILD)/packages
+# The Web app's engine, WPE WebKit, as a package of the system's own
+# (scripts/build-wpe.sh, hours to build, so not part of `make`): put
+# with the packages above when it has been built, so the stick installs
+# it, and carried by an update to the data disk (install/src/update.rs).
+WEBKIT         := $(BUILD)/webkit
 PACKAGES_STATE := $(BUILD)/pkg-state
 TOOLS_TREE := $(BUILD)/cli-tools
 # The settings a person's home starts with (scripts/mkskel.sh): this
@@ -232,6 +237,10 @@ WIFI_DIR := $(if $(filter 1,$(WIFI)),$(BUILD)/wifi)
 # named from (the pci.ids package), of which the graphics chips' makers
 # are kept.
 GRAPHICS_FIRMWARE := $(BUILD)/graphics-firmware
+# What Bay Trail's audio DSP loads (scripts/fetch-sound-firmware.sh), and
+# how the codecs of tablets are led to their speakers (config/sound).
+SOUND_FIRMWARE := $(BUILD)/sound-firmware
+SOUND_ROUTES   := config/sound
 PCI_IDS ?= $(wildcard /usr/share/misc/pci.ids)
 # Bluetooth: BlueZ, a D-Bus daemon for it and Intel's radios' firmware,
 # gathered by scripts/fetch-bluetooth.sh into build/bluetooth.
@@ -391,6 +400,7 @@ init:
 	$(if $(WIFI_DIR),scripts/fetch-wifi.sh $(WIFI_DIR))
 	$(if $(BLUETOOTH_DIR),scripts/fetch-bluetooth.sh $(BLUETOOTH_DIR))
 	scripts/fetch-graphics-firmware.sh $(GRAPHICS_FIRMWARE)
+	scripts/fetch-sound-firmware.sh $(SOUND_FIRMWARE)
 	$(if $(INTER),scripts/fetch-fonts.sh $(INTER))
 	$(if $(FONTS),scripts/common-fonts.sh $(FONTS_COMMON) $(FONTS) $(INTER_FONTS))
 
@@ -458,8 +468,8 @@ initramfs: init session image-apps $(GEN_CPIO)
 	APPS_DIR=$(if $(filter 1,$(ON_DISK)),,$(IMAGE_APPS)) SAULE_RUNTIME="$(SAULE)" \
 	NATIVE_LIBS="$(NATIVE_LIBS)" FONTS="$(FONTS)" FONTS_COMMON="$(FONTS_COMMON)" INTER="$(INTER)" DRIVERS_DIR="$(DRIVERS_DIR)" \
 	FS_TOOLS="$(FS_TOOLS)" ZONEINFO="$(ZONEINFO)" \
-	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" SUDO="$(SUDO)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
-	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" PCI_IDS="$(PCI_IDS)" \
+	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" COMMANDS="$(if $(filter 1,$(ON_DISK)),,$(WMCTL) $(wildcard commands/bin/*))" SUDO="$(SUDO)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
+	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" SOUND_FIRMWARE="$(SOUND_FIRMWARE)" SOUND_ROUTES="$(SOUND_ROUTES)" PCI_IDS="$(PCI_IDS)" \
 	BLUETOOTH="$(BLUETOOTH_DIR)" INSTALL_TOOL="$(INSTALL_TOOL)" VERSION="$(SYSTEM_VERSION)" \
 	WALLPAPERS="$(wildcard $(WM)/wallpapers)" scripts/mkinitramfs.sh $(INITRAMFS)
 
@@ -500,6 +510,12 @@ packages: init
 	@if [ ! -f $(PACKAGES)/index ] || [ $(PACKAGES_LIST) -nt $(PACKAGES)/index ]; then \
 		$(PKG) fetch $(PACKAGES) $$(grep -v '^#' $(PACKAGES_LIST)) --root $(PACKAGES_STATE); \
 	else echo "packages: $(PACKAGES) is up to date"; fi
+	@if [ -f $(WEBKIT)/index ] && ! grep -qxF "$$(cat $(WEBKIT)/index)" $(PACKAGES)/index; then \
+		find $(PACKAGES) -maxdepth 1 -name 'saule-webkit_*.deb' -delete && \
+		cp -f $(WEBKIT)/*.deb $(PACKAGES)/ && \
+		{ grep -v '^saule-webkit	' $(PACKAGES)/index; cat $(WEBKIT)/index; } > $(PACKAGES)/index.new && \
+		mv $(PACKAGES)/index.new $(PACKAGES)/index && echo "packages: with $$(cut -f1,2 $(WEBKIT)/index)"; \
+	fi
 
 wayland:
 	mkdir -p wayland/build-libs
@@ -525,7 +541,6 @@ usb-image: kernel installer $(GEN_CPIO)
 	install -m 0755 $(PKG) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/pkg
 	install -m 0755 $(WMCTL) $(SEARCH_AGENT) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
 	install -m 0755 $(WAYLAND) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-wayland
-	install -m 0755 commands/apps/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/apps/
 	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
 	$(MAKE) tools
 	cp -al $(TOOLS_TREE) $(USB)/root/tools
@@ -548,7 +563,7 @@ usb-image: kernel installer $(GEN_CPIO)
 # the version the image inside it says it is.
 update: usb-image
 	@test -f $(UPDATE_KEY) || { echo "no signing key at $(UPDATE_KEY): make update-key makes one"; exit 1; }
-	scripts/mkupdate.sh $(INSTALL_HOST) $(USB)/root $(UPDATE_KEY) $(BUILD)
+	PACKAGES_OWN=$(if $(wildcard $(WEBKIT)/index),$(WEBKIT)) scripts/mkupdate.sh $(INSTALL_HOST) $(USB)/root $(UPDATE_KEY) $(BUILD)
 
 update-key:
 	cd install && cargo build --release

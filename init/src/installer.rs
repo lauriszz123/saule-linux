@@ -19,10 +19,11 @@ pub fn prepare() {
         return;
     }
 
-    let output = Command::new(TOOL)
-        .arg("live-drivers")
-        .stdin(Stdio::null())
-        .output();
+    let output = crate::children::output(
+        Command::new(TOOL)
+            .arg("live-drivers")
+            .stdin(Stdio::null()),
+    );
     match output {
         Ok(output) if output.status.success() => {
             let pack = String::from_utf8_lossy(&output.stdout);

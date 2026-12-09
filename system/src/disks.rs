@@ -449,10 +449,70 @@ fn describe(device: &str) -> Told {
     let mut start = [0u8; 2048];
     let read =
         fs::File::open(format!("/dev/{device}")).and_then(|mut file| file.read_exact(&mut start));
-    match read {
+    let mut told = match read {
         Ok(()) => sniff(&start),
-        Err(_) => Told::default(),
+        Err(_) => return Told::default(),
+    };
+    // A FAT drive renamed by Windows or a Mac keeps its new name in the
+    // root folder, the boot sector still saying "NO NAME".
+    if told.kind == "vfat" && told.label.is_empty() {
+        if let Some(at) = fat_root(&start) {
+            use std::io::{Seek, SeekFrom};
+            let mut root = [0u8; 4096];
+            let read = fs::File::open(format!("/dev/{device}")).and_then(|mut file| {
+                file.seek(SeekFrom::Start(at))?;
+                file.read_exact(&mut root)
+            });
+            if read.is_ok() {
+                told.label = volume_entry(&root);
+            }
+        }
     }
+    told
+}
+
+/// Where a FAT file system's root folder starts, in bytes, from its boot
+/// sector: after the reserved sectors and the FATs; on FAT32 in its own
+/// cluster.
+fn fat_root(start: &[u8]) -> Option<u64> {
+    let word = |at: usize| u16::from_le_bytes([start[at], start[at + 1]]) as u64;
+    let long = |at: usize| {
+        u32::from_le_bytes([start[at], start[at + 1], start[at + 2], start[at + 3]]) as u64
+    };
+    let sector = word(11);
+    let cluster = start[13] as u64;
+    let reserved = word(14);
+    let fats = start[16] as u64;
+    if sector == 0 || cluster == 0 || fats == 0 {
+        return None;
+    }
+    let small = word(22);
+    if small != 0 {
+        return Some((reserved + fats * small) * sector);
+    }
+    let first = long(44);
+    if first < 2 {
+        return None;
+    }
+    Some((reserved + fats * long(36) + (first - 2) * cluster) * sector)
+}
+
+/// The name in a FAT root folder's volume entry (attribute 0x08, not a
+/// long name's piece), "" when there is none.
+fn volume_entry(root: &[u8]) -> String {
+    for entry in root.chunks_exact(32) {
+        match entry[0] {
+            0x00 => break,
+            0xe5 => continue,
+            _ => {}
+        }
+        if entry[11] & 0x3f == 0x08 {
+            return String::from_utf8_lossy(&entry[..11])
+                .trim_matches(|c: char| c == ' ' || c == '\0')
+                .to_string();
+        }
+    }
+    String::new()
 }
 
 /// What the start of a partition says it is, and is called: read from
@@ -717,6 +777,24 @@ mod tests {
                 kind: "vfat".into()
             }
         );
+
+        // Renamed by Windows: the name in the root folder only.
+        let mut boot = vec![0u8; 2048];
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[13] = 8;
+        boot[14..16].copy_from_slice(&32u16.to_le_bytes());
+        boot[16] = 2;
+        boot[36..40].copy_from_slice(&1000u32.to_le_bytes());
+        boot[44..48].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(fat_root(&boot), Some((32 + 2 * 1000) * 512));
+        let mut root = vec![0u8; 4096];
+        root[0] = 0xe5;
+        root[32..43].copy_from_slice(b"FOO     TXT");
+        root[32 + 11] = 0x20;
+        root[64..75].copy_from_slice(b"STICK      ");
+        root[64 + 11] = 0x08;
+        assert_eq!(volume_entry(&root), "STICK");
+        assert_eq!(volume_entry(&vec![0u8; 4096]), "");
 
         let mut ext = vec![0u8; 2048];
         ext[1024 + 56] = 0x53;

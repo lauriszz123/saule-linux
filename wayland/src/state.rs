@@ -27,6 +27,8 @@ use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
 use smithay::delegate_viewporter;
 use smithay::delegate_dmabuf;
+use smithay::delegate_pointer_gestures;
+use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::wayland::dmabuf::{
@@ -103,6 +105,8 @@ pub struct Window {
     shared_on: bool,
     /// The display server would not take them: drawn here from now on.
     gpu_failed: bool,
+    /// The app's process, where the connection says (`ending`).
+    pid: Option<i32>,
 }
 
 #[derive(Default)]
@@ -150,7 +154,21 @@ pub struct State {
     clipboard: String,
     /// The window the pointer is over, for its cursor.
     under: Option<u64>,
+    /// Pinches as touchpads give them (`pointer-gestures`), which browsers
+    /// zoom by. Held for its global.
+    #[allow(dead_code)]
+    gestures: PointerGesturesState,
+    /// A pinch going on: its scale since it began, and when the last of
+    /// it came. The window manager says no end: one is made once none has
+    /// come for `PINCH_OVER`.
+    pinch: Option<(f64, Instant)>,
+    /// Apps that have had a window, ended once they have none
+    /// (`ending`).
+    pub ending: crate::ending::Ending,
 }
+
+/// How long after the last of a pinch it is over.
+const PINCH_OVER: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl State {
     /// `gpu`: the render device apps are to draw on, where they draw on
@@ -224,7 +242,46 @@ impl State {
             reading: Vec::new(),
             clipboard: String::new(),
             under: None,
+            gestures: PointerGesturesState::new::<State>(dh),
+            pinch: None,
+            ending: crate::ending::Ending::default(),
         }
+    }
+
+    /// Apps left without a window ended (`ending`): every second or so.
+    pub fn end_windowless(&mut self) {
+        let showing: Vec<i32> = self.windows.iter().filter_map(|w| w.pid).collect();
+        self.ending.check(&showing);
+    }
+
+    /// How long the main loop may wait: not past the end of a pinch.
+    pub fn wait_ms(&self) -> i32 {
+        if self.pinch.is_some() {
+            50
+        } else {
+            1000
+        }
+    }
+
+    /// A pinch none of has come for a moment, over.
+    pub fn pinch_due(&mut self) {
+        if self.pinch.is_some_and(|(_, last)| last.elapsed() >= PINCH_OVER) {
+            self.end_pinch();
+        }
+    }
+
+    fn end_pinch(&mut self) {
+        if self.pinch.take().is_none() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.time();
+        let pointer = self.pointer.clone();
+        pointer.gesture_pinch_end(
+            self,
+            &smithay::input::pointer::GesturePinchEndEvent { serial, time, cancelled: false },
+        );
+        pointer.frame(self);
     }
 
     fn time(&self) -> u32 {
@@ -288,6 +345,7 @@ impl State {
             }
             Said::Focus(focused) => self.focus(at, focused),
             Said::Key(name, down) => self.key(at, &name, down),
+            Said::Text(text) => self.text(at, &text),
             Said::Pointer(x, y) => self.motion(at, x, y),
             Said::Leave => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -297,7 +355,39 @@ impl State {
                 pointer.frame(self);
                 self.under = None;
             }
-            Said::Button(button, down) => self.button(at, button, down),
+            Said::Button(button, down) => {
+                self.end_pinch();
+                self.button(at, button, down)
+            }
+            Said::Zoom(by, x, y) => {
+                // Over the window, between the fingers; begun, then grown
+                // by as much.
+                self.motion(at, x, y);
+                let time = self.time();
+                let pointer = self.pointer.clone();
+                let scale = match self.pinch {
+                    Some((scale, _)) => scale * by,
+                    None => {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        pointer.gesture_pinch_begin(
+                            self,
+                            &smithay::input::pointer::GesturePinchBeginEvent { serial, time, fingers: 2 },
+                        );
+                        by
+                    }
+                };
+                self.pinch = Some((scale, Instant::now()));
+                pointer.gesture_pinch_update(
+                    self,
+                    &smithay::input::pointer::GesturePinchUpdateEvent {
+                        time,
+                        delta: (0.0, 0.0).into(),
+                        scale,
+                        rotation: 0.0,
+                    },
+                );
+                pointer.frame(self);
+            }
             Said::Wheel(dx, dy) => {
                 let time = self.time();
                 let mut frame = AxisFrame::new(time).source(smithay::backend::input::AxisSource::Wheel);
@@ -315,7 +405,12 @@ impl State {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
-            Said::Close => self.windows[at].toplevel.send_close(),
+            Said::Close => {
+                if let Some(pid) = self.windows[at].pid {
+                    self.ending.asked(pid);
+                }
+                self.windows[at].toplevel.send_close()
+            }
             Said::Timing(delay, interval) => {
                 let rate = if interval > 0.0 { (1.0 / interval).round() as i32 } else { 25 };
                 self.keyboard.change_repeat_info(rate.clamp(1, 100), (delay * 1000.0) as i32);
@@ -385,6 +480,38 @@ impl State {
         } else {
             held.retain(|&c| c != code);
         }
+        self.send_key(code, down);
+    }
+
+    /// Text typed into window `at`. A key on a keyboard sends its text
+    /// after the key itself, which the app has had and typed by: that
+    /// text is passed over, known by the key still being down. Text that
+    /// comes alone, from the on-screen keyboard, is typed here, each
+    /// character by the key the layout has it on (with Shift or AltGr).
+    fn text(&mut self, at: usize, text: &str) {
+        if self.windows[at].held.iter().any(|&code| !keys::is_modifier(code)) {
+            return;
+        }
+        let keyboard = self.keyboard.clone();
+        let keys: Vec<(u32, &'static [u32])> = keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            // Safety: the keymap is only read here, while the lock is held.
+            let keymap = unsafe { xkb.keymap() };
+            text.chars().filter_map(|c| keys::find(keymap, c)).collect()
+        });
+        for (code, with) in keys {
+            for &modifier in with {
+                self.send_key(modifier, true);
+            }
+            self.send_key(code, true);
+            self.send_key(code, false);
+            for &modifier in with.iter().rev() {
+                self.send_key(modifier, false);
+            }
+        }
+    }
+
+    fn send_key(&mut self, code: u32, down: bool) {
         let state = if down {
             smithay::backend::input::KeyState::Pressed
         } else {
@@ -880,7 +1007,16 @@ impl XdgShellHandler for State {
             surface.send_close();
             return;
         };
+        let pid = surface
+            .wl_surface()
+            .client()
+            .and_then(|client| client.get_credentials(&self.dh).ok())
+            .map(|credentials| credentials.pid);
+        if let Some(pid) = pid {
+            self.ending.opened(pid);
+        }
         self.windows.push(Window {
+            pid,
             key,
             toplevel: surface,
             popups: Vec::new(),
@@ -1109,6 +1245,7 @@ delegate_output!(State);
 delegate_xdg_decoration!(State);
 delegate_viewporter!(State);
 delegate_dmabuf!(State);
+delegate_pointer_gestures!(State);
 
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {

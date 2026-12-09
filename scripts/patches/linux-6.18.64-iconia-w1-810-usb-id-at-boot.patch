@@ -1,0 +1,100 @@
+Run the Acer Iconia W1-810's USB id-pin handler at boot, whatever the
+pin's level.
+
+The tablet's firmware switches its micro-USB port itself, from an ACPI
+event on the port's id pin (DSDT `\_SB.GPO2._E12`, ActiveBoth on GPO2
+pin 0x12): a stick or hub in (pin low), it sets the AXP288's vbus-path
+disable bit (register 0x30 bit 7) and turns the 5 V boost on; out (pin
+high), the reverse. Linux runs an ActiveBoth handler at boot only when
+its pin is low, as Windows does, so with the port empty at boot the
+handler never runs, and the bit stays as the last stick or a warm
+reboot left it: set, so the charger chip will not take power from a
+charger ("present, not valid") until the tablet is shut down. Run at
+boot, the handler reads the pin itself and sets the port up for what
+is there.
+
+--- a/drivers/gpio/gpiolib-acpi-quirks.c	2026-12-08 15:49:05.412357345 +0200
++++ b/drivers/gpio/gpiolib-acpi-quirks.c	2026-12-08 15:49:05.423471849 +0200
+@@ -19,7 +19,7 @@
+ static int run_edge_events_on_boot = -1;
+ module_param(run_edge_events_on_boot, int, 0444);
+ MODULE_PARM_DESC(run_edge_events_on_boot,
+-		 "Run edge _AEI event-handlers at boot: 0=no, 1=yes, -1=auto");
++		 "Run edge _AEI event-handlers at boot: 0=no, 1=yes, 2=yes, whatever the pin's level, -1=auto");
+ 
+ static char *ignore_wake;
+ module_param(ignore_wake, charp, 0444);
+@@ -132,6 +132,7 @@
+ 
+ struct acpi_gpiolib_dmi_quirk {
+ 	bool no_edge_events_on_boot;
++	bool edge_events_on_boot_at_any_level;
+ 	char *ignore_wake;
+ 	char *ignore_interrupt;
+ };
+@@ -392,6 +393,25 @@
+ 			.ignore_wake = "VEN_0488:00@355",
+ 		},
+ 	},
++	{
++		/*
++		 * The Acer Iconia W1-810 has a micro-USB-B id-pin handler
++		 * (GPO2 pin 0x12) which switches the port between host and
++		 * charging: it turns the 5V boost off and clears the AXP288's
++		 * vbus-path disable bit when the pin is high, and the reverse
++		 * when it is low. Run only on an asserted (low) pin at boot, it
++		 * never runs for an empty port, and the vbus-path stays as the
++		 * last OTG cable or a warm reboot left it: disabled, so that a
++		 * charger is not taken power from until the next shutdown.
++		 */
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Acer"),
++			DMI_MATCH(DMI_PRODUCT_NAME, "Iconia W1-810"),
++		},
++		.driver_data = &(struct acpi_gpiolib_dmi_quirk) {
++			.edge_events_on_boot_at_any_level = true,
++		},
++	},
+ 	{} /* Terminating entry */
+ };
+ 
+@@ -407,6 +427,8 @@
+ 	if (run_edge_events_on_boot < 0) {
+ 		if (quirk && quirk->no_edge_events_on_boot)
+ 			run_edge_events_on_boot = 0;
++		else if (quirk && quirk->edge_events_on_boot_at_any_level)
++			run_edge_events_on_boot = 2;
+ 		else
+ 			run_edge_events_on_boot = 1;
+ 	}
+--- a/drivers/gpio/gpiolib-acpi-core.c	2026-12-08 15:49:05.414710435 +0200
++++ b/drivers/gpio/gpiolib-acpi-core.c	2026-12-08 15:49:05.423589993 +0200
+@@ -219,7 +219,7 @@
+ 				      struct acpi_gpio_event *event)
+ {
+ 	struct device *parent = acpi_gpio->chip->parent;
+-	int ret, value;
++	int ret, value, run;
+ 
+ 	ret = request_threaded_irq(event->irq, NULL, event->handler,
+ 				   event->irqflags | IRQF_ONESHOT, "ACPI:Event", event);
+@@ -245,12 +245,17 @@
+ 	 * See: https://learn.microsoft.com/en-us/windows-hardware/drivers/bringup/general-purpose-i-o--gpio-
+ 	 * Section: "GPIO controllers and ActiveBoth interrupts"
+ 	 */
+-	if (acpi_gpio_need_run_edge_events_on_boot() &&
++	run = acpi_gpio_need_run_edge_events_on_boot();
++	if (run &&
+ 	    ((event->irqflags & (IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING)) ==
+ 	     (IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING))) {
+ 		value = gpiod_get_raw_value_cansleep(event->desc);
+-		if (value == 0)
++		/* Some firmware's handler sets things up for either level. */
++		if (value == 0 || run == 2) {
++			dev_info(parent, "Running the event handler for pin %u (level %d) at boot\n",
++				 event->pin, value);
+ 			event->handler(event->irq, event);
++		}
+ 	}
+ }
+ 

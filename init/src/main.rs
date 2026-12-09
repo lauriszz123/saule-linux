@@ -38,10 +38,13 @@
 //!                           installer, as root, and no disk is mounted
 
 mod account;
+mod children;
 mod cmdline;
 mod console;
 mod disk;
+mod failure;
 mod firmware;
+mod groups;
 mod installer;
 mod launcher;
 mod log;
@@ -93,6 +96,7 @@ fn main() {
     let mut cmdline = Cmdline::read();
     set_hostname();
     log::banner();
+    failure::say_panics();
     if let Some(said) = moved {
         if said.starts_with("root: ") && said.contains(" moved into ") {
             log::info(&said);
@@ -120,6 +124,9 @@ fn main() {
     // Room beyond the memory there is: in memory compressed, and on the
     // data disk where there is one (`swap.rs`).
     swap::start();
+    // The window manager's memory, kept from being swapped out under an
+    // app's weight (`groups.rs`).
+    groups::start();
     // The apps, which a stick and an installed system keep on the disk
     // and not in memory.
     disk::attach(cmdline.installer);

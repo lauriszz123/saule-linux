@@ -16,6 +16,7 @@ mod apps;
 mod gpu;
 mod icons;
 mod compose;
+mod ending;
 mod keys;
 mod saule;
 mod state;
@@ -140,6 +141,7 @@ fn run() -> Result<(), String> {
 
     let mut seen = Vec::new();
     let mut told = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut ended = std::time::Instant::now();
     loop {
         if told.elapsed() >= std::time::Duration::from_secs(5) {
             told = std::time::Instant::now();
@@ -161,7 +163,7 @@ fn run() -> Result<(), String> {
         // SAFETY: `fds` is an array of `fds.len()` pollfds over descriptors
         // this process holds open.
         unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000);
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, state.wait_ms());
         }
 
         while let Ok(Some(stream)) = listener.accept() {
@@ -177,6 +179,7 @@ fn run() -> Result<(), String> {
         for (key, said) in state.display.take() {
             state.said(key, said);
         }
+        state.pinch_due();
         let windows = state.windows.len();
         for id in state.display.service(windows).opened {
             if !apps::open(&id) {
@@ -184,6 +187,10 @@ fn run() -> Result<(), String> {
             }
         }
         state.read_copies();
+        if ended.elapsed() >= std::time::Duration::from_secs(1) {
+            ended = std::time::Instant::now();
+            state.end_windowless();
+        }
         state.present();
         let _ = display.flush_clients();
 

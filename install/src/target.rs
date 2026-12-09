@@ -85,7 +85,15 @@ pub fn install(request: &Request) -> io::Result<()> {
     if sys::in_use(&disk.name) {
         return refuse("The disk is in use.");
     }
-    let Some(layout) = Layout::disk(disk.sectors) else {
+    // Started by UEFI, the disk gets a GPT (see gpt.rs: a tablet's
+    // firmware finds no EFI system partition in an MBR); by a BIOS, an MBR.
+    let uefi = crate::efi::uefi();
+    let planned = if uefi {
+        crate::gpt::layout(disk.sectors)
+    } else {
+        Layout::disk(disk.sectors)
+    };
+    let Some(layout) = planned else {
         return refuse(format!(
             "The disk is too small: Saule Linux needs {} MB.",
             layout::SMALLEST_DISK / 2048
@@ -113,7 +121,12 @@ pub fn install(request: &Request) -> io::Result<()> {
     let (system_device, data_device) = if request.keep_data {
         (kept_system(&disk)?, None)
     } else {
-        write_table(&mut whole, &layout)?;
+        if uefi {
+            crate::gpt::write(&mut whole, &layout, disk.sectors)?;
+            sys::reread_partitions(&whole)?;
+        } else {
+            write_table(&mut whole, &layout)?;
+        }
         let system_device = partition_device(&disk, 1);
         let data_device = partition_device(&disk, 2);
         sys::wait_for(&system_device)?;
@@ -160,13 +173,33 @@ pub fn install(request: &Request) -> io::Result<()> {
 
     say("step boot");
     copy_efi(&mut whole, &disk, &layout, request)?;
-    if request.keep_data {
-        grub.write_keeping_table(&mut whole)?;
-    } else {
-        grub.write(&mut whole, &layout.table())?;
+    // GRUB for a BIOS goes where a GPT is: on such a disk only the
+    // firmware's GRUB starts it.
+    if !has_gpt(&mut whole) {
+        if request.keep_data {
+            grub.write_keeping_table(&mut whole)?;
+        } else {
+            grub.write(&mut whole, &layout.table())?;
+        }
     }
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
+
+    // The firmware's own list: a tablet's shows a built-in disk only
+    // through it. A disk not in it still boots where the firmware looks
+    // for itself, so this does not stop an installation.
+    let mut file = crate::efi::loader(crate::efi::bits());
+    if crate::efi::uefi() {
+        let esp = crate::gpt::entries(&mut whole).into_iter().find(|entry| entry.system);
+        if let Some(esp) = esp {
+            let said = crate::efi::as_windows(&partition_device(&disk, esp.number));
+            if said.starts_with("GRUB also") {
+                file = crate::efi::WINDOWS;
+            }
+            say(&format!("firmware {said}"));
+        }
+    }
+    say(&format!("firmware {}", crate::efi::register(&mut whole, file)));
 
     say("done");
     Ok(())
@@ -415,14 +448,21 @@ fn copy_efi(whole: &mut File, disk: &Disk, layout: &Layout, request: &Request) -
     refuse("The USB stick has no GRUB for UEFI on it.")
 }
 
-/// The EFI system partition of the disk at `device`, as its MBR lists it.
+/// The EFI system partition of the disk at `device`, as its table (GPT
+/// or MBR) lists it.
 fn efi_partition(device: &Path) -> Option<layout::Partition> {
-    let mut sector = [0u8; 512];
-    File::open(device).ok()?.read_exact(&mut sector).ok()?;
-    layout::partitions_in(&sector)
+    crate::gpt::entries(&mut File::open(device).ok()?)
         .into_iter()
-        .find(|(kind, _)| *kind == layout::EFI_SYSTEM)
-        .map(|(_, partition)| partition)
+        .find(|entry| entry.system)
+        .map(|entry| entry.partition)
+}
+
+/// Whether the disk has a GPT: its MBR only protects one.
+fn has_gpt(whole: &mut File) -> bool {
+    let mut sector = [0u8; 512];
+    whole.seek(SeekFrom::Start(0)).is_ok()
+        && whole.read_exact(&mut sector).is_ok()
+        && layout::partitions_in(&sector).iter().any(|(kind, _)| *kind == 0xEE)
 }
 
 fn partition_device(disk: &Disk, number: u32) -> PathBuf {

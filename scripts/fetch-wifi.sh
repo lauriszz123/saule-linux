@@ -65,6 +65,44 @@ echo "$firmware" | while read -r path sum; do
     esac
 done
 
+# The Broadcom radios on SDIO that tablets of the Bay Trail years carry
+# (brcmfmac): each chip's firmware under the name the driver asks for, and
+# the settings of its board. The driver asks for the board's own file
+# first (named for its maker and model) and then the chip's plain one;
+# the plain one here is a Bay Trail tablet's where there is one, which
+# brings most boards of the same chip up. Where it is from|its hash|where
+# it goes. Some chips' firmware is Cypress's, under their name.
+sdio="
+brcm/brcmfmac43241b4-sdio.bin|0e53e2eadb22610c298df18b631f571d216a3eca3d537812a6f074337fb38eca|brcm/brcmfmac43241b4-sdio.bin
+brcm/brcmfmac43241b4-sdio.Intel Corp.-VALLEYVIEW C0 PLATFORM.txt|d24a2ee2586f20a913a5ea4c69a5efd6aabb0ac1b135b8377543062240eed6ed|brcm/brcmfmac43241b4-sdio.txt
+cypress/cyfmac43340-sdio.bin|4c76b2a161fc65d91db50b461e16e3e9c003305682c35c083faa65cd232e8496|brcm/brcmfmac43340-sdio.bin
+brcm/brcmfmac43340-sdio.ASUSTeK COMPUTER INC.-TF103CE.txt|ce1570aa53921857b0f8301cb810ea8b8b35f74f619123e6f726797fef529958|brcm/brcmfmac43340-sdio.txt
+cypress/cyfmac43362-sdio.bin|24e9c2eb18628f855e8d9453cdef2cf66ba06ee0dcfa9c664adce144e7ca2c5f|brcm/brcmfmac43362-sdio.bin
+brcm/brcmfmac43362-sdio.ASUSTeK COMPUTER INC.-ME176C.txt|835dddf43e90cb29ae0b6db6ae8ad6da1f377387bda03c17391bd2c67ee48679|brcm/brcmfmac43362-sdio.txt
+brcm/brcmfmac43430a0-sdio.bin|ad85074b7919517d7e1a7e463e0176d46e7b312216bd7aa372e4aee2bfe8e07a|brcm/brcmfmac43430a0-sdio.bin
+brcm/brcmfmac43430a0-sdio.ONDA-V80 PLUS.txt|99ed5e02ab78a5c5ddfe404ff1948f6c22d26f89a4106855437eac0e162dee39|brcm/brcmfmac43430a0-sdio.txt
+cypress/cyfmac43430-sdio.bin|93f3c40c94340c29a40714cb04e3e89974870fcae42a844b8a4544750159f40d|brcm/brcmfmac43430-sdio.bin
+cypress/cyfmac43430-sdio.clm_blob|3376b9c9b32d16bf762e21c7fafb665365070ae240d092498d0d1987c22022aa|brcm/brcmfmac43430-sdio.clm_blob
+brcm/brcmfmac43430-sdio.AP6212.txt|fdef0603345dd023ad28c0eff2d5167915c617bee2d6944da9a6da1c4ac87ca5|brcm/brcmfmac43430-sdio.txt
+brcm/brcmfmac4330-sdio.bin|69ee0e9b9a4233b320cdfdd935853cdf2fbd84ff6ec42f8ec572f2f0a19975a7|brcm/brcmfmac4330-sdio.bin
+brcm/brcmfmac4330-sdio.Prowise-PT301.txt|baa957121b4ba54ecabbdfef811143120401f54abd485d3f6bde414f994875ca|brcm/brcmfmac4330-sdio.txt
+brcm/brcmfmac4334-sdio.bin|7b4eebe4d3bbc9a8bf3c2d55d9404cf0ed9cce3388b3d5708d2352d0af89eeb3|brcm/brcmfmac4334-sdio.bin
+brcm/brcmfmac4335-sdio.bin|1551fd7680db31d230c70f55860ca071331a37eeb54c9229307b8fa475f9d6e7|brcm/brcmfmac4335-sdio.bin
+"
+echo "$sdio" | while IFS='|' read -r path sum into; do
+    [ -n "$path" ] || continue
+    name=$(basename "$into")
+    if [ ! -f "$out/dl/$name" ]; then
+        curl -fsSL "$firmware_url/${path// /%20}" -o "$out/dl/$name.part"
+        mv -f "$out/dl/$name.part" "$out/dl/$name"
+    fi
+    echo "$sum  $out/dl/$name" | sha256sum -c --quiet - || {
+        echo "fetch-wifi.sh: $out/dl/$name is not the file expected" >&2
+        exit 1
+    }
+    install -D -m 0644 "$out/dl/$name" "$out/lib/firmware/$into"
+done
+
 # wpa_supplicant: this machine's own, else its package and whatever that
 # needs which this machine doesn't have.
 here=$(cd "$(dirname "$0")" && pwd)

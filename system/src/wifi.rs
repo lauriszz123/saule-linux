@@ -52,6 +52,20 @@ fn signal_of(dbm: i32) -> u8 {
     (2 * (dbm + 100)).clamp(0, 100) as u8
 }
 
+/// A strength as it is written out: the middle of its third (weak, good,
+/// strong, as the window manager's bars and Settings' words have it, cut
+/// at 33 and 66), 0 for none. A signal wavers by a few dBm every time it
+/// is asked; written as it is, the file would change, and everything that
+/// shows it be drawn again, for nothing that shows.
+fn shown(signal: u8) -> u8 {
+    match signal {
+        0 => 0,
+        1..33 => 17,
+        33..66 => 50,
+        _ => 83,
+    }
+}
+
 /// A network's name as wpa_supplicant prints it, with what isn't plain
 /// text written out (`\x20`, `\\`, `\"`), back as it is.
 fn unescaped(text: &str) -> String {
@@ -498,14 +512,22 @@ impl Radio {
         let mut lines = vec![format!(
             "wifi\t{radio}\t{}\t{}\t{address}\t{}",
             self.state.word(),
-            self.signal,
+            shown(self.signal),
             self.name
         )];
-        for network in &self.seen {
+        // Strongest first as shown, then by name: two of a strength that
+        // waver past each other stay where they are.
+        let mut seen: Vec<&Seen> = self.seen.iter().collect();
+        seen.sort_by(|a, b| {
+            shown(b.signal)
+                .cmp(&shown(a.signal))
+                .then(a.name.cmp(&b.name))
+        });
+        for network in seen {
             let known = self.known.contains(&network.name);
             lines.push(format!(
                 "seen\t{}\t{}\t{}\t{}",
-                network.signal,
+                shown(network.signal),
                 u8::from(network.secured),
                 u8::from(known),
                 network.name
@@ -742,10 +764,11 @@ mod tests {
         assert!(supplicant.asked.contains(&"ENABLE_NETWORK all".to_string()));
 
         let lines = radio.lines();
-        assert!(lines[0].starts_with("wifi\ton\tjoined\t80\t"));
+        // Written in thirds: 80 strong, 100 strong, 40 good.
+        assert!(lines[0].starts_with("wifi\ton\tjoined\t83\t"));
         assert!(lines[0].ends_with("\tHome"));
-        assert_eq!(lines[1], "seen\t100\t1\t1\tHome");
-        assert_eq!(lines[3], "seen\t40\t0\t0\tCafé Wi-Fi");
+        assert_eq!(lines[1], "seen\t83\t1\t1\tHome");
+        assert_eq!(lines[3], "seen\t50\t0\t0\tCafé Wi-Fi");
     }
 
     #[test]
@@ -763,6 +786,17 @@ mod tests {
         radio.take_in(&mut supplicant);
         assert_eq!(radio.state, State::Failed);
         assert_eq!(radio.name, "Home");
+    }
+
+    #[test]
+    fn a_strength_is_written_in_thirds() {
+        assert_eq!(shown(0), 0);
+        assert_eq!(shown(1), 17);
+        assert_eq!(shown(32), 17);
+        assert_eq!(shown(33), 50);
+        assert_eq!(shown(65), 50);
+        assert_eq!(shown(66), 83);
+        assert_eq!(shown(100), 83);
     }
 
     #[test]

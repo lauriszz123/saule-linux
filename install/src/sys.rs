@@ -53,11 +53,21 @@ impl Mounted {
     /// Mount the ext file system on `device` at `at`, made if it isn't
     /// there.
     pub fn new(device: &Path, at: &Path, read_only: bool) -> io::Result<Mounted> {
+        // The kernel's ext4 driver reads ext2 as well.
+        Mounted::of_type(device, at, "ext4", read_only)
+    }
+
+    /// The FAT file system on `device` (an EFI system partition), to be
+    /// written to, at `at`.
+    pub fn fat(device: &Path, at: &Path) -> io::Result<Mounted> {
+        Mounted::of_type(device, at, "vfat", false)
+    }
+
+    fn of_type(device: &Path, at: &Path, kind: &str, read_only: bool) -> io::Result<Mounted> {
         fs::create_dir_all(at)?;
         let source = CString::new(device.as_os_str().as_encoded_bytes())?;
         let target = CString::new(at.as_os_str().as_encoded_bytes())?;
-        // The kernel's ext4 driver reads ext2 as well.
-        let fstype = CString::new("ext4")?;
+        let fstype = CString::new(kind)?;
         let mut flags = MOUNT_FLAGS;
         if read_only {
             flags |= libc::MS_RDONLY;

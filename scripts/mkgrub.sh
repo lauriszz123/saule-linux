@@ -81,6 +81,13 @@ export LD_LIBRARY_PATH="$tools/usr/lib/x86_64-linux-gnu:$tools/lib/x86_64-linux-
 # `(,msdos1)`: the first partition of whichever disk GRUB was loaded from.
 prefix='(,msdos1)/grub'
 modules="part_msdos ext2 normal configfile linux all_video"
+# GRUB for UEFI also starts a disk with a GPT (what saule-install lays out
+# when UEFI started the installer: a tablet's firmware finds nothing in an
+# MBR). Its first partition is named by its number alone, `(,1)`: the
+# first in whichever table the disk has, an MBR's (a stick's) or a GPT's.
+# (A script embedded to choose runs before GRUB can read an `if`.)
+efi_prefix='(,1)/grub'
+efi_modules="$modules part_gpt"
 
 mkdir -p "$out" "$(dirname "$efi_image")"
 cp "$bios/boot.img" "$out/boot.img"
@@ -90,9 +97,9 @@ cp "$bios/boot.img" "$out/boot.img"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$mkimage" --format=x86_64-efi --directory="$efi" --output="$work/BOOTX64.EFI" \
-    --prefix="$prefix" $modules
+    --prefix="$efi_prefix" $efi_modules
 "$mkimage" --format=i386-efi --directory="$efi32" --output="$work/BOOTIA32.EFI" \
-    --prefix="$prefix" $modules
+    --prefix="$efi_prefix" $efi_modules
 
 rm -f "$efi_image"
 truncate -s "${efi_megabytes}M" "$efi_image"
