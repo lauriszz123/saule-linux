@@ -91,7 +91,7 @@ const HAND_EARLIEST: u64 = 946_684_800;
 /// the PC's own, in UTC, with the note that says it is UTC.
 fn set_by_hand(seconds: u64) {
     let time = libc::timespec {
-        tv_sec: seconds as libc::time_t,
+        tv_sec: seconds as _,
         tv_nsec: 0,
     };
     // SAFETY: `time` is a valid timespec for the length of the call.
@@ -150,7 +150,7 @@ fn read(answer: &[u8]) -> Option<u64> {
 
 fn set(seconds: u64) {
     let time = libc::timespec {
-        tv_sec: seconds as libc::time_t,
+        tv_sec: seconds as _,
         tv_nsec: 0,
     };
     // SAFETY: `time` is a valid timespec for the length of the call.

@@ -173,7 +173,8 @@ fn now() -> u64 {
 /// `seconds` as the local time: "2026-12-08 01:05" with `day`, else
 /// "01:05:12" (the spikes are of one start, in the same day mostly).
 fn clock(seconds: u64, day: bool) -> String {
-    let time = seconds as libc::time_t;
+    // A C time is 64 bits on x86_64, in musl and glibc alike.
+    let time = seconds as i64;
     // SAFETY: `localtime_r` fills the `tm` given; both are this thread's.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
