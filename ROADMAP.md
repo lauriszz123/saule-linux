@@ -365,6 +365,116 @@ What the display server needs from Rust. Everything above it is Saule.
       brings them in front of its initramfs, where an older updater
       leaves them for the kernel to unpack.
 
+### A browser of its own
+
+GNOME Web, the browser the system came with, is slow on a netbook, but
+its interface is not the main cost:
+playing a YouTube video on the Iconia (report of 2026-12-08 18:14), the
+page's process took 84% of the processor time and Web's GTK window 11%
+(89 MB). Most of the page's time went to decoding VP9 on the processor,
+which the chip cannot decode. So Web is now a browser of its own, whose
+interface is uikit's, and video on the chip comes to it.
+
+**The engine is WebKit, as WPE WebKit.** A browser engine is not written
+here: a page as YouTube's needs all of the web, and an engine is only as
+safe as the speed its holes are mended. Of the engines with a security
+team behind them:
+
+| Engine | Why or why not |
+|---|---|
+| WebKitGTK (Ubuntu's, GNOME Web's) | updated by Ubuntu, but it draws only into a GTK window: the page would still be GTK |
+| **WPE WebKit** | the same engine and the same security releases (both are announced in the same advisories, WSA-YYYY-NNNN), made to be embedded: no toolkit, its frames handed to a platform written for it, as GPU buffers |
+| Chromium (CEF) | the fastest fixes and the strongest sandbox, but too much memory for 1 GB with a video page |
+| Servo, Ladybird | not yet hardened, and not yet able to play YouTube |
+
+WPE WebKit 2.54 made its platform API (`WPEDisplay`, `WPEToplevel`,
+`WPEView`, `WPEBuffer`) stable. Ubuntu does not package WPE WebKit, so it
+is built here, from the release tarballs, and rebuilt for every security
+release (about one a month).
+
+**The pieces:**
+
+```
+  Web (saule-linux-apps/web, uikit)            the window: tabs, address
+    │  PageView: the page as a Shine image,    field, toolbar, as Safari
+    │  touch, keys and text sent on            on an iPad
+    │  import webengine
+  webengine (web/, Rust, a native package)     in the image; opens the
+    │  dlopen at the first page                engine when it is installed
+  libsaule-web-engine.so (web/src/engine.c)    the WPE platform "saule":
+    │  in the saule-webkit package             each view's frames as
+    │                                          dma-bufs or shared memory
+  WPE WebKit 2.54 ── WebProcess (bubblewrap)   the pages, sandboxed
+                  └─ NetworkProcess
+```
+
+- The engine runs in the app's process, its pages in WebKit's own
+  sandboxed processes. The app's loop wakes for the engine's file
+  descriptors and timers (uikit `AppLoop.wakeOn`).
+- The page is drawn by WebKit into its own buffers. The app shows them
+  as an image in its view tree, so the toolbar and the tab overview can
+  move over and around it as Shine's own views do.
+- What Shine needs for it is general: an image made from another
+  process's GPU buffers (`Graphics.newImageFromBuffers`), or from shared
+  memory where there is no chip (`Graphics.newImageFromMemory`).
+- `saule-webkit` (scripts/build-wpe.sh `all`) is WebKit, the engine
+  library and their licences, as a .deb whose dependencies are Ubuntu's
+  (scripts/webkit-depends.py). `make packages` puts it with the
+  command-line tools, so a stick installs it. An update file carries it
+  to the data disk (install/src/update.rs, `packages/`), where
+  saule-system installs it with the Ubuntu libraries it needs, then
+  removes GNOME Web (system/src/tools.rs, `RETIRED`). Until it is
+  installed, Web says so and waits.
+
+**What a browser of its own allows that GNOME Web does not:**
+
+- no GTK process beside the page (about 90 MB and a tenth of the
+  processor);
+- what video pages are offered: only the codecs the chip decodes (H.264
+  on a Bay Trail), so YouTube sends those;
+- content blocking compiled when WPE is built, not on the computer (GNOME
+  Web's filter lists took a whole core at startup);
+- memory: how many pages are kept, and which are put away when memory is
+  short (`swap.rs`, pressure);
+- frames paced by the display server's.
+
+**Steps:**
+
+- [x] WPE WebKit 2.54.4 built from the release tarball in an Ubuntu 26.04
+      root (scripts/build-wpe.sh), against the libraries pkg installs;
+      the legacy API off, the bubblewrap sandbox on. 38 MB packed.
+- [x] The engine as its own package, on the stick and in an update.
+- [x] The engine library (`web/src/engine.c`) and the native package
+      (`web/`), opened only when the engine is installed.
+- [x] Shine: an image from another process's GPU buffers, and from
+      shared memory.
+- [x] Web: tabs and the tab overview, the address field (address or
+      search, suggestions from history), back, forward, reload,
+      progress, find on page, zoom, JavaScript's alerts, select menus,
+      links' menus, downloads, a page's crash, the session kept.
+      GNOME Web taken out of the system.
+- [x] Run in the VM with shared memory (QEMU has no chip): Wikipedia
+      and a Google search load and scroll; the address field, back,
+      forward, new tabs and the tab overview work.
+- [x] A font for Chinese, Japanese and Korean: Noto Sans and Serif CJK
+      (`fonts-noto-cjk`, 91 MB installed), each language's own forms
+      chosen by its fontconfig rules.
+- [x] In the Iconia emulator (build/testing/tabrun.sh: 800×1280,
+      multitouch, the processor held to the tablet's): frames from the
+      GPU straight from WebKit's buffers, touch scrolling, links, the
+      on-screen keyboard in a page's fields (and not for a box a script
+      focused, as iPadOS), the tab overview, YouTube with three tabs
+      open (756 of 980 MB, the video's page 386 MB).
+- [ ] On the Iconia itself: pinch, colours on its GPU, a video's
+      processor time.
+- [ ] WPE WebKit built in CI, with the tarball's checksum checked; a
+      scheduled job notices a new stable release and builds it.
+- [ ] Video on the chip: the Bay Trail's video driver (`i965-va-driver`)
+      and GStreamer's VA plugin, and pages offered H.264 only where the
+      chip does not decode VP9 and AV1. Measured on the Iconia.
+- [ ] Permissions (camera, location, notifications), certificate errors
+      with a way past them, content blocking, the memory policy.
+
 ## Security: the macOS model 🦀🌙
 
 Decided: Saule Linux follows macOS. The person has one account, and apps run

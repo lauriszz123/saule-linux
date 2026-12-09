@@ -2,6 +2,7 @@
 name = "saule-pdf"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Turns a page of a PDF into a picture, for Preview."
 publish = false
 

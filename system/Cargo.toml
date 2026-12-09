@@ -2,6 +2,7 @@
 name = "saule-system"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "What a session may ask of the machine but not do itself: sleep, the volume, the network."
 publish = false
 

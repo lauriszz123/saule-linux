@@ -2,6 +2,7 @@
 name = "saule-pkg"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "pkg: Ubuntu's packages, installed on Saule Linux's data disk"
 
 [[bin]]

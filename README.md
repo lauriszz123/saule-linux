@@ -29,6 +29,45 @@ after init has waited a second and a half for one when there isn't. The
 kernel is 4.9 MB; the image with the window manager, its apps, the
 wallpapers and a graphics driver pack is 32 MB.
 
+## The repositories
+
+Saule Linux is built from three repositories, checked out side by side,
+and the Saule language beside them:
+
+| Repository | What it is |
+|---|---|
+| **saule-linux** (this one) | the system: the kernel's configuration, init, the system service, the installer and updates, pkg, sudo, the Wayland bridge, the web engine's native package, and the `make` that builds the image |
+| [saule-wm](https://github.com/lauriszz123/saule-wm) | the session: the display server and window manager, a Mac's desktop on a computer and an iPad's on a tablet |
+| [saule-linux-apps](https://github.com/lauriszz123/saule-linux-apps) | the apps it ships with: Settings, Files, Terminal, Web and the rest |
+| [saule](https://github.com/lauriszz123/saule) | the language; its SDK is what the native packages here build against |
+
+```
+saule/
+saule-linux/
+saule-wm/
+saule-linux-apps/
+```
+
+`make` here builds `../saule-wm` as the session and every app in
+`../saule-linux-apps` into the image; the apps reach the window manager
+through `../saule-wm/api`. The libraries they are written with,
+[saule-uikit](https://github.com/lauriszz123/saule-uikit) (views) and
+[saule-shine](https://github.com/lauriszz123/saule-shine) (windows,
+drawing, input and sound, a native package), come from GitHub with
+`saule install`.
+
+```sh
+curl -fsSL https://lauriszz123.github.io/saule/install.sh | sh
+for r in saule saule-linux saule-wm saule-linux-apps; do
+  git clone https://github.com/lauriszz123/$r.git
+done
+(cd saule-wm && saule install)
+# Web's native package: built here, installed beside Shine
+(cd saule-linux/web && cargo build --release &&
+  cp target/release/libsaule_webengine.so ~/.saule/native_packages/)
+cd saule-linux && make && make run-gui
+```
+
 ## Quick start
 
 Host packages (Ubuntu):
@@ -312,6 +351,11 @@ writes the file whole, the kernel unpacks both archives into memory, and
 that system starts with its apps where it always had them. It keeps them
 on the disk from its next update on.
 
+An update also carries the packages of the system's own that Ubuntu's
+archive does not have (the web engine, `saule-webkit`, when
+`build/webkit/` has it): they are written to the data disk, not the
+system's partition, and saule-system installs them in the background.
+
 There is nowhere updates are downloaded from yet: the file is carried.
 
 ## Logging in
@@ -552,6 +596,10 @@ commands/                wmctl and the Mac's commands around it (open,
                          diskutil)
 wayland/                 saule-wayland (Rust): Linux apps' windows as
                          Saule windows (see "Linux apps")
+web/                     webengine (Rust, a native package): the web
+                         engine for the Web app (see "Web")
+  src/engine.c           the engine library: WPE WebKit's platform
+                         "saule", in the saule-webkit package
 pdf/                     saule-pdf (Rust): a page of a PDF as a picture,
                          for Preview (hayro draws it)
 system/                  saule-system (Rust): what the session asks the
@@ -607,6 +655,9 @@ scripts/
   patches/               changes made to Mesa, each saying why
   check-config.sh        catch kernel options that were silently dropped
   build-drivers.sh       build the graphics driver packs (Mesa, libdrm)
+  build-wpe.sh           build WPE WebKit and the engine library, and
+                         pack them as saule-webkit
+  webkit-depends.py      the Ubuntu packages saule-webkit's libraries need
   qemu-netbook.sh        QEMU dressed as the HP Mini 210-1001sa
   docker.sh              the build in a container, for a Mac
 docker/Dockerfile        that container
@@ -615,9 +666,34 @@ disks/                   the emulated netbook's hard disk (not in git, and
                          not removed by `make clean` or `make distclean`)
 ```
 
+## Web
+
+Web, the browser (`../saule-linux-apps/web`), is a uikit app laid out as
+Safari on an iPad: tabs above the toolbar, the address field in its
+middle, the tab overview as a grid. Its pages are WebKit's, as WPE
+WebKit: the same engine and security releases as Safari's, made to be
+embedded. Each page's frames are handed to the app as GPU buffers (or
+shared memory where there is no chip) and drawn as an image in its
+window; touch, keys and text go back the other way.
+
+- The engine is not in the image. `webengine` (`web/`) is the native
+  package the app imports, a few hundred kilobytes, and opens the engine
+  library the first time a page is wanted. Until it is installed, Web
+  says so and waits for it.
+- The engine library and WebKit are the package `saule-webkit`, built
+  by `scripts/build-wpe.sh all` (WPE WebKit 2.54 from its release
+  tarball, in an Ubuntu 26.04 root, so it links the libraries pkg
+  installs; a few hours on eight cores). Its dependencies are Ubuntu
+  packages, named in `config/packages.list` as well, so an updated
+  machine fetches them from the archive.
+- Pages run in WebKit's own processes, sandboxed by bubblewrap.
+- What is kept, in `~/.local/share/saule/web`: history, favorites, the
+  open tabs, and the engine's own data (cookies, storage). Its cache is
+  in `~/.cache/saule/web`, downloads in Downloads.
+
 ## Linux apps
 
-Apps made for Linux desktops (GTK, Qt: GNOME Web, foot, Firefox) draw
+Apps made for Linux desktops (GTK, Qt: foot, Firefox, GIMP) draw
 through Wayland, which Saule Linux does not speak; `wayland/` does. It is
 a Wayland server whose every window is a window of the Saule display
 server: placed, decorated, focused and closed as a Saule app's is.
@@ -635,11 +711,12 @@ server: placed, decorated, focused and closed as a Saule app's is.
   tiled and to leave their title bars to the window manager.
 - The clipboard is the display server's, both ways. A D-Bus session bus
   runs beside it, which GTK and WebKit look for.
-- Settings lists the installed apps (their desktop entries) and opens
+- Spotlight finds the installed apps (their desktop entries) and opens
   them, through the bridge's own service, `saule.wayland`.
 
-Apps are installed with pkg: `sudo pkg install epiphany-browser` (GNOME
-Web), `sudo pkg install foot`. Ubuntu's `firefox` package is only a
+Apps are installed with pkg: `sudo pkg install foot`. With libva (what plays video on the
+graphics chip) comes the chip's driver, `i965-va-driver`, which Ubuntu
+only recommends (`pkg/src/resolve.rs`, `COMPANIONS`). Ubuntu's `firefox` package is only a
 snap's stub and does not work. What is not there yet: popups reaching
 past their window are cut off at its edge, and an app's own cursor
 pictures are shown as the arrow.
@@ -685,3 +762,21 @@ The Rust layer is what a Saule program can't be: init, the kernel's
 configuration, `saule-install`, native Saule packages and `saule build`.
 Everything a person sees is the Saule layer: the session, the display
 server and window manager, the apps, and the installer's window.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome, here and in
+saule-wm and saule-linux-apps: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Every commit is signed off (`git commit -s`).
+
+## License
+
+Saule Linux is free software under the GNU General Public License,
+version 3 only ([LICENSE](LICENSE)), and so are saule-wm and
+saule-linux-apps: it may be used, changed and shared, and whatever is
+made from it and handed on is under the same license, with its source.
+Copyright © 2026 lauriszz123 and the contributors.
+
+The kernel's configuration and patches (`config/kernel.config`,
+`scripts/patches/`) are part of Linux and under its license, GPL-2.0.
+What a system installs (Ubuntu's packages, WPE WebKit) keeps its own.

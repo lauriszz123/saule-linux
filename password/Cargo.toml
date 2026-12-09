@@ -2,6 +2,7 @@
 name = "saule-password"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "How the person's password is kept: made by the installer, checked by saule-system."
 publish = false
 

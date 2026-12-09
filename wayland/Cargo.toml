@@ -2,6 +2,7 @@
 name = "saule-wayland"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Linux apps' windows on Saule Linux: a Wayland server whose windows are Saule windows"
 
 [[bin]]
