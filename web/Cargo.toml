@@ -1,0 +1,21 @@
+[package]
+name = "saule-webengine"
+version = "0.1.0"
+edition = "2024"
+description = "The web engine for Saule apps: WPE WebKit, its pages shown through Shine."
+license = "GPL-3.0-only"
+
+[lib]
+name = "saule_webengine"
+# The `.so` Saule loads when a program imports "web" (and only then).
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[dependencies]
+libc = "0.2"
+saule-sdk = { path = "../../saule/crates/saule-sdk" }
+

@@ -38,12 +38,28 @@ fonts-inter fonts-liberation fonts-ubuntu fonts-jetbrains-mono fonts-firacode
 # and the whole DejaVu family (its Serif too), which Linux apps' text
 # falls back to (config/fonts.conf)
 fonts-dejavu-core
+# Chinese, Japanese and Korean, which none of those have: a web page's
+# text in them falls back to Noto Sans CJK (and its Serif), chosen by the
+# page's language by the package's own fontconfig rules
+fonts-noto-cjk
 
-# The web browser, GNOME Web (the "Web" app, through the Wayland bridge),
-# and what video on the web needs: GStreamer's codecs (YouTube's H.264
-# among them, by libav) and its way to the sound card
-epiphany-browser gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-gstreamer1.0-libav gstreamer1.0-alsa
+# What the Web app's engine needs (saule-webkit, WPE WebKit built by
+# scripts/build-wpe.sh and put with these by `make packages`): the Ubuntu
+# libraries it links, GStreamer's codecs for video on the web (H.264 by
+# libav), its GL elements (a video's frames go to the GPU as they are,
+# without them each is turned to RGB on the processor), its way to the
+# sound card, TLS, and its sandbox. Named here so that a machine updated
+# to the engine gets them from the archive.
+bubblewrap ca-certificates glib-networking gstreamer1.0-alsa
+gstreamer1.0-gl gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good libatomic1 libc6 libdrm2 libegl1 libepoxy0
+libexpat1 libfontconfig1 libfreetype6 libgbm1 libgcc-s1 libgcrypt20
+libgles2 libglib2.0-0t64 libgstreamer-gl1.0-0
+libgstreamer-plugins-base1.0-0 libgstreamer1.0-0 libharfbuzz-icu0
+libharfbuzz0b libicu78 libjpeg-turbo8 liblcms2-2 libpng16-16t64
+libseccomp2 libsoup-3.0-0 libsqlite3-0 libstdc++6 libtasn1-6 libwebp7
+libwebpdemux2 libwebpmux3 libxkbcommon0 libxml2-16 libxslt1.1
+shared-mime-info xdg-dbus-proxy zlib1g
 
 # Sound, pictures and video, and a voice for `say`
 alsa-utils mpv ffmpeg imagemagick espeak-ng
