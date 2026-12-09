@@ -294,6 +294,8 @@ struct SwPage {
     WebKitScriptDialog *dialog;
     WebKitOptionMenu *options;
     gboolean fullscreen;
+    /* A box on the page has the keyboard (what the app was told last). */
+    gboolean editing;
 };
 
 static void page_event(SwPage *page, const char *format, ...) G_GNUC_PRINTF(2, 3);
@@ -323,19 +325,34 @@ static void input_tell(SauleInput *self)
     self->said = wanted;
     WPEView *view = wpe_input_method_context_get_view(context);
     SwPage *page = view ? SAULE_VIEW(view)->page : NULL;
-    if (page)
+    if (page) {
+        page->editing = wanted;
         page_event(page, "editing\t%d", wanted ? 1 : 0);
+    }
+}
+
+/* Tell the app a box has the input method, or no longer has it, held
+   back or not: a box a script focused takes a hardware keyboard's text
+   once it is typed into, the on-screen keyboard staying down. */
+static void input_box(SauleInput *self)
+{
+    WPEView *view = wpe_input_method_context_get_view(WPE_INPUT_METHOD_CONTEXT(self));
+    SwPage *page = view ? SAULE_VIEW(view)->page : NULL;
+    if (page)
+        page_event(page, "box\t%d", self->focused ? 1 : 0);
 }
 
 static void input_focus_in(WPEInputMethodContext *context)
 {
     SAULE_INPUT(context)->focused = TRUE;
+    input_box(SAULE_INPUT(context));
     input_tell(SAULE_INPUT(context));
 }
 
 static void input_focus_out(WPEInputMethodContext *context)
 {
     SAULE_INPUT(context)->focused = FALSE;
+    input_box(SAULE_INPUT(context));
     input_tell(SAULE_INPUT(context));
 }
 
@@ -1040,6 +1057,21 @@ void sw_page_free(SwPage *page)
     g_free(page);
 }
 
+/* The box with the keyboard brought into view where it is not: now,
+   and again once the page has been laid out at a new size. */
+static const char SHOW_FOCUSED[] =
+    "(function () {"
+    "  var box = document.activeElement;"
+    "  if (!box || box === document.body) return;"
+    "  var show = function () {"
+    "    var r = box.getBoundingClientRect();"
+    "    if (r.top < 0 || r.bottom > window.innerHeight - 8)"
+    "      box.scrollIntoView({block: 'center', behavior: 'smooth'});"
+    "  };"
+    "  requestAnimationFrame(show);"
+    "  setTimeout(show, 250);"
+    "})();";
+
 void sw_page_resize(SwPage *page, int width, int height, double scale)
 {
     WPEToplevel *toplevel = wpe_view_get_toplevel(page->view);
@@ -1049,6 +1081,11 @@ void sw_page_resize(SwPage *page, int width, int height, double scale)
     wpe_toplevel_get_size(toplevel, &w, &h);
     if (w != width || h != height)
         wpe_toplevel_resize(toplevel, width, height);
+    /* Made shorter while a box has the keyboard: the on-screen keyboard
+       came up under it. The box is brought into what is left, as
+       Safari does, once the page has been laid out at its new size. */
+    if (page->editing && height < h)
+        webkit_web_view_evaluate_javascript(page->web, SHOW_FOCUSED, -1, NULL, NULL, NULL, NULL, NULL);
 }
 
 void sw_page_show(SwPage *page, int visible)
