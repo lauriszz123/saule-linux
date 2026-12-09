@@ -26,6 +26,12 @@ if [ -d "$dotfiles" ]; then
     name=$(basename "$dotfiles")
     mkdir -p "$out/$name"
     tar -C "$dotfiles" --exclude=node_modules -cf - . | tar -C "$out/$name" -xf -
+    # As committed: changes the build machine made to its own copy (an
+    # installer adding a line that names its home) are not a new home's,
+    # and a home's copy that pulls has none of its own to keep.
+    if [ -d "$out/$name/.git" ]; then
+        git -C "$out/$name" checkout -q -- .
+    fi
 
     # The links are not made here but listed, beside OUT, a line each: the
     # archive an update carries them in has files and folders only.
