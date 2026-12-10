@@ -65,6 +65,8 @@ struct _SauleDisplay {
     EGLDisplay egl;
     WPEDRMDevice *drm;
     WPEKeymap *keymap;
+    /* What pages are drawn in (see display_get_preferred_buffer_formats). */
+    WPEBufferFormats *formats;
 };
 
 G_DEFINE_FINAL_TYPE(SauleDisplay, saule_display, WPE_TYPE_DISPLAY)
@@ -220,6 +222,14 @@ static gboolean small_computer(void)
     return (gb > 0.0 && gb < 3.0) || (threads > 0 && threads <= 2);
 }
 
+/* Sixteen threads or more: a processor that decodes VP9 and AV1 itself
+ * without the page noticing. */
+static gboolean big_computer(void)
+{
+    long threads = sysconf(_SC_NPROCESSORS_ONLN);
+    return threads >= 16;
+}
+
 /* Memory in MB. */
 static unsigned memory_mb(void)
 {
@@ -265,11 +275,14 @@ static gboolean paints_on_gpu(void)
     return !(paint && strcmp(paint, "cpu") == 0);
 }
 
-/* What a small computer asks a page's video in (WebKit's
+/* What a page's video is asked in (WebKit's
  * media-content-types-requiring-hardware-support, globs split by
  * colons): VP9 and AV1 only where the chip decodes them, so YouTube and
- * the like send H.264, which the processor decodes for a fraction of
- * what VP9 takes (libvpx kept an Atom N450 busy on its own). */
+ * the like send H.264 elsewhere, which most chips decode and a processor
+ * decodes for a fraction of what VP9 takes (libvpx kept an Atom N450
+ * busy on its own, and four threads of a Skylake i7, whose chip decodes
+ * H.264 but not VP9). Not on a big desktop (see big_computer), whose
+ * processor takes VP9 at sizes H.264 isn't sent in. */
 static const char *codecs_wanted =
     "video/*; codecs=\"vp09*\":video/*; codecs=\"vp9*\":"
     "video/*; codecs=\"av01*\":video/*; codecs=\"av1*\"";
@@ -299,6 +312,53 @@ static WPEDRMDevice *display_get_drm_device(WPEDisplay *display)
     return self->gpu ? self->drm : NULL;
 }
 
+/* The buffers WebKit is to draw pages in: XRGB/ARGB 8888 with only the
+ * layouts the chip both draws in and the app's window can show, which
+ * is one plane apiece. Left to itself WebKit takes any the driver lists,
+ * and on Intel that includes compressed ones (Y_TILED_CCS and the like)
+ * with a second plane of their own, which the window can't take: the
+ * app then drew every page on the processor from its next start on. */
+static WPEBufferFormats *display_get_preferred_buffer_formats(WPEDisplay *display)
+{
+    SauleDisplay *self = SAULE_DISPLAY(display);
+    if (!self->gpu || !self->drm)
+        return NULL;
+    if (self->formats)
+        return self->formats;
+    GError *error = NULL;
+    EGLDisplay egl = display_get_egl_display(display, &error);
+    g_clear_error(&error);
+    WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(self->drm);
+    wpe_buffer_formats_builder_append_group(builder, NULL, WPE_BUFFER_FORMAT_USAGE_RENDERING);
+    static const guint32 fourccs[] = { 0x34325258 /* XR24 */, 0x34325241 /* AR24 */ };
+    gboolean queries = egl && epoxy_has_egl_extension(egl, "EGL_EXT_image_dma_buf_import_modifiers");
+    for (unsigned f = 0; f < G_N_ELEMENTS(fourccs); f++) {
+        gboolean linear = FALSE;
+        EGLint count = 0;
+        if (queries && eglQueryDmaBufModifiersEXT(egl, (EGLint)fourccs[f], 0, NULL, NULL, &count) && count > 0) {
+            EGLuint64KHR *modifiers = g_new0(EGLuint64KHR, count);
+            EGLBoolean *external = g_new0(EGLBoolean, count);
+            if (eglQueryDmaBufModifiersEXT(egl, (EGLint)fourccs[f], count, modifiers, external, &count)) {
+                for (EGLint i = 0; i < count; i++) {
+                    if (external[i])
+                        continue;
+                    if (self->gbm && gbm_device_get_format_modifier_plane_count(self->gbm, fourccs[f], modifiers[i]) != 1)
+                        continue;
+                    wpe_buffer_formats_builder_append_format(builder, fourccs[f], modifiers[i]);
+                    linear = linear || modifiers[i] == 0;
+                }
+            }
+            g_free(modifiers);
+            g_free(external);
+        }
+        /* Linear always, last: what any chip shares. */
+        if (!linear)
+            wpe_buffer_formats_builder_append_format(builder, fourccs[f], 0);
+    }
+    self->formats = wpe_buffer_formats_builder_end(builder);
+    return self->formats;
+}
+
 static WPEKeymap *display_get_keymap(WPEDisplay *display)
 {
     return SAULE_DISPLAY(display)->keymap;
@@ -308,6 +368,7 @@ static void saule_display_finalize(GObject *object)
 {
     SauleDisplay *self = SAULE_DISPLAY(object);
     g_clear_object(&self->keymap);
+    g_clear_object(&self->formats);
     if (self->drm)
         wpe_drm_device_unref(self->drm);
     if (self->gbm)
@@ -326,6 +387,7 @@ static void saule_display_class_init(SauleDisplayClass *klass)
     display->create_view = display_create_view;
     display->get_egl_display = display_get_egl_display;
     display->get_drm_device = display_get_drm_device;
+    display->get_preferred_buffer_formats = display_get_preferred_buffer_formats;
     display->get_keymap = display_get_keymap;
     display->create_input_method_context = display_create_input;
 }
@@ -999,6 +1061,11 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     /* What the page processes start with, read as they start: set before
      * the first. Not where they are set already, to try another. */
     small = small_computer();
+    /* A video decoded on the chip where it can be: VA-API's decoders
+     * before the processor's (an absent one is passed over). */
+    if (gpu_paints)
+        g_setenv("GST_PLUGIN_FEATURE_RANK",
+            "vah264dec:MAX,vah265dec:MAX,vavp8dec:MAX,vavp9dec:MAX,vaav1dec:MAX,vampeg2dec:MAX", FALSE);
     if (small) {
         g_setenv("JSC_useFTLJIT", "false", FALSE);
         /* A video's data kept ahead and behind: WebKit's own is 300 MB,
@@ -1132,7 +1199,7 @@ SwPage *sw_page_new(int width, int height, double scale)
          * with the rest. */
         "enable-2d-canvas-acceleration", gpu_paints,
         "enable-page-cache", !small,
-        "media-content-types-requiring-hardware-support", small ? codecs_wanted : NULL,
+        "media-content-types-requiring-hardware-support", big_computer() ? NULL : codecs_wanted,
         "media-playback-requires-user-gesture", TRUE,
         "javascript-can-open-windows-automatically", FALSE,
         NULL);
