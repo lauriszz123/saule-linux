@@ -36,6 +36,10 @@ class Answer implements WmAppEvents
   fn opened(arguments: table<string>)
   end
 
+  -- Nor drops (`WmSettings.takeDrops`).
+  fn dropped(paths: table<string>, x: float, y: float)
+  end
+
   fn noticeAnswered(notice: integer, action: string, reply: string)
     if notice == self.notice then
       self.heard = true
