@@ -11,15 +11,33 @@
 //! How it stands, in `sound`:
 //!
 //!   card 0|1       whether there is a card with a volume at all
-//!   volume 0..100
+//!   volume 0..100  of the output played through
 //!   muted 0|1
+//!   output  ID  CHOSEN 0|1  NAME  KIND   each output to choose from (tabs
+//!                  between): ID `card:N` or `bt:ADDRESS`, KIND speaker,
+//!                  headphones, usb or bluetooth
 //!
 //! The volume chosen is kept on the data disk (`/data/system/sound`) and
 //! put back when the machine starts: a card wakes up silent, or at
-//! whatever its maker liked.
+//! whatever its maker liked. A Bluetooth device's is kept beside it, one
+//! for each.
+//!
+//! Where the sound goes: programs play into the loopback card (a kernel
+//! patch has it card 7), mixed, and the one forwarding here (`alsaloop`)
+//! sends what comes out of it to the output chosen: the card, or a
+//! Bluetooth speaker or headphones through BlueALSA. Another output
+//! chosen is the forwarding started again to it, so a program already
+//! playing (a video in Web) goes on there, as it does on an iPad; a
+//! program's own sound library is read once, as it starts, and could
+//! not be told. Without the loopback card, programs play to the card
+//! chosen, as they start.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +46,21 @@ use crate::routes::{self, Routes, Setting};
 
 /// Where the volume is kept across restarts.
 const KEPT: &str = "/data/system/sound";
+
+/// What sends the loopback card's sound on (alsa-utils), and BlueALSA's
+/// client, which turns a Bluetooth device's volume.
+const FORWARD: &str = "/usr/bin/alsaloop";
+const AUDIO_CLIENT: &str = "/usr/bin/bluealsa-cli";
+
+/// How far behind the forwarding plays, in microseconds: to a card, as
+/// little as a slow processor busy decoding a video keeps up with without
+/// crackling; to a Bluetooth device, which is late by more than that on
+/// its own, a fifth of a second.
+const CARD_LATENCY: &str = "100000";
+const SPEAKER_LATENCY: &str = "200000";
+
+/// What a Bluetooth device plays at the first time.
+const FIRST_SPEAKER_VOLUME: u8 = 50;
 
 /// The volume a machine that has never been told plays at.
 const FIRST_VOLUME: u8 = 60;
@@ -241,10 +274,20 @@ impl Mixer {
         }
 
         let chosen = routes.as_ref().and_then(|routes| routes.volume.as_deref());
-        let (volume, switch) = chosen.into_iter().chain(VOLUMES).find_map(|dial| {
-            let volume = find(format!("{dial} Playback Volume"))?;
-            Some((volume, find(format!("{dial} Playback Switch"))))
-        })?;
+        // The dials known, else the first that turns playing up and down
+        // at all: USB headsets and sound cards name theirs as they like
+        // (`Headset`, `Audio Output Volume Control`, the maker's name).
+        let (volume, switch) = chosen
+            .into_iter()
+            .chain(VOLUMES)
+            .map(str::to_string)
+            .chain(elems.iter().filter(|id| id.iface == IFACE_MIXER).filter_map(|id| {
+                name_of(id).strip_suffix(" Playback Volume").map(str::to_string)
+            }))
+            .find_map(|dial| {
+                let volume = find(format!("{dial} Playback Volume"))?;
+                Some((volume, find(format!("{dial} Playback Switch"))))
+            })?;
 
         // Everything behind the volume: up and on. Not on a card whose
         // settings say how each is set (`routes`): turned all the way up,
@@ -640,6 +683,7 @@ fn raw_of(percent: u8, min: i64, max: i64) -> i64 {
 
 struct Stands {
     mixer: Option<Mixer>,
+    /// The card's volume, and whether it is off.
     volume: u8,
     muted: bool,
     /// The card chosen to play through, or `None` for the first there is.
@@ -649,6 +693,30 @@ struct Stands {
     /// The kernel's list of cards as last read: the outputs are worked
     /// out again when it changes.
     cards: String,
+    /// The Bluetooth devices connected that play sound (`bluetooth.rs`),
+    /// and the one chosen, if it is played to rather than the card.
+    speakers: Vec<Speaker>,
+    speaker: Option<String>,
+    /// Each Bluetooth device's volume, by address, and whether it is off.
+    speaker_volumes: HashMap<String, (u8, bool)>,
+    /// The forwarding from the loopback card, and where it plays to.
+    forward: Option<(Target, Child)>,
+}
+
+/// A Bluetooth device that plays sound: its address, name and BlueALSA's
+/// PCM for it (`/org/bluealsa/hci0/dev_…/a2dpsrc/sink`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Speaker {
+    pub address: String,
+    pub name: String,
+    pub pcm: String,
+}
+
+/// Where the loopback card's sound is sent.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Target {
+    Card(u32),
+    Speaker(String),
 }
 
 #[derive(Clone)]
@@ -659,9 +727,6 @@ pub struct Sound(Arc<Mutex<Stands>>);
 pub fn start() -> Sound {
     let (volume, muted) = kept().unwrap_or((FIRST_VOLUME, false));
     let chosen = kept_card();
-    if let Some(card) = chosen {
-        tell_library(card);
-    }
     let sound = Sound(Arc::new(Mutex::new(Stands {
         mixer: None,
         volume,
@@ -669,7 +734,14 @@ pub fn start() -> Sound {
         chosen,
         outputs: Vec::new(),
         cards: String::new(),
+        speakers: Vec::new(),
+        speaker: None,
+        speaker_volumes: kept_speakers(),
+        forward: None,
     })));
+    if let Ok(mut stands) = sound.0.lock() {
+        route(&mut stands);
+    }
 
     let watching = sound.clone();
     std::thread::spawn(move || loop {
@@ -680,11 +752,38 @@ pub fn start() -> Sound {
 }
 
 impl Sound {
-    /// `volume N`, `mute 0|1`, `input N`, `input-mute 0|1` or `output N`.
+    /// `volume N`, `mute 0|1`, `input N`, `input-mute 0|1` or `output ID`
+    /// (`card:N`, `bt:ADDRESS`, or a card's bare number).
     pub fn ask(&self, word: &str, rest: &str) {
         let Ok(mut stands) = self.0.lock() else {
             return;
         };
+        if word == "output" {
+            choose(&mut stands, rest.trim());
+            return;
+        }
+        // Played to a Bluetooth device: the volume is its own.
+        if let Some(address) = stands.speaker.clone() {
+            let level = rest.trim().parse::<u8>();
+            let (mut volume, mut muted) = speaker_volume(&stands, &address);
+            match (word, level) {
+                ("volume", Ok(level)) => {
+                    volume = level.min(100);
+                    if volume > 0 {
+                        muted = false;
+                    }
+                }
+                ("mute", Ok(level)) => muted = level != 0,
+                _ => volume = u8::MAX,
+            }
+            if volume != u8::MAX {
+                stands.speaker_volumes.insert(address.clone(), (volume, muted));
+                apply_speaker(&stands, &address);
+                keep(&stands);
+                say(&stands);
+                return;
+            }
+        }
         match (word, rest.trim().parse::<u8>()) {
             ("input", Ok(level)) => {
                 if let Some(mixer) = &stands.mixer {
@@ -703,17 +802,6 @@ impl Sound {
                 say(&stands);
                 return;
             }
-            // Play through another card: the dial is that card's from
-            // now, set as the volume was.
-            ("output", Ok(card)) => {
-                let card = u32::from(card);
-                if !stands.outputs.iter().any(|(index, _)| *index == card) {
-                    return;
-                }
-                stands.chosen = Some(card);
-                stands.mixer = Mixer::open(stands.chosen);
-                tell_library(card);
-            }
             ("volume", Ok(volume)) => {
                 stands.volume = volume.min(100);
                 // Turning it up is wanting to hear it.
@@ -729,17 +817,57 @@ impl Sound {
         say(&stands);
     }
 
+    /// The Bluetooth devices connected that play sound, as `bluetooth.rs`
+    /// sees them. One newly connected is played to, as an iPad does; the
+    /// one played to gone, the card is again.
+    pub fn speakers(&self, now: Vec<Speaker>) {
+        let Ok(mut stands) = self.0.lock() else {
+            return;
+        };
+        if stands.speakers == now {
+            return;
+        }
+        let new = now
+            .iter()
+            .find(|speaker| !stands.speakers.iter().any(|was| was.address == speaker.address))
+            .map(|speaker| speaker.address.clone());
+        stands.speakers = now;
+        if new.is_some() {
+            stands.speaker = new;
+        } else if let Some(address) = &stands.speaker {
+            if !stands.speakers.iter().any(|speaker| &speaker.address == address) {
+                stands.speaker = None;
+            }
+        }
+        route(&mut stands);
+        if let Some(address) = stands.speaker.clone() {
+            apply_speaker(&stands, &address);
+        }
+        say(&stands);
+    }
+
     /// Find a card if there is none yet, and take in what the card says
     /// now.
     fn look(&self) {
         let Ok(mut stands) = self.0.lock() else {
             return;
         };
+        // The forwarding ended (the device went, the card did): started
+        // again, to where the sound goes now.
+        route(&mut stands);
         // A card plugged in or pulled out: the outputs are listed anew,
         // and one that has gone is let go of.
         let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
         if cards != stands.cards {
+            let had: Vec<u32> = stands.outputs.iter().map(|(index, _)| *index).collect();
             stands.outputs = outputs(&cards);
+            // A USB headset or sound card plugged in plays from then, as
+            // on a Mac (not one there as the system starts).
+            let plugged = stands
+                .outputs
+                .iter()
+                .map(|(index, _)| *index)
+                .find(|index| !had.contains(index) && Path::new(&format!("/proc/asound/card{index}/usbid")).exists());
             let gone = stands.mixer.as_ref().is_some_and(|mixer| {
                 !stands
                     .outputs
@@ -749,7 +877,11 @@ impl Sound {
             if gone {
                 stands.mixer = None;
             }
+            let first = stands.cards.is_empty();
             stands.cards = cards;
+            if let (false, Some(card)) = (first, plugged) {
+                choose(&mut stands, &format!("card:{card}"));
+            }
         }
         if stands.mixer.is_none() {
             stands.mixer = Mixer::open(stands.chosen);
@@ -789,26 +921,186 @@ fn apply(stands: &Stands) {
 }
 
 fn say(stands: &Stands) {
-    let mut lines = lines(stands.mixer.is_some(), stands.volume, stands.muted);
+    let (volume, muted) = match &stands.speaker {
+        Some(address) => speaker_volume(stands, address),
+        None => (stands.volume, stands.muted),
+    };
+    let mut lines = lines(stands.mixer.is_some() || stands.speaker.is_some(), volume, muted);
     let mixer = stands.mixer.as_ref();
-    lines.extend(more_lines(
-        mixer.and_then(Mixer::input),
-        mixer.and_then(Mixer::headphones),
-        &stands.outputs,
-        mixer.map(|mixer| mixer.index),
-    ));
+    let headphones = mixer.and_then(Mixer::headphones);
+    lines.extend(more_lines(mixer.and_then(Mixer::input), headphones));
+    let playing = match &stands.speaker {
+        Some(_) => None,
+        None => mixer.map(|mixer| mixer.index),
+    };
+    for (index, name) in &stands.outputs {
+        let (name, kind) = card_output(*index, name, playing == Some(*index) && headphones == Some(true));
+        let chosen = u8::from(playing == Some(*index));
+        lines.push(format!("output\tcard:{index}\t{chosen}\t{name}\t{kind}"));
+    }
+    for speaker in &stands.speakers {
+        let chosen = u8::from(stands.speaker.as_deref() == Some(&speaker.address));
+        lines.push(format!("output\tbt:{}\t{chosen}\t{}\tbluetooth", speaker.address, speaker.name));
+    }
     files::say("sound", &lines);
 }
 
-/// What follows the volume: the microphone, the headphones' socket, and
-/// each card that can be played through (tabs between: number, whether
-/// it is the one in use, name).
-fn more_lines(
-    input: Option<(u8, bool)>,
-    headphones: Option<bool>,
-    outputs: &[(u32, String)],
-    playing: Option<u32>,
-) -> Vec<String> {
+/// What a card is called among the outputs, and what kind it is: one
+/// plugged in by USB by its own name, the machine's own as its speakers,
+/// or its headphones while they are plugged in.
+fn card_output(index: u32, name: &str, headphones: bool) -> (String, &'static str) {
+    if Path::new(&format!("/proc/asound/card{index}/usbid")).exists() {
+        (name.to_string(), "usb")
+    } else if headphones {
+        ("Headphones".to_string(), "headphones")
+    } else {
+        ("Speakers".to_string(), "speaker")
+    }
+}
+
+/// `output ID`: play to that output from now on.
+fn choose(stands: &mut Stands, id: &str) {
+    if let Some(address) = id.strip_prefix("bt:") {
+        if !stands.speakers.iter().any(|speaker| speaker.address == address) {
+            return;
+        }
+        stands.speaker = Some(address.to_string());
+        route(stands);
+        apply_speaker(stands, address);
+    } else {
+        let Ok(card) = id.strip_prefix("card:").unwrap_or(id).parse::<u32>() else {
+            return;
+        };
+        if !stands.outputs.iter().any(|(index, _)| *index == card) {
+            return;
+        }
+        // The dial is that card's from now, set as the volume was.
+        stands.speaker = None;
+        stands.chosen = Some(card);
+        stands.mixer = Mixer::open(stands.chosen);
+        apply(stands);
+        route(stands);
+    }
+    keep(stands);
+    say(stands);
+}
+
+/// A Bluetooth device's volume and whether it is off, as last set.
+fn speaker_volume(stands: &Stands, address: &str) -> (u8, bool) {
+    stands
+        .speaker_volumes
+        .get(address)
+        .copied()
+        .unwrap_or((FIRST_SPEAKER_VOLUME, false))
+}
+
+/// Turn the Bluetooth device `address` to its volume, through BlueALSA
+/// (to the device itself where it takes a volume, else in BlueALSA):
+/// its 0 to 127. Not waited for.
+fn apply_speaker(stands: &Stands, address: &str) {
+    let Some(speaker) = stands.speakers.iter().find(|speaker| speaker.address == address) else {
+        return;
+    };
+    if !Path::new(AUDIO_CLIENT).exists() {
+        return;
+    }
+    let (volume, muted) = speaker_volume(stands, address);
+    let level = (u32::from(volume) * 127 + 50) / 100;
+    let pcm = speaker.pcm.clone();
+    std::thread::spawn(move || {
+        let run = |args: &[&str]| {
+            let _ = Command::new(AUDIO_CLIENT)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        };
+        run(&["volume", &pcm, &level.to_string()]);
+        run(&["mute", &pcm, if muted { "y" } else { "n" }]);
+    });
+}
+
+/// Whether the loopback card is there, to play into.
+fn has_loopback(cards: &str) -> bool {
+    card_names(cards)
+        .iter()
+        .any(|(index, name)| *index == LOOPBACK_CARD && name.starts_with("Loopback"))
+}
+
+/// Send the sound where it goes now: the Bluetooth device chosen, else
+/// the card. The forwarding is left alone while it runs to there, and
+/// started (again) otherwise; the sound library told of it.
+fn route(stands: &mut Stands) {
+    let cards = fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+    let card = stands
+        .mixer
+        .as_ref()
+        .map(|mixer| mixer.index)
+        .or(stands.chosen)
+        .unwrap_or(0);
+    if !has_loopback(&cards) || !Path::new(FORWARD).exists() {
+        // As before the loopback: each program to the card, as it starts.
+        if let Some((_, mut child)) = stands.forward.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        write_library(&library_text(card));
+        return;
+    }
+    let target = match &stands.speaker {
+        Some(address) => Target::Speaker(address.clone()),
+        None => Target::Card(card),
+    };
+    if let Some((now, child)) = &mut stands.forward {
+        if *now == target && matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        stands.forward = None;
+    }
+    let (to, latency, speaker) = match &target {
+        Target::Card(_) => ("saule_card", CARD_LATENCY, None),
+        Target::Speaker(address) => ("saule_speaker", SPEAKER_LATENCY, Some(address.as_str())),
+    };
+    write_library(&routed_text(card, speaker));
+    let log = || {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crate::bluetooth::LOG)
+            .map_or_else(|_| Stdio::null(), Stdio::from)
+    };
+    let mut command = Command::new(FORWARD);
+    command
+        .args(["-C", LOOPBACK_OUT, "-P", to])
+        .args(["-f", "S16_LE", "-c", "2", "-r", "48000"])
+        // Kept in step with the card's clock by the loopback's own rate
+        // shift, which costs nothing (alsaloop's "auto" finds it).
+        .args(["-t", latency, "-S", "5"])
+        .stdin(Stdio::null())
+        .stdout(log())
+        .stderr(log());
+    // Ahead of a page decoding a video, which would otherwise be heard
+    // as the sound breaking up.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, -15);
+            Ok(())
+        });
+    }
+    match command.spawn() {
+        Ok(child) => stands.forward = Some((target, child)),
+        Err(error) => {
+            eprintln!("saule-system: alsaloop did not start: {error}");
+            write_library(&library_text(card));
+        }
+    }
+}
+
+/// What follows the volume: the microphone and the headphones' socket.
+fn more_lines(input: Option<(u8, bool)>, headphones: Option<bool>) -> Vec<String> {
     let mut lines = vec![format!("input {}", u8::from(input.is_some()))];
     if let Some((level, muted)) = input {
         lines.push(format!("input-volume {level}"));
@@ -818,10 +1110,6 @@ fn more_lines(
         Some(plugged) => format!("headphones {}", u8::from(plugged)),
         None => "headphones none".to_string(),
     });
-    for (index, name) in outputs {
-        let chosen = u8::from(playing == Some(*index));
-        lines.push(format!("output\t{index}\t{chosen}\t{name}"));
-    }
     lines
 }
 
@@ -830,7 +1118,7 @@ fn more_lines(
 fn outputs(cards: &str) -> Vec<(u32, String)> {
     card_names(cards)
         .into_iter()
-        .filter(|(index, _)| Mixer::of(*index).is_some())
+        .filter(|(index, _)| *index != LOOPBACK_CARD && Mixer::of(*index).is_some())
         .collect()
 }
 
@@ -873,11 +1161,96 @@ fn card_kinds(cards: &str) -> Vec<(u32, String)> {
     kinds
 }
 
-/// Have the sound library play through `card` by default.
-fn tell_library(card: u32) {
-    if let Err(error) = fs::write(LIBRARY, library_text(card)) {
+fn write_library(text: &str) {
+    if fs::read_to_string(LIBRARY).is_ok_and(|was| was == text) {
+        return;
+    }
+    if let Err(error) = fs::write(LIBRARY, text) {
         eprintln!("saule-system: could not choose the sound card: {error}");
     }
+}
+
+/// The loopback card (scripts/patches: number 7): what is played into its
+/// first device comes out of its second.
+const LOOPBACK_CARD: u32 = 7;
+pub const LOOPBACK_IN: &str = "hw:7,0,0";
+pub const LOOPBACK_OUT: &str = "hw:7,1,0";
+
+/// What the sound library is told with the loopback card there: programs
+/// play, mixed, into it, as they would into `card` (`library_text`);
+/// recording is still from `card`. And where the forwarding plays to:
+/// `saule_card`, the card itself, and `saule_speaker`, the Bluetooth
+/// device `speaker` through BlueALSA, on the Bluetooth bus that root
+/// alone may use, so no program needs to reach it.
+fn routed_text(card: u32, speaker: Option<&str>) -> String {
+    let mut text = format!(
+        "defaults.pcm.card {card}
+defaults.ctl.card {card}
+
+pcm.!default {{
+    type asym
+    playback.pcm \"saule_out\"
+    capture.pcm {{
+        type plug
+        slave.pcm \"hw:{card},0\"
+    }}
+}}
+
+pcm.saule_out {{
+    type plug
+    slave.pcm \"saule_mix\"
+}}
+
+pcm.saule_mix {{
+    type dmix
+    ipc_key 5318
+    ipc_key_add_uid false
+    ipc_perm 0666
+    slave {{
+        pcm \"{LOOPBACK_IN}\"
+        rate 48000
+        format S16_LE
+        channels 2
+        period_size 1024
+        buffer_size 8192
+    }}
+    bindings {{
+        0 0
+        1 1
+    }}
+}}
+
+pcm.saule_card {{
+    type plug
+    slave.pcm \"hw:{card},0\"
+}}
+
+ctl.!default {{
+    type hw
+    card {card}
+}}
+"
+    );
+    if let Some(speaker) = speaker {
+        text.push_str(&format!(
+            "
+pcm.saule_speaker {{
+    type plug
+    slave.pcm {{
+        type bluealsa
+        device \"{speaker}\"
+        profile \"a2dp\"
+        codec \"unchanged\"
+        volume \"unchanged\"
+        softvol \"unchanged\"
+        delay 0
+        service \"org.bluealsa\"
+    }}
+}}
+"
+        ));
+    }
+    text
 }
 
 /// What the sound library is told of `card`: every program that plays
@@ -957,6 +1330,9 @@ fn keep(stands: &Stands) {
         if let Some(card) = stands.chosen {
             text.push_str(&format!("card {card}\n"));
         }
+        for (address, (volume, muted)) in &stands.speaker_volumes {
+            text.push_str(&format!("speaker {address} {volume} {}\n", u8::from(*muted)));
+        }
         let _ = fs::write(KEPT, text);
     }
 }
@@ -967,6 +1343,20 @@ fn kept_card() -> Option<u32> {
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("card ")?.trim().parse().ok())
+}
+
+/// Each Bluetooth device's volume, as kept: `speaker ADDRESS VOLUME MUTED`.
+fn kept_speakers() -> HashMap<String, (u8, bool)> {
+    let text = fs::read_to_string(KEPT).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("speaker ")?.split_whitespace();
+            let address = words.next()?.to_string();
+            let volume = words.next()?.parse::<u8>().ok()?.min(100);
+            let muted = words.next().is_some_and(|word| word == "1");
+            Some((address, (volume, muted)))
+        })
+        .collect()
 }
 
 fn kept() -> Option<(u8, bool)> {
@@ -1015,26 +1405,33 @@ mod tests {
     }
 
     #[test]
-    fn the_microphone_the_socket_and_the_cards_follow_the_volume() {
-        let outputs = vec![
-            (0, "HDA Intel PCH".to_string()),
-            (2, "USB Audio".to_string()),
-        ];
+    fn the_microphone_and_the_socket_follow_the_volume() {
         assert_eq!(
-            more_lines(Some((70, true)), Some(false), &outputs, Some(2)),
-            [
-                "input 1",
-                "input-volume 70",
-                "input-muted 1",
-                "headphones 0",
-                "output\t0\t0\tHDA Intel PCH",
-                "output\t2\t1\tUSB Audio",
-            ]
+            more_lines(Some((70, true)), Some(false)),
+            ["input 1", "input-volume 70", "input-muted 1", "headphones 0"]
         );
-        assert_eq!(
-            more_lines(None, None, &[], None),
-            ["input 0", "headphones none"]
-        );
+        assert_eq!(more_lines(None, None), ["input 0", "headphones none"]);
+    }
+
+    #[test]
+    fn the_loopback_card_is_found_by_its_number_and_name() {
+        let cards = " 0 [Intel          ]: HDA-Intel - HDA Intel\n\
+                     \x20                     HDA Intel at 0xfebf0000 irq 32\n\
+                     \x207 [Loopback       ]: Loopback - Loopback\n\
+                     \x20                     Loopback 1\n";
+        assert!(super::has_loopback(cards));
+        assert!(!super::has_loopback(" 0 [Intel          ]: HDA-Intel - HDA Intel\n"));
+    }
+
+    #[test]
+    fn programs_play_into_the_loopback_and_the_forwarding_out_of_it() {
+        let text = super::routed_text(0, None);
+        assert!(text.contains("pcm \"hw:7,0,0\""));
+        assert!(text.contains("pcm.saule_card"));
+        assert!(text.contains("slave.pcm \"hw:0,0\""));
+        assert!(!text.contains("saule_speaker"));
+        let text = super::routed_text(0, Some("84:26:7A:2B:E7:FD"));
+        assert!(text.contains("device \"84:26:7A:2B:E7:FD\""));
     }
 
     #[test]

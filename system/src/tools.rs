@@ -318,7 +318,7 @@ fn install(names: &[String]) -> bool {
 /// when nobody else is reading or writing, and ended first when memory
 /// runs out. Set in the child before it starts, so that what it starts
 /// (dpkg's scripts, a decompressor) is too.
-fn background(program: &str) -> Command {
+pub fn background(program: &str) -> Command {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
     // SAFETY: only async-signal-safe calls between fork and exec, on a

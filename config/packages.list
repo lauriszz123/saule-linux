@@ -63,3 +63,9 @@ shared-mime-info xdg-dbus-proxy zlib1g
 
 # Sound, pictures and video, and a voice for `say`
 alsa-utils mpv ffmpeg imagemagick espeak-ng
+# Sound to a Bluetooth speaker or headphones: BlueALSA, and its plugin for
+# the sound library (saule-system's bluetooth.rs)
+bluez-alsa-utils libasound2-plugin-bluez
+# Apps downloaded as AppImages, unpacked to run without FUSE (saule-system's
+# apps.rs)
+squashfs-tools

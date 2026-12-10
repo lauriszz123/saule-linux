@@ -1,0 +1,26 @@
+Give the loopback sound card the number 7, and two streams, not eight.
+
+Saule Linux plays to a Bluetooth speaker through the loopback card: apps
+play into one end, as they would into any card, and saule-system sends
+what comes out of the other to the speaker (system/src/bluetooth.rs).
+Built into the kernel, the card is made as the kernel starts, before the
+machine's own (a tablet's audio DSP comes up later): it would take card
+0, which programs play through when nothing says otherwise. Number 7 is
+out of the way of every real card. One stream is all that is used, the
+second is spare: eight only take memory.
+
+--- a/sound/drivers/aloop.c	2026-12-09 20:01:10.915200489 +0200
++++ b/sound/drivers/aloop.c	2026-12-09 20:01:10.938396109 +0200
+@@ -37,10 +37,10 @@
+ 
+ #define MAX_PCM_SUBSTREAMS	8
+ 
+-static int index[SNDRV_CARDS] = SNDRV_DEFAULT_IDX;	/* Index 0-MAX */
++static int index[SNDRV_CARDS] = {[0] = 7, [1 ... (SNDRV_CARDS - 1)] = -1};	/* Index 0-MAX */
+ static char *id[SNDRV_CARDS] = SNDRV_DEFAULT_STR;	/* ID for this card */
+ static bool enable[SNDRV_CARDS] = {1, [1 ... (SNDRV_CARDS - 1)] = 0};
+-static int pcm_substreams[SNDRV_CARDS] = {[0 ... (SNDRV_CARDS - 1)] = 8};
++static int pcm_substreams[SNDRV_CARDS] = {[0 ... (SNDRV_CARDS - 1)] = 2};
+ static int pcm_notify[SNDRV_CARDS];
+ static char *timer_source[SNDRV_CARDS];
+ 

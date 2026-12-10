@@ -279,6 +279,39 @@ fn start(data: String, cache: String, downloads: String, render_node: String) ->
     ok
 }
 
+/// A function of the engine's that one from before it does not have:
+/// found the first time it is asked for, or none.
+fn optional(name: &'static std::ffi::CStr) -> Option<*mut c_void> {
+    static FOUND: std::sync::Mutex<Vec<(&'static std::ffi::CStr, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut found = FOUND.lock().ok()?;
+    if let Some((_, at)) = found.iter().find(|(n, _)| *n == name) {
+        return if *at == 0 { None } else { Some(*at as *mut c_void) };
+    }
+    let path = std::env::var("SAULE_WEB_ENGINE").unwrap_or_else(|_| ENGINE.to_string());
+    let library = c_text(&path);
+    // SAFETY: the engine is already open (`load`); this only finds it
+    // again, and the symbol if it has it.
+    let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NOLOAD) };
+    let at = if handle.is_null() { std::ptr::null_mut() } else { unsafe { libc::dlsym(handle, name.as_ptr()) } };
+    found.push((name, at as usize));
+    if at.is_null() { None } else { Some(at) }
+}
+
+/// Pages told the system's look is dark, or light (CSS's
+/// `prefers-color-scheme`). An engine from before this has no such
+/// function, and its pages stay light.
+#[saule_export(class = "Web")]
+fn set_dark(dark: bool) {
+    if !started() {
+        return;
+    }
+    if let Some(at) = optional(c"sw_set_dark") {
+        // SAFETY: the engine's `void sw_set_dark(int)`, with it running.
+        let set = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int)>(at) };
+        unsafe { set(dark as c_int) };
+    }
+}
+
 /// Why `start` failed: the engine is not installed, or did not start;
 /// "" when it did not fail.
 #[saule_export(class = "Web")]
@@ -608,5 +641,39 @@ impl WebPage {
 
     pub fn set_zoom(&self, level: f64) {
         unsafe { sw_page_zoom(self.page, level.clamp(0.3, 5.0)) };
+    }
+
+    /// A pinch: the page scaled by `by` about `x`, `y` (the view's
+    /// pixels) as a picture is, not laid out again. False where the
+    /// engine cannot (one from before this): `set_zoom` instead.
+    pub fn magnify(&self, by: f64, x: f64, y: f64) -> bool {
+        if self.page.is_null() {
+            return false;
+        }
+        match optional(c"sw_page_magnify") {
+            Some(at) => {
+                // SAFETY: the engine's `sw_page_magnify`, on a live page.
+                let magnify = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut SwPage, f64, f64, f64)>(at) };
+                unsafe { magnify(self.page, by, x, y) };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How far the page is pinched in: 1 at its own size.
+    #[saule(getter)]
+    pub fn magnification(&self) -> f64 {
+        if self.page.is_null() {
+            return 1.0;
+        }
+        match optional(c"sw_page_magnification") {
+            Some(at) => {
+                // SAFETY: the engine's `sw_page_magnification`, on a live page.
+                let read = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut SwPage) -> f64>(at) };
+                unsafe { read(self.page) }
+            }
+            None => 1.0,
+        }
     }
 }

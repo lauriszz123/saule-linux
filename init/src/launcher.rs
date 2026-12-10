@@ -556,6 +556,15 @@ fn act(request: &str) {
                 && id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            // A bridge that had stopped (it kept ending, as when memory ran
+            // out and it was killed) is started again for an app asked for:
+            // the app is what the person wants now.
+            let (running, wanted) = with(|state| (state.bridge.pid.is_some(), state.bridge.wanted)).unwrap_or((false, false));
+            if plain && !running && wanted {
+                log::info("Linux apps: the bridge started again for an app asked for");
+                with(|state| state.bridge.quick_fails = 0);
+                start_bridge();
+            }
             let running = with(|state| state.bridge.pid.is_some()) == Some(true);
             if !plain || !running {
                 log::warn("Linux apps: an app asked for while the bridge is not running, or by no plain name");

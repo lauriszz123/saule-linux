@@ -111,6 +111,11 @@ static WebKitNetworkSession *the_session;
 static WebKitWebContext *the_context;
 static char *downloads_dir;
 
+/* A small computer (see small_computer): pages kept leaner there. */
+static gboolean small;
+/* Whether pages are painted on the graphics chip (see paints_on_gpu). */
+static gboolean gpu_paints;
+
 static gboolean display_connect(WPEDisplay *display, GError **error)
 {
     (void)display;
@@ -200,6 +205,75 @@ static gpointer display_get_egl_display(WPEDisplay *display, GError **error)
 /* The primary node (/dev/dri/cardN) of the chip `render_node` belongs to,
  * which WPE's DRM device must have: sysfs lists both under the chip's
  * device. The render node itself where there is none to be found. */
+/* A computer with less than 3 GB of memory, or two threads or fewer (a
+ * netbook's Atom, a Bay Trail tablet): on one, a page's video is asked
+ * for in H.264 (see codecs_wanted), its back-and-forward pages are not
+ * kept, WebKit gives memory back sooner, and JavaScript is not compiled
+ * by its slowest, hungriest compiler (FTL), which on an Atom took a
+ * thread of its own for seconds at a time. */
+static gboolean small_computer(void)
+{
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    long threads = sysconf(_SC_NPROCESSORS_ONLN);
+    double gb = pages > 0 && page_size > 0 ? (double)pages * (double)page_size / (1024.0 * 1024.0 * 1024.0) : 0.0;
+    return (gb > 0.0 && gb < 3.0) || (threads > 0 && threads <= 2);
+}
+
+/* Memory in MB. */
+static unsigned memory_mb(void)
+{
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages <= 0 || page_size <= 0)
+        return 0;
+    return (unsigned)((double)pages * (double)page_size / (1024.0 * 1024.0));
+}
+
+/* Whether pages are painted on the graphics chip as well as put
+ * together on it: not where the app says the chip can't
+ * (SAULE_WEB_PAINT=cpu, for one with only OpenGL ES 2, as the HP Mini's
+ * Pineview: four texture lookups a shader). WebKit paints with Skia,
+ * whose shaders such a chip fails to compile, every frame. */
+/* What every page is given before its own scripts run, one for all the
+ * pages. On a tablet (SAULE_WEB_TOUCH, see sw_start) a page is told of
+ * five touch points, as an iPad's Safari tells it: WebKit says none on
+ * anything but an iPhone or iPad, and a page that looks there took the
+ * tablet for a computer with a mouse in one place and for a touchscreen
+ * in another (Vimm's Lair's emulator, EmulatorJS, failed to start a game
+ * on a menu button it never made). */
+static WebKitUserContentManager *page_content(void)
+{
+    static WebKitUserContentManager *content;
+    if (content)
+        return content;
+    content = webkit_user_content_manager_new();
+    if (g_strcmp0(g_getenv("SAULE_WEB_TOUCH"), "1") == 0) {
+        WebKitUserScript *script = webkit_user_script_new(
+            "Object.defineProperty(Navigator.prototype, 'maxTouchPoints',"
+            " {get: function () { return 5; }, configurable: true});",
+            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+        webkit_user_content_manager_add_script(content, script);
+        webkit_user_script_unref(script);
+    }
+    return content;
+}
+
+static gboolean paints_on_gpu(void)
+{
+    const char *paint = g_getenv("SAULE_WEB_PAINT");
+    return !(paint && strcmp(paint, "cpu") == 0);
+}
+
+/* What a small computer asks a page's video in (WebKit's
+ * media-content-types-requiring-hardware-support, globs split by
+ * colons): VP9 and AV1 only where the chip decodes them, so YouTube and
+ * the like send H.264, which the processor decodes for a fraction of
+ * what VP9 takes (libvpx kept an Atom N450 busy on its own). */
+static const char *codecs_wanted =
+    "video/*; codecs=\"vp09*\":video/*; codecs=\"vp9*\":"
+    "video/*; codecs=\"av01*\":video/*; codecs=\"av1*\"";
+
 static char *primary_node_of(const char *render_node)
 {
     const char *name = strrchr(render_node, '/');
@@ -276,6 +350,21 @@ struct SwPage {
     WPEBuffer *pending;
     WPEBuffer *shown;
     unsigned frame;
+
+    /* On a small computer, when WebKit was last told a frame was shown,
+     * when the page was last touched (or scrolled, or typed in), and the
+     * wait before telling it of the next (see sw_page_presented). In
+     * microseconds of g_get_monotonic_time. */
+    gint64 told_at;
+    gint64 touched_at;
+    guint pace;
+    /* When a pinch last moved: a step after a while is a new pinch's. */
+    gint64 pinched_at;
+
+    /* The page's own scale before it was first pinched (its fit on the
+     * screen): a pinch does not take it smaller than that. 0 until then;
+     * a new page starts again. */
+    double rest_scale;
 
     /* Shared memory: the frames' pixels, copied. */
     int memory_fd;
@@ -642,6 +731,8 @@ static void load_changed(WebKitWebView *web, WebKitLoadEvent event, gpointer dat
     (void)web;
     SwPage *page = data;
     page->version++;
+    if (event == WEBKIT_LOAD_COMMITTED)
+        page->rest_scale = 0;
     if (event == WEBKIT_LOAD_FINISHED)
         page_event(page, "loaded");
 }
@@ -895,8 +986,25 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     if (the_display)
         return 1;
     gboolean gpu = render_node && *render_node;
-    if (!gpu)
+    gpu_paints = gpu && paints_on_gpu();
+    if (!gpu_paints) {
         g_setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", TRUE);
+        /* A video's frames too: GStreamer's GL sink hands them to Skia
+         * on the chip, whose colour conversion an ES 2 chip can't
+         * compile (the HP Mini's GMA 3150 showed a white video and green
+         * buttons). In memory, they are converted and painted with the
+         * rest of the page. */
+        g_setenv("WEBKIT_GST_DISABLE_GL_SINK", "1", TRUE);
+    }
+    /* What the page processes start with, read as they start: set before
+     * the first. Not where they are set already, to try another. */
+    small = small_computer();
+    if (small) {
+        g_setenv("JSC_useFTLJIT", "false", FALSE);
+        /* A video's data kept ahead and behind: WebKit's own is 300 MB,
+         * as much as such a computer has free. */
+        g_setenv("MSE_MAX_BUFFER_SIZE", "video:40M,audio:6M,text:1M", FALSE);
+    }
     SauleDisplay *display = g_object_new(SAULE_TYPE_DISPLAY, NULL);
     display->gpu = gpu;
     display->render_node = g_strdup(render_node ? render_node : "");
@@ -913,8 +1021,17 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
         return 0;
     }
     wpe_display_set_primary(WPE_DISPLAY(display));
-    wpe_display_set_available_input_devices(WPE_DISPLAY(display),
-        WPE_AVAILABLE_INPUT_DEVICE_TOUCHSCREEN | WPE_AVAILABLE_INPUT_DEVICE_KEYBOARD | WPE_AVAILABLE_INPUT_DEVICE_MOUSE);
+    /* What a page is told it is used with (CSS's `pointer` and `hover`):
+     * WebKit takes a mouse, where there is one, for the pointer that
+     * matters. On a tablet that was a page's mouse ways for a finger:
+     * YouTube paused at a tap on the video, where a finger has its
+     * controls shown, and a double tap at either side stopped it rather
+     * than going back or on 10 seconds. There, a touchscreen only, as an
+     * iPad's Safari says (SAULE_WEB_TOUCH, from the app). */
+    const char *touch = g_getenv("SAULE_WEB_TOUCH");
+    WPEAvailableInputDevices devices = WPE_AVAILABLE_INPUT_DEVICE_KEYBOARD
+        | (touch && strcmp(touch, "1") == 0 ? WPE_AVAILABLE_INPUT_DEVICE_TOUCHSCREEN : WPE_AVAILABLE_INPUT_DEVICE_MOUSE);
+    wpe_display_set_available_input_devices(WPE_DISPLAY(display), devices);
     the_display = display;
 
     the_session = webkit_network_session_new(data_dir, cache_dir);
@@ -927,7 +1044,25 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     g_signal_connect(the_session, "download-started", G_CALLBACK(download_started), NULL);
     downloads_dir = g_strdup(downloads && *downloads ? downloads : g_get_home_dir());
 
-    the_context = webkit_web_context_new();
+    /* On a small computer a page gives its caches back from 45% of 60%
+     * of memory (270 MB of 1 GB), and as much as it can, collecting all
+     * its garbage, from 70% of that (410 MB), looked at every 10 s: by
+     * default from a third and half of all of it, every 30 s, and a page
+     * of 850 MB on 1 GB had the computer swapping. */
+    WebKitMemoryPressureSettings *pressure = NULL;
+    unsigned mb = memory_mb();
+    if (small && mb > 0) {
+        pressure = webkit_memory_pressure_settings_new();
+        webkit_memory_pressure_settings_set_memory_limit(pressure, MAX(mb * 6 / 10, 256));
+        webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.45);
+        webkit_memory_pressure_settings_set_strict_threshold(pressure, 0.7);
+        webkit_memory_pressure_settings_set_poll_interval(pressure, 10.0);
+    }
+    the_context = WEBKIT_WEB_CONTEXT(g_object_new(WEBKIT_TYPE_WEB_CONTEXT,
+        "memory-pressure-settings", pressure,
+        NULL));
+    if (pressure)
+        webkit_memory_pressure_settings_free(pressure);
     webkit_web_context_set_cache_model(the_context, WEBKIT_CACHE_MODEL_WEB_BROWSER);
     return 1;
 }
@@ -985,7 +1120,19 @@ SwPage *sw_page_new(int width, int height, double scale)
         "enable-media", TRUE,
         "enable-mediasource", TRUE,
         "enable-webaudio", TRUE,
-        "enable-webgl", the_display->gpu,
+        "enable-webgl", gpu_paints,
+        /* A page's console (its scripts' errors), printed where the app's
+         * output goes, with SAULE_WEB_CONSOLE=1: what broke on a page that
+         * won't run, for a report. */
+        "enable-write-console-messages-to-stdout", g_strcmp0(g_getenv("SAULE_WEB_CONSOLE"), "1") == 0,
+        /* WebKit puts a page's canvases on the graphics chip even when
+         * it paints everything else on the processor; where it doesn't
+         * paint on the chip (an ES 2 chip, whose few dozen instructions a
+         * shader Skia's don't fit in, or none), the canvases are painted
+         * with the rest. */
+        "enable-2d-canvas-acceleration", gpu_paints,
+        "enable-page-cache", !small,
+        "media-content-types-requiring-hardware-support", small ? codecs_wanted : NULL,
         "media-playback-requires-user-gesture", TRUE,
         "javascript-can-open-windows-automatically", FALSE,
         NULL);
@@ -994,6 +1141,7 @@ SwPage *sw_page_new(int width, int height, double scale)
         "network-session", the_session,
         "web-context", the_context,
         "settings", settings,
+        "user-content-manager", page_content(),
         NULL));
     g_object_unref(settings);
     g_object_set_data(G_OBJECT(page->web), "saule-page", page);
@@ -1031,6 +1179,8 @@ void sw_page_free(SwPage *page)
 {
     if (!page)
         return;
+    if (page->pace)
+        g_source_remove(page->pace);
     if (page->dialog) {
         webkit_script_dialog_close(page->dialog);
         webkit_script_dialog_unref(page->dialog);
@@ -1186,9 +1336,34 @@ int sw_page_buffer_index(SwPage *page)
     return buffer ? buffer_index(page, buffer) : -1;
 }
 
+/* How often a page on a small computer goes on to its next frame when
+ * nothing touches it: 30 times a second, and as often as it is shown
+ * for `lively` after a touch, a scroll or a key, so a finger's scroll
+ * and the glide after it keep every frame. A page that animates on its
+ * own (an advert, a carousel, a spinner, a video's controls) has its
+ * scripts, layout and painting run half as often as WebKit's 60 a
+ * second, which on an Atom took a core of its own. */
+#define CALM_FRAME_US (G_USEC_PER_SEC / 30)
+#define LIVELY_US (2 * G_USEC_PER_SEC)
+
+static void tell_shown(SwPage *page)
+{
+    page->told_at = g_get_monotonic_time();
+    wpe_view_buffer_rendered(page->view, page->shown);
+}
+
+static gboolean paced(gpointer data)
+{
+    SwPage *page = data;
+    page->pace = 0;
+    if (page->shown)
+        tell_shown(page);
+    return G_SOURCE_REMOVE;
+}
+
 void sw_page_presented(SwPage *page)
 {
-    if (!page->pending)
+    if (!page->pending || page->pace)
         return;
     WPEBuffer *before = page->shown;
     page->shown = page->pending;
@@ -1199,7 +1374,13 @@ void sw_page_presented(SwPage *page)
     } else if (before) {
         g_object_unref(before);
     }
-    wpe_view_buffer_rendered(page->view, page->shown);
+    gint64 now = g_get_monotonic_time();
+    gint64 next = page->told_at + CALM_FRAME_US;
+    if (small && now - page->touched_at > LIVELY_US && now < next) {
+        page->pace = g_timeout_add_full(G_PRIORITY_HIGH, (guint)((next - now + 999) / 1000), paced, page, NULL);
+        return;
+    }
+    tell_shown(page);
 }
 
 static guint32 now_ms(void)
@@ -1209,6 +1390,14 @@ static guint32 now_ms(void)
 
 static void send(SwPage *page, WPEEvent *event)
 {
+    page->touched_at = g_get_monotonic_time();
+    /* A frame held back goes on at once: the page answers the finger. */
+    if (page->pace) {
+        g_source_remove(page->pace);
+        page->pace = 0;
+        if (page->shown)
+            tell_shown(page);
+    }
     wpe_view_event(page->view, event);
     wpe_event_unref(event);
 }
@@ -1330,7 +1519,90 @@ void sw_page_find(SwPage *page, const char *text, int backwards)
 
 void sw_page_zoom(SwPage *page, double level)
 {
+    if (getenv("SAULE_WEB_ZOOM_TRACE"))
+        fprintf(stderr, "web: zoom %.3f -> %.3f (magnified %.3f)\n", webkit_web_view_get_zoom_level(page->web), level, webkit_web_view_get_magnification(page->web));
     webkit_web_view_set_zoom_level(page->web, level);
+}
+
+/* A pinch: the page scaled by `by` about `x`, `y` in the view, as a
+ * picture is, its layout left as it is (sw_page_zoom lays it out
+ * again), as Safari's pinch does. Never smaller than the page's own fit,
+ * nor more than 5 times it. WebKit scales it keeping where the page is
+ * scrolled to, so it grows from its corner: it is then scrolled on by
+ * what keeps the point between the fingers under them, the same however
+ * far it was scrolled (in the page's own pixels, x times 1/before less
+ * 1/after). */
+/* SAULE_WEB_ZOOM_TRACE: where a pinch's step left the page scrolled. */
+static void sw_zoom_traced(GObject *web, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(web), result, NULL);
+    if (!value)
+        return;
+    char *text = jsc_value_to_string(value);
+    fprintf(stderr, "web: scrolled to %s\n", text ? text : "?");
+    g_free(text);
+    g_object_unref(value);
+}
+
+void sw_page_magnify(SwPage *page, double by, double x, double y)
+{
+    double before = webkit_web_view_get_magnification(page->web);
+    if (page->rest_scale <= 0)
+        page->rest_scale = before;
+    double after = CLAMP(before * by, page->rest_scale, page->rest_scale * 5.0);
+    if (getenv("SAULE_WEB_ZOOM_TRACE"))
+        fprintf(stderr, "web: magnify %.3f by %.3f -> %.3f (rest %.3f) about %.0f,%.0f\n", before, by, after, page->rest_scale, x, y);
+    if (after == before)
+        return;
+    /* Kept where the fingers are: the point of the page under them noted
+     * as a pinch starts (its first step in a while), at the scale then,
+     * and each step scrolled so that it is under them again, wherever they
+     * have moved to. Noted once, not each step: the page's scroll position
+     * is whole pixels, and a step's fraction lost each time had the point
+     * a good way off by the end. Absolute, as WebKit's own scaling moves
+     * the scroll position as it likes; the scripts and the scaling reach
+     * the page in the order they are sent. Written with a point, whatever
+     * the locale's decimal mark. */
+    gint64 now = g_get_monotonic_time();
+    gboolean starting = now - page->pinched_at > 300000;
+    page->pinched_at = now;
+    page->touched_at = now;
+    char x0[G_ASCII_DTOSTR_BUF_SIZE], y0[G_ASCII_DTOSTR_BUF_SIZE];
+    char x1[G_ASCII_DTOSTR_BUF_SIZE], y1[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(x0, sizeof x0, "%.3f", x / before);
+    g_ascii_formatd(y0, sizeof y0, "%.3f", y / before);
+    g_ascii_formatd(x1, sizeof x1, "%.3f", x / after);
+    g_ascii_formatd(y1, sizeof y1, "%.3f", y / after);
+    char noted[160], placed[256];
+    if (starting) {
+        g_snprintf(noted, sizeof noted, "window.__sauleAt=[window.scrollX+%s,window.scrollY+%s];0", x0, y0);
+        webkit_web_view_evaluate_javascript(page->web, noted, -1, NULL, NULL, NULL, NULL, NULL);
+    }
+    webkit_web_view_set_magnification(page->web, after);
+    /* At once: a page whose scrolling glides (CSS `scroll-behavior`) had
+     * each step's glide cut short by the next, and the point drifted. */
+    g_snprintf(placed, sizeof placed,
+        "(function(a){if(a)window.scrollTo({left:a[0]-%s,top:a[1]-%s,behavior:'instant'});"
+        "return window.scrollX+','+window.scrollY})(window.__sauleAt)", x1, y1);
+    webkit_web_view_evaluate_javascript(page->web, placed, -1, NULL, NULL, NULL,
+        getenv("SAULE_WEB_ZOOM_TRACE") ? sw_zoom_traced : NULL, NULL);
+}
+
+double sw_page_magnification(SwPage *page)
+{
+    return webkit_web_view_get_magnification(page->web);
+}
+
+/* Pages told the system's look is dark (CSS's prefers-color-scheme),
+ * or light: the Appearance setting, as Safari follows it. */
+void sw_set_dark(int dark)
+{
+    if (!the_display)
+        return;
+    WPESettings *settings = wpe_display_get_settings(WPE_DISPLAY(the_display));
+    if (settings)
+        wpe_settings_set_boolean(settings, WPE_SETTING_DARK_MODE, dark != 0, WPE_SETTINGS_SOURCE_APPLICATION, NULL);
 }
 
 double sw_page_zoom_level(SwPage *page)

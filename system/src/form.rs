@@ -4,14 +4,20 @@
 //! screen and are touched, not pointed at), from the file `form`:
 //!
 //!   form      tablet | laptop
+//!   device    tablet | computer   what the machine itself is: a tablet's
+//!                                 buttons (power, volume, rotation) stay
+//!                                 a tablet's whichever the form
 //!   touch     yes | no       a touchscreen is there
 //!   keyboard  yes | no       a keyboard with letters is there
+//!   pointer   yes | no       a mouse or touchpad is there
 //!
 //! A tablet is what the firmware says is one (DMI chassis type 30, a
 //! tablet, or 32, a detachable with its keyboard off), or a machine with a
-//! touchscreen and no keyboard. A keyboard plugged in, by USB or Bluetooth,
-//! makes a tablet a laptop until it is taken out again: the devices are
-//! looked at again every few seconds. `SAULE_FORM=tablet` (or `laptop`), in
+//! touchscreen and no keyboard of its own. A mouse or touchpad plugged in,
+//! by USB or Bluetooth, makes a tablet a laptop (windows to point at)
+//! until it is taken out again; a keyboard alone is for typing, and leaves
+//! it a tablet, as an iPad's does. The devices are looked at again every
+//! few seconds. `SAULE_FORM=tablet` (or `laptop`), in
 //! this program's environment, says which whatever the machine is, for
 //! trying the tablet's layout on a computer.
 
@@ -36,32 +42,67 @@ pub fn watch() {
 
 fn say() {
     let devices = fs::read_to_string(DEVICES).unwrap_or_default();
-    let (touch, keyboard) = inputs(&devices);
+    let found = inputs(&devices);
     let chassis = fs::read_to_string(CHASSIS)
         .ok()
         .and_then(|t| t.trim().parse::<u32>().ok());
     let asked = std::env::var("SAULE_FORM").ok();
-    let form = form_of(asked.as_deref(), chassis, touch, keyboard);
+    let device = device_of(asked.as_deref(), chassis, &found);
+    let form = form_of(asked.as_deref(), device, &found);
     let yes = |b: bool| if b { "yes" } else { "no" };
     files::say(
         "form",
         &[
             format!("form {form}"),
-            format!("touch {}", yes(touch)),
-            format!("keyboard {}", yes(keyboard)),
+            format!("device {device}"),
+            format!("touch {}", yes(found.touch)),
+            format!("keyboard {}", yes(found.keyboard)),
+            format!("plugged-keyboard {}", yes(found.plugged_keyboard)),
+            format!("pointer {}", yes(found.pointer)),
         ],
     );
 }
 
-/// Tablet or laptop, from what is asked, the chassis and the inputs.
-fn form_of(asked: Option<&str>, chassis: Option<u32>, touch: bool, keyboard: bool) -> &'static str {
+#[derive(Debug, Default, PartialEq)]
+struct Inputs {
+    touch: bool,
+    /// Any keyboard with letters, plugged in or built in.
+    keyboard: bool,
+    /// A keyboard of the machine's own (a laptop's, on its i8042).
+    built_in_keyboard: bool,
+    /// A keyboard plugged in (USB, Bluetooth): not the machine's own, and
+    /// not the keys a mouse's receiver says it has (a gaming mouse's
+    /// side buttons come as a keyboard of the same vendor and product).
+    plugged_keyboard: bool,
+    /// A mouse or a touchpad.
+    pointer: bool,
+}
+
+/// What the machine is: a tablet (asked for, or so its firmware says, or a
+/// touchscreen and no keyboard of its own) or a computer.
+fn device_of(asked: Option<&str>, chassis: Option<u32>, found: &Inputs) -> &'static str {
+    match asked {
+        Some("tablet") => return "tablet",
+        Some("laptop") => return "computer",
+        _ => {}
+    }
+    let tablet_body = matches!(chassis, Some(30) | Some(32));
+    if tablet_body || (found.touch && !found.built_in_keyboard) {
+        "tablet"
+    } else {
+        "computer"
+    }
+}
+
+/// How it is used: a tablet, unless a mouse or touchpad is there to
+/// point with. Asked for, it is what is asked, mouse or not.
+fn form_of(asked: Option<&str>, device: &str, found: &Inputs) -> &'static str {
     match asked {
         Some("tablet") => return "tablet",
         Some("laptop") => return "laptop",
         _ => {}
     }
-    let tablet_body = matches!(chassis, Some(30) | Some(32));
-    if (tablet_body || touch) && !keyboard {
+    if device == "tablet" && !found.pointer {
         "tablet"
     } else {
         "laptop"
@@ -71,10 +112,19 @@ fn form_of(asked: Option<&str>, chassis: Option<u32>, touch: bool, keyboard: boo
 /// Whether `/proc/bus/input/devices` lists a touchscreen (a device that
 /// reports where on the screen it is touched: INPUT_PROP_DIRECT with
 /// absolute positions), and a keyboard (keys A, Z and the space bar).
-fn inputs(devices: &str) -> (bool, bool) {
-    let mut touch = false;
-    let mut keyboard = false;
+fn inputs(devices: &str) -> Inputs {
+    let mut found = Inputs::default();
+    // The vendor and product of each mouse, and of each keyboard not
+    // the machine's own: a keyboard that is a mouse's is not one.
+    let mut mice: Vec<String> = Vec::new();
+    let mut keyboards: Vec<String> = Vec::new();
     for device in devices.split("\n\n") {
+        let first = device.lines().next().unwrap_or("");
+        let maker = first
+            .split_whitespace()
+            .filter(|w| w.starts_with("Vendor=") || w.starts_with("Product="))
+            .collect::<Vec<_>>()
+            .join(" ");
         let bits = |name: &str| -> Vec<u64> {
             device
                 .lines()
@@ -96,15 +146,37 @@ fn inputs(devices: &str) -> (bool, bool) {
         const KEY_A: usize = 30;
         const KEY_Z: usize = 44;
         const KEY_SPACE: usize = 57;
-        let (prop, abs, key) = (bits("PROP"), bits("ABS"), bits("KEY"));
-        if has(&prop, PROP_DIRECT) && (has(&abs, ABS_MT_POSITION_X) || has(&abs, ABS_X)) {
-            touch = true;
+        const REL_X: usize = 0x00;
+        const REL_Y: usize = 0x01;
+        const BTN_LEFT: usize = 0x110;
+        const BTN_TOOL_FINGER: usize = 0x145;
+        let (prop, abs, key, rel) = (bits("PROP"), bits("ABS"), bits("KEY"), bits("REL"));
+        let direct = has(&prop, PROP_DIRECT);
+        if direct && (has(&abs, ABS_MT_POSITION_X) || has(&abs, ABS_X)) {
+            found.touch = true;
         }
         if has(&key, KEY_A) && has(&key, KEY_Z) && has(&key, KEY_SPACE) {
-            keyboard = true;
+            found.keyboard = true;
+            // The i8042 port: a laptop's own keyboard.
+            if first.contains("Bus=0011") {
+                found.built_in_keyboard = true;
+            } else {
+                keyboards.push(maker.clone());
+            }
+        }
+        // A mouse moves by steps and has a left button; a touchpad is
+        // a surface that is not the screen, felt with fingers.
+        let mouse = has(&rel, REL_X) && has(&rel, REL_Y) && has(&key, BTN_LEFT);
+        let touchpad = !direct && has(&abs, ABS_X) && has(&key, BTN_TOOL_FINGER);
+        if mouse || touchpad {
+            found.pointer = true;
+        }
+        if mouse {
+            mice.push(maker);
         }
     }
-    (touch, keyboard)
+    found.plugged_keyboard = keyboards.iter().any(|k| k.is_empty() || !mice.contains(k));
+    found
 }
 
 #[cfg(test)]
@@ -132,19 +204,67 @@ B: EV=120013
 B: KEY=402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe
 ";
 
-    #[test]
-    fn a_touchscreen_without_a_keyboard_is_a_tablet() {
-        assert_eq!(inputs(TABLET), (true, false));
-        assert_eq!(form_of(None, Some(10), true, false), "tablet");
+    const MOUSE: &str = "I: Bus=0003 Vendor=331a Product=5030 Version=0110
+N: Name=\"Telink Zircon 660 Mouse\"
+B: PROP=0
+B: EV=17
+B: KEY=1f0000 0 0 0 0
+B: REL=1943
+B: MSC=10
+";
+
+    const USB_KEYBOARD: &str = "I: Bus=0003 Vendor=331a Product=5030 Version=0110
+N: Name=\"Telink Zircon 660 Keyboard\"
+B: PROP=0
+B: EV=120013
+B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
+";
+
+    fn form(chassis: Option<u32>, devices: &str) -> (&'static str, &'static str) {
+        let found = inputs(devices);
+        let device = device_of(None, chassis, &found);
+        (device, form_of(None, device, &found))
     }
 
     #[test]
-    fn a_keyboard_makes_it_a_laptop_and_asking_wins() {
-        let both = format!("{TABLET}\n{KEYBOARD}");
-        assert_eq!(inputs(&both), (true, true));
-        assert_eq!(form_of(None, Some(30), true, true), "laptop");
-        assert_eq!(form_of(None, Some(30), false, false), "tablet");
-        assert_eq!(form_of(Some("tablet"), Some(10), false, true), "tablet");
-        assert_eq!(form_of(None, Some(10), false, true), "laptop");
+    fn a_touchscreen_without_a_keyboard_is_a_tablet() {
+        let found = inputs(TABLET);
+        assert!(found.touch && !found.keyboard && !found.pointer);
+        assert_eq!(form(Some(10), TABLET), ("tablet", "tablet"));
+    }
+
+    #[test]
+    fn a_keyboard_alone_leaves_a_tablet_a_tablet() {
+        assert_eq!(form(Some(10), &format!("{TABLET}\n{USB_KEYBOARD}")), ("tablet", "tablet"));
+    }
+
+    #[test]
+    fn a_mouse_makes_a_tablet_a_laptop_still_a_tablet_device() {
+        let found = inputs(MOUSE);
+        assert!(found.pointer && !found.keyboard);
+        assert_eq!(form(Some(10), &format!("{TABLET}\n{MOUSE}\n{USB_KEYBOARD}")), ("tablet", "laptop"));
+    }
+
+    #[test]
+    fn a_laptop_with_its_own_keyboard_is_a_computer() {
+        let found = inputs(&format!("{TABLET}\n{KEYBOARD}"));
+        assert!(found.built_in_keyboard);
+        assert_eq!(form(Some(10), &format!("{TABLET}\n{KEYBOARD}")), ("computer", "laptop"));
+        assert_eq!(device_of(Some("tablet"), Some(10), &found), "tablet");
+        assert_eq!(form_of(Some("tablet"), "tablet", &inputs(MOUSE)), "tablet");
+        assert!(!found.plugged_keyboard);
+    }
+
+    #[test]
+    fn a_keyboard_plugged_in_is_one() {
+        assert!(inputs(&format!("{TABLET}\n{USB_KEYBOARD}")).plugged_keyboard);
+    }
+
+    #[test]
+    fn a_mouse_receivers_keys_are_not_a_keyboard() {
+        let found = inputs(&format!("{TABLET}\n{MOUSE}\n{USB_KEYBOARD}"));
+        assert!(found.keyboard && !found.plugged_keyboard);
+        let other = USB_KEYBOARD.replace("Vendor=331a", "Vendor=046d");
+        assert!(inputs(&format!("{TABLET}\n{MOUSE}\n{other}")).plugged_keyboard);
     }
 }

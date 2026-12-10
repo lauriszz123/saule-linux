@@ -395,7 +395,7 @@ fn gather(notes: &str) -> String {
             let _ = writeln!(text, "memory {field} {value}");
         }
     }
-    for name in ["power", "sound", "display", "clock", "update", "disks"] {
+    for name in ["power", "sound", "display", "clock", "update", "disks", "bluetooth"] {
         for said in read(&format!("{}/{name}", files::FOLDER)).lines() {
             let _ = writeln!(text, "state {name}: {said}");
         }
@@ -424,6 +424,9 @@ fn gather(notes: &str) -> String {
 
     section(&mut text, "The window manager's flight recorder (frames, touches, gestures, what changed)");
     text.push_str(&end_of(&flight()));
+
+    section(&mut text, "What Bluetooth said (bluetoothd, and each search)");
+    text.push_str(&end_of(&crate::bluetooth::strip_colours(&read(crate::bluetooth::LOG))));
 
     section(&mut text, "What init said");
     text.push_str(&end_of(&read("/run/saule/init.log")));

@@ -3,35 +3,116 @@
 //! packed with gzip, xz or zstd.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 
 use crate::layout::Layout;
 
-/// The members of an `ar` archive, by name.
-pub fn members(bytes: &[u8]) -> io::Result<Vec<(String, &[u8])>> {
-    if !bytes.starts_with(b"!<arch>\n") {
+/// The members of the `ar` archive `file` holds: the name of each, where
+/// it starts and how long it is. Only their headers are read: a package
+/// is read from its file as it is unpacked, never held whole (a game's
+/// data is hundreds of megabytes, more than a tablet's memory).
+pub fn members<R: Read + Seek>(file: &mut R) -> io::Result<Vec<(String, u64, u64)>> {
+    let end = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() || &magic != b"!<arch>\n" {
         return Err(bad("not a package"));
     }
-    let mut at = 8;
+    let mut at = 8u64;
     let mut out = Vec::new();
-    while at + 60 <= bytes.len() {
-        let head = &bytes[at..at + 60];
+    while at + 60 <= end {
+        file.seek(SeekFrom::Start(at))?;
+        let mut head = [0u8; 60];
+        file.read_exact(&mut head)?;
         let name = String::from_utf8_lossy(&head[..16]).trim().trim_end_matches('/').to_string();
-        let size: usize = String::from_utf8_lossy(&head[48..58])
+        let size: u64 = String::from_utf8_lossy(&head[48..58])
             .trim()
             .parse()
             .map_err(|_| bad("a damaged package"))?;
         let start = at + 60;
-        let end = start + size;
-        if end > bytes.len() {
+        if start + size > end {
             return Err(bad("a package cut short"));
         }
-        out.push((name, &bytes[start..end]));
-        at = end + (size % 2);
+        out.push((name, start, size));
+        at = start + size + (size % 2);
     }
     Ok(out)
+}
+
+/// What unpacks a member as it is read, by the compression its name says.
+/// xz's is a thread of its own, writing into a pipe this reads (lzma-rs
+/// writes what it unpacks rather than being read from); what it found
+/// wrong is had from `finished` with the thread.
+type Unpacking = (Box<dyn Read>, Option<JoinHandle<io::Result<()>>>);
+
+fn reading(name: &str, packed: impl Read + Send + 'static) -> io::Result<Unpacking> {
+    if name.ends_with(".zst") {
+        let reader = ruzstd::StreamingDecoder::new(packed).map_err(|e| bad(&e.to_string()))?;
+        Ok((Box::new(reader), None))
+    } else if name.ends_with(".xz") {
+        let (reader, mut writer) = io::pipe()?;
+        let thread = std::thread::spawn(move || {
+            let mut input = io::BufReader::new(packed);
+            lzma_rs::xz_decompress(&mut input, &mut writer).map_err(|e| bad(&format!("{e:?}")))
+        });
+        Ok((Box::new(reader), Some(thread)))
+    } else if name.ends_with(".gz") {
+        Ok((Box::new(flate2::read::GzDecoder::new(packed)), None))
+    } else if name.ends_with(".tar") {
+        Ok((Box::new(packed), None))
+    } else {
+        Err(bad("a package packed in a way not known"))
+    }
+}
+
+/// The member's unpacking thread ended, and what it said.
+fn finished(thread: Option<JoinHandle<io::Result<()>>>) -> io::Result<()> {
+    match thread {
+        None => Ok(()),
+        Some(thread) => thread.join().unwrap_or_else(|_| Err(bad("a package that could not be unpacked"))),
+    }
+}
+
+/// The member of the package file at `path` whose name starts `wanted`,
+/// unpacked as it is read, given to `with`; the rest of it read through
+/// after, so that its unpacking ends as it should.
+fn with_member<T>(path: &Path, wanted: &str, with: impl FnOnce(&mut dyn Read) -> io::Result<T>) -> io::Result<T> {
+    let mut file = fs::File::open(path)?;
+    let (name, start, size) = members(&mut file)?
+        .into_iter()
+        .find(|(name, _, _)| name.starts_with(wanted))
+        .ok_or_else(|| bad("a package without its files"))?;
+    file.seek(SeekFrom::Start(start))?;
+    let (mut reader, thread) = reading(&name, file.take(size))?;
+    let got = with(&mut reader);
+    let drained = got.is_ok().then(|| io::copy(&mut reader, &mut io::sink()));
+    drop(reader);
+    let unpacked = finished(thread);
+    let got = got?;
+    if let Some(drained) = drained {
+        drained?;
+    }
+    unpacked?;
+    Ok(got)
+}
+
+/// The control tar of the package file at `path` (what it is, and its
+/// scripts: small), unpacked.
+pub fn control_of(path: &Path) -> io::Result<Vec<u8>> {
+    with_member(path, "control.tar", |reader| {
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out)?;
+        Ok(out)
+    })
+}
+
+/// The files of the package file at `path` put in their places, read
+/// from it as they are unpacked.
+pub fn unpack_file(path: &Path, layout: &Layout) -> io::Result<Vec<PathBuf>> {
+    with_member(path, "data.tar", |reader| unpack(reader, layout))
 }
 
 fn bad(what: &str) -> io::Error {
@@ -57,23 +138,6 @@ pub fn unpacked(name: &str, packed: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The package's two tars: its control and its data.
-pub fn open(bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut control = None;
-    let mut data = None;
-    for (name, body) in members(bytes)? {
-        if name.starts_with("control.tar") {
-            control = Some(unpacked(&name, body)?);
-        } else if name.starts_with("data.tar") {
-            data = Some(unpacked(&name, body)?);
-        }
-    }
-    match (control, data) {
-        (Some(c), Some(d)) => Ok((c, d)),
-        _ => Err(bad("a package without its files")),
-    }
-}
-
 /// The file called `wanted` (`postinst`, `control`) in a control tar.
 pub fn control_file(control: &[u8], wanted: &str) -> Option<String> {
     let mut archive = tar::Archive::new(control);
@@ -92,7 +156,7 @@ pub fn control_file(control: &[u8], wanted: &str) -> Option<String> {
 /// The files of a data tar, put in their places: what was made, files
 /// and links (not folders), to be taken away again. A file already at a
 /// place in /etc is the person's and is left; elsewhere it is replaced.
-pub fn unpack(data: &[u8], layout: &Layout) -> io::Result<Vec<PathBuf>> {
+pub fn unpack(data: &mut dyn Read, layout: &Layout) -> io::Result<Vec<PathBuf>> {
     let mut made = Vec::new();
     let mut archive = tar::Archive::new(data);
     for entry in archive.entries()? {
@@ -217,9 +281,10 @@ mod tests {
                 ar.push(b'\n');
             }
         }
-        let found = members(&ar).unwrap();
+        let found = members(&mut io::Cursor::new(&ar)).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].0, "x.tar");
-        assert_eq!(found[1].1, b"abc");
+        let (start, size) = (found[1].1 as usize, found[1].2 as usize);
+        assert_eq!(&ar[start..start + size], b"abc");
     }
 }

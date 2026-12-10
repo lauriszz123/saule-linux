@@ -17,8 +17,9 @@
 #   lib/extra/      the libraries they load that this machine doesn't have
 #   lib/firmware/   what Intel's radios are loaded with when they start:
 #                   the ones beside the Wi-Fi cards fetch-wifi.sh covers
-#                   (7260, 3160, 7265, 3168, 8260, 8265)
-#   etc/            the bus's configuration: root alone may use it
+#                   (7260, 3160, 7265, 3168, 8260, 8265); and the patch
+#                   Broadcom's BCM4330 (B1) runs with, on Bay Trail
+#                   tablets' serial line (the Acer Iconia Tab 8 W1-810's)
 #
 # The firmware is pinned by checksum, as fetch-wifi.sh's is.
 
@@ -36,7 +37,31 @@ intel/ibt-12-16.sfi                        75b8b8cc10abd616a96066bce9ce62be80ebc
 intel/ibt-12-16.ddc                        3ca252ad20e8f76d6d906536bf9e5abe6654c657183584a48e90a0dcf40ac4d5
 "
 
-mkdir -p "$out/dl" "$out/lib/firmware/intel" "$out/lib/extra" "$out/bin" "$out/etc"
+# Broadcom's radios on a serial line start from their ROM, and are patched
+# by the driver (hci_uart_bcm) with brcm/<chip>.hcd. Without its patch a
+# BCM4330B1 turns on and searches, and finds nothing. The patch is in the
+# chip maker's Windows driver, not in linux-firmware; this is the one
+# collected for these tablets by Hans de Goede, who maintains Linux's
+# support for them (build 0991 of 002.001.003).
+broadcom_url=http://jwrdegoede.danny.cz/brcm-firmware
+broadcom="
+BCM4330B1.hcd  f69eef691cdc498f45043be6a562a4f92f29798f54d68b9aeb0c7f4d80496369
+"
+
+mkdir -p "$out/dl" "$out/lib/firmware/intel" "$out/lib/firmware/brcm" "$out/lib/extra" "$out/bin"
+
+echo "$broadcom" | while read -r name sum; do
+    [ -n "$name" ] || continue
+    if [ ! -f "$out/dl/$name" ]; then
+        curl -fsSL "$broadcom_url/$name" -o "$out/dl/$name.part"
+        mv -f "$out/dl/$name.part" "$out/dl/$name"
+    fi
+    echo "$sum  $out/dl/$name" | sha256sum -c --quiet - || {
+        echo "fetch-bluetooth.sh: $out/dl/$name is not the file expected" >&2
+        exit 1
+    }
+    install -m 0644 "$out/dl/$name" "$out/lib/firmware/brcm/$name"
+done
 
 echo "$firmware" | while read -r path sum; do
     [ -n "$path" ] || continue
@@ -105,26 +130,5 @@ for round in 1 2 3; do
     done
 done
 
-# The bus: a system bus that root alone may connect to and say anything
-# on. Its two users are bluetoothd and bluetoothctl, both run by
-# saule-system; the session is not one.
-cat >"$out/etc/system.conf" <<'CONF'
-<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <type>system</type>
-  <listen>unix:path=/run/dbus/system_bus_socket</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <deny user="*"/>
-    <allow user="root"/>
-  </policy>
-  <policy user="root">
-    <allow own="*"/>
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-  </policy>
-</busconfig>
-CONF
 
 echo "bluetooth: $out ($(du -sh "$out/lib/firmware" | cut -f1) of firmware)"

@@ -340,7 +340,6 @@ if [ -n "${BLUETOOTH:-}" ] && [ -d "$BLUETOOTH/bin" ]; then
         [ -f "$library" ] && install -D -m 0755 "$library" \
             "$STAGE/usr/lib/x86_64-linux-gnu/$(basename "$library")"
     done
-    install -D -m 0644 "$BLUETOOTH/etc/system.conf" "$STAGE/usr/share/dbus-1/system.conf"
     if [ -d "$BLUETOOTH/lib/firmware" ]; then
         mkdir -p "$STAGE/lib/firmware"
         cp -a "$BLUETOOTH/lib/firmware/." "$STAGE/lib/firmware/"

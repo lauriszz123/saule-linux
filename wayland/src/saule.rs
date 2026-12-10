@@ -38,8 +38,19 @@ const SERVICE_KEY: u64 = 0;
 pub fn open_in_running(id: &str) -> bool {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
     let mut looper = Looper::new();
-    let Ok(conn) = looper.connect_at(&std::path::Path::new(&runtime).join(SOCKET)) else {
-        return false;
+    // A bridge started just now for this (init's launcher, after it had
+    // stopped) is listening within moments: waited for, five seconds at most.
+    let socket = std::path::Path::new(&runtime).join(SOCKET);
+    let mut tries = 0;
+    let conn = loop {
+        match looper.connect_at(&socket) {
+            Ok(conn) => break conn,
+            Err(_) if tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return false,
+        }
     };
     let reply = looper.call(&mut Inbox::default(), conn, ROOT, "open", vec![Wire::Str(id.to_string())]);
     // Waited for its answer, then a moment for it to be acted on, which

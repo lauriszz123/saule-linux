@@ -62,6 +62,59 @@ pub fn plan(index: &Index, installed: &HashSet<String>, wanted: &[String]) -> Pl
     }
 }
 
+/// What the archive's versions of `of` need that is not installed:
+/// each such package and what it needs in turn, the needed first. A
+/// package's new version can need a package its old one did not (Mesa
+/// 26.2 needs LLVM 22, where 26.0 needed LLVM 21).
+pub fn needed_by(index: &Index, installed: &HashSet<String>, of: &[String]) -> Vec<String> {
+    let mut state = State {
+        index,
+        installed,
+        seen: HashSet::new(),
+        order: Vec::new(),
+    };
+    for name in of {
+        let Some(package) = index.get(name) else {
+            continue;
+        };
+        for group in package.depends.clone() {
+            if group.iter().any(|need| state.met(&need.name) || NEVER.contains(&need.name.as_str())) {
+                continue;
+            }
+            if let Some(real) = group.iter().find_map(|need| state.real(&need.name)) {
+                state.visit(&real);
+            }
+        }
+    }
+    state.order
+}
+
+/// `chosen`, and every package of `outdated` that one of them needs, and
+/// so on: a library upgraded without the libraries it was built with
+/// (Mesa's parts, one of them new and the rest old) does not load.
+pub fn with_needs(index: &Index, outdated: &HashSet<String>, chosen: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = chosen.to_vec();
+    while let Some(name) = todo.pop() {
+        if !outdated.contains(&name) || !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(package) = index.get(&name) {
+            for group in &package.depends {
+                for need in group {
+                    if outdated.contains(&need.name) && !seen.contains(&need.name) {
+                        todo.push(need.name.clone());
+                    }
+                }
+            }
+        }
+        out.push(name);
+    }
+    out.sort();
+    out
+}
+
 struct State<'a> {
     index: &'a Index,
     installed: &'a HashSet<String>,
@@ -130,6 +183,34 @@ mod tests {
             filename: format!("{name}.deb"),
             ..Package::default()
         }
+    }
+
+    #[test]
+    fn a_new_version_s_new_needs_are_found() {
+        let index = Index::from([
+            p("libgbm1", "libc6, libllvm22", &[]),
+            p("libllvm22", "libc6, libz3", &[]),
+            p("libz3", "", &[]),
+            p("libc6", "", &[]),
+        ]);
+        let has: HashSet<String> = ["libgbm1".to_string(), "libc6".to_string()].into();
+        assert_eq!(needed_by(&index, &has, &["libgbm1".into()]), ["libz3", "libllvm22"]);
+        let all: HashSet<String> = ["libgbm1".to_string(), "libc6".to_string(), "libllvm22".to_string(), "libz3".to_string()].into();
+        assert!(needed_by(&index, &all, &["libgbm1".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_chosen_upgrade_brings_the_upgrades_it_needs() {
+        let index = Index::from([
+            p("mesa-libgallium", "libc6, libdrm2", &[]),
+            p("libgbm1", "mesa-libgallium", &[]),
+            p("libdrm2", "", &[]),
+            p("libc6", "", &[]),
+            p("git", "libc6", &[]),
+        ]);
+        let outdated: HashSet<String> = ["mesa-libgallium", "libgbm1", "libdrm2", "git"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(with_needs(&index, &outdated, &["libgbm1".into()]), ["libdrm2", "libgbm1", "mesa-libgallium"]);
+        assert_eq!(with_needs(&index, &outdated, &["git".into()]), ["git"]);
     }
 
     #[test]

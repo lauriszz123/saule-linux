@@ -58,6 +58,8 @@ struct Options {
     from: Option<PathBuf>,
     yes: bool,
     all: bool,
+    /// Machine-readable progress on standard output (`Progress`).
+    progress: bool,
     words: Vec<String>,
 }
 
@@ -71,12 +73,14 @@ fn main() {
         from: None,
         yes: false,
         all: false,
+        progress: false,
         words: Vec::new(),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-y" | "--yes" => options.yes = true,
             "--all" => options.all = true,
+            "--progress" => options.progress = true,
             "--root" => options.root = args.next().map(PathBuf::from),
             "--from" => options.from = args.next().map(PathBuf::from),
             _ => options.words.push(arg),
@@ -91,10 +95,13 @@ fn main() {
         "search" => search(&layout, &options.words),
         "show" => show(&layout, &options.words),
         "list" => list(&layout),
+        "files" => files_of(&layout, &options.words),
+        "name" => name_of(&options.words),
         "install" => install(&layout, &options),
         "remove" => remove(&layout, &options.words, options.yes),
         "autoremove" => autoremove(&layout, options.yes),
-        "upgrade" => upgrade(&layout, options.yes),
+        "upgrade" => upgrade(&layout, &options.words, options.yes, options.progress),
+        "outdated" => outdated(&layout),
         "fetch" => fetch(&layout, &options.words),
         "help" | "--help" | "-h" => usage(),
         other => {
@@ -110,7 +117,9 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: pkg update | search WORD… | show NAME | list\n       sudo pkg install NAME… | remove NAME… | autoremove | upgrade\n       pkg fetch DIR NAME… | install --from DIR [--all] [NAME…]\n       (--root ROOT to work in a folder, -y not to ask)"
+        "usage: pkg update | search WORD… | show NAME | list | outdated\n       sudo pkg install NAME… | remove NAME… | autoremove | upgrade [NAME…]\n       pkg files NAME | name FILE.deb
+       sudo pkg install FILE.deb       (a downloaded package, and what it needs)
+       pkg fetch DIR NAME… | install --from DIR [--all] [NAME…]\n       (--root ROOT to work in a folder, -y not to ask)"
     );
     exit(2);
 }
@@ -163,20 +172,21 @@ fn update(layout: &Layout, say: bool) -> io::Result<()> {
         if say {
             println!("Reading {suite}…");
         }
-        let release = String::from_utf8_lossy(&net::get(&format!("{}/dists/{suite}/InRelease", net::ARCHIVE))?).into_owned();
-        for component in COMPONENTS {
-            let wanted = format!("{component}/binary-amd64/Packages.gz");
-            let Some(hash) = release_hash(&release, &wanted) else {
-                return Err(io::Error::other(format!("{suite}'s Release does not list {wanted}")));
-            };
-            let packed = net::get(&format!("{}/dists/{suite}/{wanted}", net::ARCHIVE))?;
-            if net::sha256(&packed) != hash {
-                return Err(io::Error::other(format!("{suite} {component}'s list is not what its Release says")));
-            }
-            let text = String::from_utf8_lossy(&deb::unpacked("x.gz", &packed)?).into_owned();
-            for p in index::parse(&text) {
-                all.push_str(&index::compact(&p));
-                all.push('\n');
+        // The archive is many servers, brought up to date one after
+        // another: a Release from one and a list from another may not
+        // match for a minute. Asked again, they do.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match read_suite(&lists, suite) {
+                Ok(text) => {
+                    all.push_str(&text);
+                    break;
+                }
+                Err(_) if tries < 4 => {
+                    std::thread::sleep(std::time::Duration::from_secs(tries));
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -187,6 +197,54 @@ fn update(layout: &Layout, say: bool) -> io::Result<()> {
         println!("Up to date.");
     }
     Ok(())
+}
+
+/// One suite's packages, compacted (`index::compact`), a line each. A
+/// component whose list has the same hash as the last time is taken from
+/// what was kept of it then, not downloaded and unpacked again: the
+/// universe list alone is tens of megabytes to read through.
+fn read_suite(lists: &Path, suite: &str) -> io::Result<String> {
+    let release = String::from_utf8_lossy(&net::get(&format!("{}/dists/{suite}/InRelease", net::ARCHIVE))?).into_owned();
+    let mut out = String::new();
+    for component in COMPONENTS {
+        let wanted = format!("{component}/binary-amd64/Packages.gz");
+        let Some(hash) = release_hash(&release, &wanted) else {
+            return Err(io::Error::other(format!("{suite}'s Release does not list {wanted}")));
+        };
+        let kept = lists.join(format!("{suite}_{component}"));
+        let kept_hash = lists.join(format!("{suite}_{component}.sha256"));
+        if fs::read_to_string(&kept_hash).is_ok_and(|h| h.trim() == hash) {
+            if let Ok(text) = fs::read_to_string(&kept) {
+                out.push_str(&text);
+                continue;
+            }
+        }
+        // By its hash, as apt does: the archive keeps a list under that
+        // name for as long as a Release names it. The plain name where
+        // by-hash isn't offered.
+        let by_hash = format!("{}/dists/{suite}/{component}/binary-amd64/by-hash/SHA256/{hash}", net::ARCHIVE);
+        let packed = match net::get(&by_hash) {
+            Ok(bytes) if net::sha256(&bytes) == hash => bytes,
+            _ => net::get(&format!("{}/dists/{suite}/{wanted}", net::ARCHIVE))?,
+        };
+        if net::sha256(&packed) != hash {
+            return Err(io::Error::other(format!("{suite} {component}'s list is not what its Release says")));
+        }
+        let text = String::from_utf8_lossy(&deb::unpacked("x.gz", &packed)?).into_owned();
+        drop(packed);
+        let mut compact = String::new();
+        for p in index::parse(&text) {
+            compact.push_str(&index::compact(&p));
+            compact.push('\n');
+        }
+        drop(text);
+        let part = kept.with_extension("part");
+        fs::write(&part, &compact)?;
+        fs::rename(&part, &kept)?;
+        fs::write(&kept_hash, &hash)?;
+        out.push_str(&compact);
+    }
+    Ok(out)
 }
 
 /// The SHA-256 a Release file gives for `path`.
@@ -276,13 +334,13 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     if options.root.is_none() {
         need_root(layout)?;
     }
-    let (index, source) = match &options.from {
+    let (mut index, source) = match &options.from {
         Some(dir) => (load(&dir.join("index"))?, Source::Folder(dir.clone())),
         None => (archive(layout)?, Source::Archive),
     };
     let mut db = Db::open(&layout.state());
-    let have: HashSet<String> = db.installed.keys().cloned().collect();
-    let wanted: Vec<String> = if options.all {
+    let mut have: HashSet<String> = db.installed.keys().cloned().collect();
+    let mut wanted: Vec<String> = if options.all {
         let mut names: Vec<String> = index.packages.keys().cloned().collect();
         names.sort();
         names
@@ -291,6 +349,22 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     };
     if wanted.is_empty() {
         return Err(io::Error::other("say what to install."));
+    }
+    // Packages given by their files (one downloaded): each installed from
+    // its file, again where it is installed already (another version),
+    // and what it needs from the archive.
+    let mut files: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for word in wanted.iter_mut() {
+        let path = PathBuf::from(&*word);
+        if !word.ends_with(".deb") || !path.is_file() {
+            continue;
+        }
+        let p = package_in(&path)
+            .ok_or_else(|| io::Error::other(format!("{word} is not a package that can be installed.")))?;
+        *word = p.name.clone();
+        have.remove(&p.name);
+        files.insert(p.name.clone(), path);
+        index.packages.insert(p.name.clone(), p);
     }
     let plan = resolve::plan(&index, &have, &wanted);
     for name in &plan.missing {
@@ -322,8 +396,14 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
             continue;
         };
         println!("({}/{}) {} {}", i + 1, plan.order.len(), p.name, p.version);
-        let bytes = source.bytes(layout, p)?;
-        let made = put(layout, &bytes)?;
+        let file = match files.get(name) {
+            Some(file) => file.clone(),
+            None => source.file(layout, p)?,
+        };
+        let made = put(layout, &file)?;
+        if !files.contains_key(name) {
+            source.forget(layout, p);
+        }
         libraries |= made.iter().any(|f| f.to_string_lossy().contains(".so"));
         db.set_files(&p.name, &made)?;
         db.installed.insert(
@@ -357,34 +437,87 @@ enum Source {
 
 impl Source {
     /// The package's file, fetched (or found in the cache) and checked.
-    fn bytes(&self, layout: &Layout, p: &Package) -> io::Result<Vec<u8>> {
+    fn file(&self, layout: &Layout, p: &Package) -> io::Result<PathBuf> {
+        self.file_counting(layout, p, &mut |_| {})
+    }
+
+    /// The package's downloaded file let go of, once it is installed: a
+    /// tablet's disk is small, and an upgrade downloads it again anyway.
+    /// Kept only where installing it failed (`file` checks it).
+    fn forget(&self, layout: &Layout, p: &Package) {
+        if let Source::Archive = self {
+            if let Some(name) = Path::new(&p.filename).file_name() {
+                let _ = fs::remove_file(layout.cache().join(name));
+            }
+        }
+    }
+
+    /// As `file`, telling `on` how many of the package's bytes have come.
+    /// Downloaded into the cache as it comes, not into memory.
+    fn file_counting(&self, layout: &Layout, p: &Package, on: &mut dyn FnMut(u64)) -> io::Result<PathBuf> {
         let name = Path::new(&p.filename).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let bytes = match self {
-            Source::Folder(dir) => fs::read(dir.join(&name))?,
+        let wrong = || io::Error::other(format!("{} is not what the archive says it is: not installed.", p.name));
+        match self {
+            Source::Folder(dir) => {
+                let path = dir.join(&name);
+                if net::sha256_file(&path)? != p.sha256 {
+                    return Err(wrong());
+                }
+                Ok(path)
+            }
             Source::Archive => {
                 let cached = layout.cache().join(&name);
-                match fs::read(&cached) {
-                    Ok(bytes) if net::sha256(&bytes) == p.sha256 => bytes,
-                    _ => {
-                        let bytes = net::get(&format!("{}/{}", net::ARCHIVE, p.filename))?;
-                        let _ = fs::create_dir_all(layout.cache());
-                        let _ = fs::write(&cached, &bytes);
-                        bytes
-                    }
+                if net::sha256_file(&cached).is_ok_and(|hash| hash == p.sha256) {
+                    return Ok(cached);
                 }
+                fs::create_dir_all(layout.cache())?;
+                let hash = net::get_to(&format!("{}/{}", net::ARCHIVE, p.filename), &cached, &mut |done, _| on(done))?;
+                if hash != p.sha256 {
+                    let _ = fs::remove_file(&cached);
+                    return Err(wrong());
+                }
+                Ok(cached)
             }
-        };
-        if net::sha256(&bytes) != p.sha256 {
-            return Err(io::Error::other(format!("{} is not what the archive says it is: not installed.", p.name)));
         }
-        Ok(bytes)
     }
 }
 
-/// A package's files in their places, and the links its scripts make.
-fn put(layout: &Layout, bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
-    let (control, data) = deb::open(bytes)?;
-    let mut made = deb::unpack(&data, layout)?;
+/// The files an installed package put in place, a line each.
+fn files_of(layout: &Layout, words: &[String]) -> io::Result<()> {
+    let db = Db::open(&layout.state());
+    for name in words {
+        for file in db.files(name) {
+            println!("{}", file.display());
+        }
+    }
+    Ok(())
+}
+
+/// The name of the package in a file.
+fn name_of(words: &[String]) -> io::Result<()> {
+    for word in words {
+        let p = package_in(Path::new(word)).ok_or_else(|| io::Error::other(format!("{word} is not a package.")))?;
+        println!("{}", p.name);
+    }
+    Ok(())
+}
+
+/// What a package's own file says it is: its name, version and needs.
+fn package_in(path: &Path) -> Option<Package> {
+    let control = deb::control_of(path).ok()?;
+    let text = deb::control_file(&control, "control")?;
+    // A file of its own is not in the archive's lists: it has no place
+    // there, which `parse` takes a package's to have.
+    let mut p = index::parse(&format!("{}\nFilename: -\n", text.trim_end())).into_iter().next()?;
+    p.filename = String::new();
+    Some(p)
+}
+
+/// A package's files in their places, and the links its scripts make,
+/// read from its file as they are unpacked.
+fn put(layout: &Layout, file: &Path) -> io::Result<Vec<PathBuf>> {
+    let control = deb::control_of(file)?;
+    let mut made = deb::unpack_file(file, layout)?;
     if let Some(script) = deb::control_file(&control, "postinst") {
         for (link, path) in deb::alternatives(&script) {
             if let Some(at) = deb::alternative(layout, &link, &path) {
@@ -433,7 +566,14 @@ fn finish(layout: &Layout, libraries: bool) {
         let cache = layout.etc.join("ld.so.cache");
         for tool in ["/usr/sbin/ldconfig.real", "/usr/sbin/ldconfig"] {
             if Path::new(tool).exists() {
-                let _ = Command::new(tool).arg("-C").arg(&cache).status();
+                // Its complaints are of the system's own libraries, which
+                // are files where a Debian system has links: nothing to
+                // be done about, and not to bury what pkg says.
+                let _ = Command::new(tool)
+                    .arg("-C")
+                    .arg(&cache)
+                    .stderr(std::process::Stdio::null())
+                    .status();
                 break;
             }
         }
@@ -606,33 +746,115 @@ fn autoremove(layout: &Layout, yes: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn upgrade(layout: &Layout, yes: bool) -> io::Result<()> {
+/// The packages installed that the archive has another version of, as
+/// of the last `pkg update`, one a line: name, version installed,
+/// version in the archive, bytes to download, and what it is, between
+/// tabs. For Settings' Software Update (saule-system's packages.rs).
+///
+/// After them, what the installed packages need that is not installed
+/// (a new version installed by an older pkg, which did not look): with
+/// no version installed, an empty field.
+fn outdated(layout: &Layout) -> io::Result<()> {
+    let index = archive(layout)?;
+    let db = Db::open(&layout.state());
+    for (name, i) in &db.installed {
+        if let Some(p) = index.get(name).filter(|p| p.version != i.version) {
+            let summary = p.summary.replace(['\t', '\n'], " ");
+            println!("{name}\t{}\t{}\t{}\t{summary}", i.version, p.version, p.size);
+        }
+    }
+    for name in missing(&index, &db) {
+        if let Some(p) = index.get(&name) {
+            let summary = p.summary.replace(['\t', '\n'], " ");
+            println!("{name}\t\t{}\t{}\t{summary}", p.version, p.size);
+        }
+    }
+    Ok(())
+}
+
+/// What the installed packages, as the archive has them now, need and
+/// do not have.
+fn missing(index: &Index, db: &Db) -> Vec<String> {
+    let installed: HashSet<String> = db.installed.keys().cloned().collect();
+    let all: Vec<String> = db.installed.keys().cloned().collect();
+    resolve::needed_by(index, &installed, &all)
+}
+
+/// Every package the archive has another version of, or only those of
+/// them in `only`. With `progress`, how it goes as `Progress` lines.
+fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::Result<()> {
     need_root(layout)?;
-    update(layout, true)?;
+    let mut told = Progress::new(progress);
+    told.say("preparing", 0, 0, "-", 0, 0);
+    // The lists as they were last read, when they can't be read again
+    // now: what was found out of date then is still worth installing.
+    if let Err(error) = update(layout, !progress) {
+        if !layout.state().join("lists/index").exists() {
+            return Err(error);
+        }
+        eprintln!("pkg: {error}; going on with the lists read before.");
+    }
     let index = archive(layout)?;
     let mut db = Db::open(&layout.state());
-    let newer: Vec<String> = db
+    let outdated: HashSet<String> = db
         .installed
         .iter()
         .filter(|(n, i)| index.get(n).is_some_and(|p| p.version != i.version))
         .map(|(n, _)| n.clone())
         .collect();
-    if newer.is_empty() {
-        println!("Everything is up to date.");
+    // Those chosen, with the upgrades they need; or all of them.
+    let newer: Vec<String> = if only.is_empty() {
+        let mut all: Vec<String> = outdated.iter().cloned().collect();
+        all.sort();
+        all
+    } else {
+        resolve::with_needs(&index, &outdated, only)
+    };
+    // And what they, and everything else installed, need and don't have:
+    // installed first, before what needs it.
+    let installed: HashSet<String> = db.installed.keys().cloned().collect();
+    let mut of: Vec<String> = db.installed.keys().cloned().collect();
+    of.extend(newer.iter().cloned());
+    let fresh = resolve::needed_by(&index, &installed, &of);
+    if newer.is_empty() && fresh.is_empty() {
+        if !progress {
+            println!("Everything is up to date.");
+        }
         return Ok(());
     }
-    if !ask(&format!("Upgrade {} packages?", newer.len()), yes) {
+    let question = if fresh.is_empty() {
+        format!("Upgrade {} packages?", newer.len())
+    } else {
+        format!("Upgrade {} packages, and install {} they need?", newer.len(), fresh.len())
+    };
+    if !ask(&question, yes) {
         return Ok(());
     }
+    let newer: Vec<String> = fresh.iter().cloned().chain(newer).collect();
+    // How far along, by bytes: each package's download, and a quarter as
+    // much again for putting it in place.
+    let weight = |p: &Package| p.size.max(1) as f64 * 1.25;
+    let all: f64 = newer.iter().filter_map(|n| index.get(n)).map(weight).sum::<f64>().max(1.0);
+    let mut before_this = 0.0;
+    let count = newer.len();
     let mut libraries = false;
-    for name in newer {
+    for (i, name) in newer.into_iter().enumerate() {
         let Some(p) = index.get(&name) else {
             continue;
         };
-        println!("{} {}", p.name, p.version);
+        if !progress {
+            println!("{} {}", p.name, p.version);
+        }
+        let size = p.size.max(1) as f64;
+        told.say("downloading", i + 1, count, &name, 0, percent(before_this, all));
         let before: HashSet<PathBuf> = db.files(&name).into_iter().collect();
-        let bytes = Source::Archive.bytes(layout, p)?;
-        let made = put(layout, &bytes)?;
+        let file = Source::Archive.file_counting(layout, p, &mut |done| {
+            let done = (done as f64).min(size);
+            told.say("downloading", i + 1, count, &name, percent(done, size), percent(before_this + done, all));
+        })?;
+        told.say("installing", i + 1, count, &name, 100, percent(before_this + size, all));
+        let made = put(layout, &file)?;
+        Source::Archive.forget(layout, p);
         libraries |= made.iter().any(|f| f.to_string_lossy().contains(".so"));
         let now: HashSet<&PathBuf> = made.iter().collect();
         for old in before.iter().filter(|f| !now.contains(f) && !f.starts_with(&layout.etc)) {
@@ -642,10 +864,49 @@ fn upgrade(layout: &Layout, yes: bool) -> io::Result<()> {
         let asked = db.installed.get(&name).is_some_and(|i| i.asked);
         db.installed.insert(name, Installed { version: p.version.clone(), asked });
         db.save()?;
+        before_this += weight(p);
     }
+    told.say("finishing", count, count, "-", 100, 99);
     finish(layout, libraries);
-    println!("Done.");
+    if !progress {
+        println!("Done.");
+    }
     Ok(())
+}
+
+fn percent(part: f64, whole: f64) -> u32 {
+    ((part / whole.max(1.0)) * 100.0).clamp(0.0, 100.0) as u32
+}
+
+/// How an upgrade goes, for Settings (saule-system's packages.rs), one
+/// line each time any of it changes:
+///
+///   progress STAGE INDEX COUNT NAME PERCENT ALL
+///
+/// STAGE is preparing (reading the lists), downloading, installing or
+/// finishing; INDEX of COUNT the package NAME; PERCENT how far that one
+/// is, ALL how far the whole is.
+struct Progress {
+    on: bool,
+    last: String,
+}
+
+impl Progress {
+    fn new(on: bool) -> Progress {
+        Progress { on, last: String::new() }
+    }
+
+    fn say(&mut self, stage: &str, index: usize, count: usize, name: &str, one: u32, all: u32) {
+        if !self.on {
+            return;
+        }
+        let line = format!("progress {stage} {index} {count} {name} {one} {all}");
+        if line != self.last {
+            println!("{line}");
+            let _ = io::stdout().flush();
+            self.last = line;
+        }
+    }
 }
 
 // ---- for building the system -------------------------------------------
@@ -670,10 +931,9 @@ fn fetch(layout: &Layout, words: &[String]) -> io::Result<()> {
         let Some(p) = index.get(name) else {
             continue;
         };
-        let bytes = Source::Archive.bytes(layout, p)?;
+        let from = Source::Archive.file(layout, p)?;
         let file = Path::new(&p.filename).file_name().map(|n| n.to_owned()).unwrap_or_default();
-        fs::write(dir.join(file), &bytes)?;
-        total += bytes.len() as u64;
+        total += fs::copy(&from, dir.join(file))?;
         lines.push_str(&index::compact(p));
         lines.push('\n');
     }

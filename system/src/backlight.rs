@@ -8,13 +8,28 @@
 //!
 //! How it stands, in `display`:
 //!
-//!   brightness 0..100|none     none: no backlight to set (a desktop's
-//!                              monitor, a virtual machine)
+//!   brightness 0..100|none     the brightness chosen; none: no backlight
+//!                              to set (a desktop's monitor, a virtual
+//!                              machine)
 //!
-//! The request: `brightness 0..100`. Nothing asked for is dark: the
-//! lowest is the dimmest the screen can still be read at. Dark is its
-//! own request, `screen off` (and `screen on`): the light's power, as a
-//! tablet's power button turns the screen off.
+//! The requests:
+//!
+//!   brightness 0..100   the brightness chosen (Settings, Control Centre,
+//!                       the keys), kept in /data/system/brightness and
+//!                       had again at the next start. Nothing asked for is
+//!                       dark: the lowest is the dimmest the screen can
+//!                       still be read at.
+//!   dim 1..100          how much of the chosen brightness the light has
+//!                       for now: the window manager's dimming (left
+//!                       alone, on the battery), never kept. 100: all.
+//!   screen off|on       the light's power, as a tablet's power button
+//!                       turns the screen off; on, it is the chosen
+//!                       brightness dimmed as asked.
+//!
+//! What the light has is always worked out from the chosen brightness and
+//! the dimming, never read back from the light: a dimming over another,
+//! or the screen turned off while dimmed, can't take the dimmed light for
+//! the chosen one, which went down further each time.
 
 use std::cell::Cell;
 use std::fs;
@@ -23,36 +38,89 @@ use std::path::{Path, PathBuf};
 use crate::files;
 
 const FOLDER: &str = "/sys/class/backlight";
+const KEPT: &str = "/data/system/brightness";
+
+/// The least a dimming takes the light down to, in hundredths, where the
+/// chosen brightness is above it: what can still be read.
+const DIMMEST: u32 = 5;
 
 pub struct Backlight {
     folder: Option<PathBuf>,
-    /// The brightness the light had when the screen was turned off, to
-    /// have again when it is turned on.
-    before_off: Cell<Option<u32>>,
+    /// The brightness chosen, in hundredths.
+    chosen: Cell<u32>,
+    /// How much of it the light has for now, in hundredths.
+    dim: Cell<u32>,
+    off: Cell<bool>,
 }
 
 pub fn start() -> Backlight {
+    let folder = find(Path::new(FOLDER));
+    // The one kept, or, the first time, what the light has now.
+    let now = folder.as_ref().and_then(|folder| {
+        let most = number(&folder.join("max_brightness"))?;
+        Some(percent(number(&folder.join("brightness"))?, most))
+    });
+    let kept = fs::read_to_string(KEPT).ok().and_then(|text| text.trim().parse::<u32>().ok());
     let backlight = Backlight {
-        folder: find(Path::new(FOLDER)),
-        before_off: Cell::new(None),
+        folder,
+        chosen: Cell::new(kept.or(now).unwrap_or(100).min(100)),
+        dim: Cell::new(100),
+        off: Cell::new(false),
     };
+    if kept.is_some() {
+        backlight.light();
+    }
     backlight.say();
     backlight
 }
 
 impl Backlight {
     pub fn ask(&self, rest: &str) {
-        let (Some(folder), Ok(percent)) = (&self.folder, rest.trim().parse::<u32>()) else {
+        let (Some(_), Ok(percent)) = (&self.folder, rest.trim().parse::<u32>()) else {
             return;
         };
-        if let Some(most) = number(&folder.join("max_brightness")) {
-            let _ = fs::write(folder.join("brightness"), raw(percent, most).to_string());
+        let percent = percent.min(100);
+        if percent != self.chosen.get() {
+            self.chosen.set(percent);
+            // Only the page cache until the kernel writes it out: a
+            // slider dragged costs no writes to the drive of its own.
+            if Path::new("/data/system").is_dir() {
+                let _ = fs::write(KEPT, format!("{percent}\n"));
+            }
         }
+        self.light();
         self.say();
     }
 
+    /// `dim 1..100`: the window manager's dimming.
+    pub fn dim(&self, rest: &str) {
+        let Ok(share) = rest.trim().parse::<u32>() else {
+            return;
+        };
+        let share = share.clamp(1, 100);
+        if share != self.dim.get() {
+            self.dim.set(share);
+            self.light();
+        }
+    }
+
+    /// The light as the chosen brightness and the dimming have it, unless
+    /// the screen is off.
+    fn light(&self) {
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        if self.off.get() {
+            return;
+        }
+        if let Some(most) = number(&folder.join("max_brightness")) {
+            let to = lit(self.chosen.get(), self.dim.get());
+            let _ = fs::write(folder.join("brightness"), raw(to, most).to_string());
+        }
+    }
+
     /// `screen off`: the backlight's power cut, as a tablet's power
-    /// button does, its brightness kept for `screen on`. Where there is no
+    /// button does; `screen on`, lit as chosen and dimmed. Where there is no
     /// backlight (a monitor, a virtual machine) nothing is done: the
     /// window manager covers the screen in black either way, and powers
     /// the screen down where the driver can.
@@ -68,34 +136,33 @@ impl Backlight {
         // The framebuffer blanking levels: 0 on, 4 powered down.
         match rest.trim() {
             "off" => {
-                if self.before_off.get().is_none() {
-                    self.before_off.set(number(&brightness));
-                }
+                self.off.set(true);
                 let _ = fs::write(folder.join("bl_power"), "4");
                 let _ = fs::write(&brightness, "0");
             }
             "on" => {
+                self.off.set(false);
                 let _ = fs::write(folder.join("bl_power"), "0");
-                if let Some(was) = self.before_off.take() {
-                    let _ = fs::write(&brightness, was.to_string());
-                }
+                self.light();
             }
             _ => {}
         }
     }
 
     fn say(&self) {
-        let now = self.folder.as_ref().and_then(|folder| {
-            let most = number(&folder.join("max_brightness"))?;
-            let is = number(&folder.join("brightness"))?;
-            Some(percent(is, most))
-        });
-        let line = match now {
-            Some(percent) => format!("brightness {percent}"),
+        let line = match &self.folder {
+            Some(_) => format!("brightness {}", self.chosen.get()),
             None => "brightness none".to_string(),
         };
         files::say("display", &[line]);
     }
+}
+
+/// The light, in hundredths, for the brightness `chosen` dimmed to `dim`
+/// hundredths of it: never under `DIMMEST` by the dimming alone.
+fn lit(chosen: u32, dim: u32) -> u32 {
+    let dimmed = (chosen * dim.min(100) + 50) / 100;
+    dimmed.max(chosen.min(DIMMEST))
 }
 
 fn number(path: &Path) -> Option<u32> {
@@ -150,6 +217,16 @@ mod tests {
         assert_eq!(percent(469, 937), 50);
         assert_eq!(percent(7, 7), 100);
         assert_eq!(percent(9000, 7), 100);
+    }
+
+    #[test]
+    fn the_light_is_the_chosen_brightness_dimmed_and_never_dimmed_past_reading() {
+        assert_eq!(lit(62, 100), 62);
+        assert_eq!(lit(62, 30), 19);
+        assert_eq!(lit(62, 75), 47);
+        assert_eq!(lit(62, 1), 5);
+        assert_eq!(lit(3, 30), 3);
+        assert_eq!(lit(0, 100), 0);
     }
 
     #[test]

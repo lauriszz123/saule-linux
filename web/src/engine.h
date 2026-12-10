@@ -64,6 +64,9 @@ void sw_page_choose_option(SwPage *page, int index);
 void sw_page_find(SwPage *page, const char *text, int backwards);
 void sw_page_zoom(SwPage *page, double level);
 double sw_page_zoom_level(SwPage *page);
+void sw_set_dark(int dark);
+void sw_page_magnify(SwPage *page, double by, double x, double y);
+double sw_page_magnification(SwPage *page);
 
 void sw_free(void *pointer);
 

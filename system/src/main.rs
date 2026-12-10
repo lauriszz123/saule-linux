@@ -22,6 +22,7 @@
 //!   bluetooth
 //!   update
 //!   report
+//!   apps
 //!
 //! Files rather than a socket because a Saule program can read and write
 //! them with nothing but `Io`, and because how things stand is then there
@@ -37,8 +38,9 @@
 //!   volume 0..100            the sound card's volume (`sound.rs`)
 //!   mute 0|1
 //!   input 0..100             the microphone's level; `input-mute 0|1`
-//!   output N                 play through sound card N
+//!   output ID                play through `card:N` or `bt:ADDRESS`
 //!   brightness 0..100        the screen's backlight (`backlight.rs`)
+//!   dim 1..100               how much of it the light has for now
 //!   screen on|off            its light on or off (a tablet's power button)
 //!   eject DEVICE             let go of a drive that is plugged in
 //!                            (`disks.rs`)
@@ -56,6 +58,9 @@
 //!   wifi scan                look for networks again
 //!   wifi join SSID[<tab>PASSWORD]
 //!   wifi forget SSID
+//!   apps install PACKAGE     an app from Ubuntu's archive (`apps.rs`)
+//!   apps file PASSWORD<tab>PATH   a downloaded `.deb` or AppImage
+//!   apps remove ID           an app installed either way
 //!
 //! Usage: saule-system [ACCOUNT]    the session's account (default: display)
 
@@ -68,6 +73,8 @@ mod files;
 mod form;
 mod login;
 mod network;
+mod packages;
+mod apps;
 mod power;
 mod report;
 mod requests;
@@ -97,8 +104,10 @@ fn main() {
     let backlight = backlight::start();
     let disks = disks::start(person.or(owner));
     let clock = clock::start();
-    let bluetooth = bluetooth::start();
+    let bluetooth = bluetooth::start(sound.clone());
     let update = update::start();
+    let packages = packages::start();
+    let apps = apps::start();
     // The command-line tools the system comes with, where some are missing.
     tools::start();
     let mut report = report::start();
@@ -118,11 +127,26 @@ fn main() {
             "power" => power::ask(rest),
             "volume" | "mute" | "input" | "input-mute" | "output" => sound.ask(word, rest),
             "brightness" => backlight.ask(rest),
+            "dim" => backlight.dim(rest),
             "screen" => backlight.screen(rest),
             "eject" | "mount" | "erase" => disks.ask(word, rest),
             "clock" => clock.ask(rest),
             "bluetooth" => bluetooth.ask(rest),
             "update" => update.ask(rest),
+            "packages" => packages.ask(rest),
+            // A package from a file can put anything anywhere, as root:
+            // the person's password first, as a Mac asks for it.
+            "apps" => match rest.strip_prefix("file ") {
+                Some(given) => {
+                    let (password, path) = given.split_once('\t').unwrap_or(("", given));
+                    if login.allows(password) {
+                        apps.ask(&format!("file {path}"));
+                    } else {
+                        apps.refuse();
+                    }
+                }
+                None => apps.ask(rest),
+            },
             "report" => report.ask(rest),
             "unlock" | "password" | "person" => login.ask(word, rest),
             "wifi" => wifi.ask(rest),

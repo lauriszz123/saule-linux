@@ -109,6 +109,12 @@ impl Login {
             .filter(|line| !line.is_empty())
     }
 
+    /// Whether `password` is the person's, for something only they may
+    /// ask for (an app installed from a file: `apps.rs`).
+    pub fn allows(&mut self, password: &str) -> bool {
+        self.right(password)
+    }
+
     /// Whether `password` is the person's. With no password kept, any is.
     fn right(&mut self, password: &str) -> bool {
         let right = match self.kept() {

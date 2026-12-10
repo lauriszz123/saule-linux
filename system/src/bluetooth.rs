@@ -2,10 +2,22 @@
 //!
 //! BlueZ does Bluetooth on Linux: its daemon, `bluetoothd`, finds, pairs
 //! and connects, with the kernel's half under it. It is spoken to over
-//! D-Bus, so a D-Bus daemon runs for it, on a bus only root may use.
+//! D-Bus, so a D-Bus daemon runs for it, on a bus only root may use,
+//! with settings of its own (`BUS_SETTINGS`): Ubuntu's `dbus` package,
+//! installed over /usr with the programs that need it, brings the
+//! distribution's, which run the bus as a `messagebus` account this
+//! system doesn't have, and the bus then never starts.
 //! Both are started here, when the machine has a radio and the image has
 //! them (`scripts/fetch-bluetooth.sh`), and asked through BlueZ's own
 //! command-line client, `bluetoothctl`, one command at a time.
+//!
+//! A speaker or headphones are played to through BlueALSA (`bluealsa`,
+//! on the same bus), which BlueZ hands a connected device's sound to.
+//! Programs don't speak to it: they play into the loopback sound card,
+//! and sound.rs sends what comes out of it to the output chosen, one of
+//! them the device (`Sound::speakers`, told of each that plays sound). So
+//! a program in a sandbox (Web's pages) plays to a speaker with no more
+//! than it already has.
 //!
 //! What was paired is BlueZ's to keep (`/var/lib/bluetooth`), which is
 //! made a folder on the data disk, so that a mouse paired once is there
@@ -35,11 +47,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::files;
+use crate::sound::{Sound, Speaker};
 
 const CLIENT: &str = "/usr/bin/bluetoothctl";
 const DAEMON: &str = "/usr/sbin/bluetoothd";
 const BUS: &str = "/usr/bin/dbus-daemon";
+/// BlueALSA: the daemon, and its client (to see which devices have sound).
+const AUDIO: &str = "/usr/bin/bluealsa";
+const AUDIO_CLIENT: &str = "/usr/bin/bluealsa-cli";
+/// How long after a device connects its sound is looked for: BlueALSA
+/// has it a moment after BlueZ says it is connected.
+const SOUND_COMES: Duration = Duration::from_secs(20);
 const BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
+const BUS_CONFIG: &str = "/run/dbus/saule-system.conf";
 const KEPT: &str = "/data/bluetooth";
 const STATE: &str = "/var/lib/bluetooth";
 const RADIO_SWITCHES: &str = "/sys/class/rfkill";
@@ -51,6 +71,12 @@ const SETTINGS: &str = "/etc/bluetooth/main.conf";
 /// How long a search for devices goes on, and how long pairing may take
 /// (somebody has to type digits on a keyboard).
 const SEARCH: Duration = Duration::from_secs(15);
+/// What bluetoothd says (it writes to its error output as well as the
+/// system log there isn't, kept in the foreground) and what each search
+/// found, for a report (`report.rs`): a radio that finds nothing says
+/// there why. Begun again past `LOG_MOST` bytes.
+pub const LOG: &str = "/run/saule/bluetooth.log";
+const LOG_MOST: u64 = 256 * 1024;
 const PAIRING: u64 = 60;
 /// How long the client may take to answer, and to connect a device.
 const ANSWER: Duration = Duration::from_secs(8);
@@ -65,13 +91,20 @@ struct Stands {
     scanning_until: Option<Instant>,
     /// The device being paired, and the digits to type on it, if any.
     passkey: Option<(String, String)>,
+    /// BlueALSA's daemon.
+    audio: Option<Child>,
+    /// The devices connected that play sound, as last found.
+    speakers: Vec<Speaker>,
+    /// The devices connected as last seen, and when that last changed.
+    connected: Vec<String>,
+    connected_at: Option<Instant>,
 }
 
 #[derive(Clone)]
-pub struct Bluetooth(Arc<Mutex<Stands>>);
+pub struct Bluetooth(Arc<Mutex<Stands>>, Sound);
 
-pub fn start() -> Bluetooth {
-    let bluetooth = Bluetooth(Arc::new(Mutex::new(Stands::default())));
+pub fn start(sound: Sound) -> Bluetooth {
+    let bluetooth = Bluetooth(Arc::new(Mutex::new(Stands::default())), sound);
     files::say("bluetooth", &["radio none".to_string()]);
     if !Path::new(CLIENT).exists() || !Path::new(DAEMON).exists() {
         return bluetooth;
@@ -113,11 +146,12 @@ impl Bluetooth {
     /// the search when it ends.
     fn scan(&self) {
         let seconds = SEARCH.as_secs().to_string();
+        note("looking for devices");
         let started = Command::new(CLIENT)
             .args(["--timeout", &seconds, "scan", "on"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log())
+            .stderr(log())
             .spawn();
         if let (Ok(mut child), Ok(mut stands)) = (started, self.0.lock()) {
             stands.scanning_until = Some(Instant::now() + SEARCH);
@@ -258,17 +292,69 @@ impl Bluetooth {
                 lines.push(format!("passkey\t{address}\t{digits}"));
             }
         }
+        let mut connected = Vec::new();
         if powered {
             for (address, name) in devices(&output(&["devices"]).unwrap_or_default()) {
                 let info = output(&["info", &address]).unwrap_or_default();
+                let on = value(&info, "Connected") == "yes";
+                if on {
+                    connected.push((address.clone(), name.clone()));
+                }
                 lines.push(format!(
                     "device\t{address}\t{}\t{}\t{name}",
                     u8::from(value(&info, "Paired") == "yes"),
-                    u8::from(value(&info, "Connected") == "yes"),
+                    u8::from(on),
                 ));
             }
         }
         files::say("bluetooth", &lines);
+        self.follow_sound(connected);
+    }
+
+    /// Tell the sound which connected devices play sound (a speaker,
+    /// headphones): looked for with BlueALSA for a while after a device
+    /// connects, and a device gone dropped at once.
+    fn follow_sound(&self, connected: Vec<(String, String)>) {
+        let Ok(mut stands) = self.0.lock() else {
+            return;
+        };
+        let addresses: Vec<String> = connected.iter().map(|(address, _)| address.clone()).collect();
+        if stands.connected != addresses {
+            stands.connected = addresses.clone();
+            stands.connected_at = Some(Instant::now());
+        }
+        let mut speakers: Vec<Speaker> = stands
+            .speakers
+            .iter()
+            .filter(|speaker| addresses.contains(&speaker.address))
+            .cloned()
+            .collect();
+        // Asking BlueALSA is a program run, not to be done every few
+        // seconds for as long as a mouse is connected.
+        let recently = stands.connected_at.is_some_and(|at| at.elapsed() < SOUND_COMES);
+        if recently && !connected.is_empty() && Path::new(AUDIO_CLIENT).exists() {
+            let pcms = output_of(Command::new(AUDIO_CLIENT).arg("list-pcms"), ANSWER).unwrap_or_default();
+            speakers = connected
+                .iter()
+                .filter_map(|(address, name)| {
+                    Some(Speaker {
+                        address: address.clone(),
+                        name: name.clone(),
+                        pcm: sink_of(&pcms, address)?,
+                    })
+                })
+                .collect();
+        }
+        if speakers != stands.speakers {
+            for speaker in &speakers {
+                if !stands.speakers.contains(speaker) {
+                    note(&format!("sound: {} plays sound", speaker.address));
+                }
+            }
+            stands.speakers = speakers.clone();
+        }
+        drop(stands);
+        self.1.speakers(speakers);
     }
 }
 
@@ -288,8 +374,10 @@ fn keep_running(stands: &mut Stands) -> bool {
         if !Path::new("/etc/machine-id").exists() {
             let _ = fs::write("/etc/machine-id", machine_id());
         }
+        let _ = fs::write(BUS_CONFIG, BUS_SETTINGS);
         stands.bus = Command::new(BUS)
-            .args(["--system", "--nofork", "--nopidfile"])
+            .args(["--nofork", "--nopidfile"])
+            .arg(format!("--config-file={BUS_CONFIG}"))
             .stdin(Stdio::null())
             .spawn()
             .ok();
@@ -305,14 +393,83 @@ fn keep_running(stands: &mut Stands) -> bool {
         keep_pairings();
         let _ = fs::create_dir_all("/etc/bluetooth");
         let _ = fs::write(SETTINGS, settings(wanted_on(Path::new(CHOICE))));
+        note("bluetoothd started");
         stands.daemon = Command::new(DAEMON)
             .arg("--nodetach")
             .stdin(Stdio::null())
+            .stdout(log())
+            .stderr(log())
+            .spawn()
+            .ok();
+    }
+    // BlueALSA, once BlueZ is there to hand it devices' sound.
+    if alive(&mut stands.daemon) && !alive(&mut stands.audio) && Path::new(AUDIO).exists() {
+        note("bluealsa started");
+        stands.audio = Command::new(AUDIO)
+            .args(["-p", "a2dp-source"])
+            .stdin(Stdio::null())
+            .stdout(log())
+            .stderr(log())
             .spawn()
             .ok();
     }
     alive(&mut stands.daemon)
 }
+
+/// Whether BlueALSA's list of its sound streams (`bluealsa-cli
+/// list-pcms`: "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink")
+/// has one to play to on `address`.
+/// BlueALSA's PCM that plays to the device at `address`, if it has one.
+fn sink_of(pcms: &str, address: &str) -> Option<String> {
+    let device = format!("/dev_{}/", address.replace(':', "_"));
+    pcms.lines()
+        .map(str::trim)
+        .find(|line| line.contains(&device) && line.ends_with("/a2dpsrc/sink"))
+        .map(str::to_string)
+}
+
+/// Where a program's output goes to be kept in `LOG`.
+fn log() -> Stdio {
+    if fs::metadata(LOG).is_ok_and(|m| m.len() > LOG_MOST) {
+        let _ = fs::remove_file(LOG);
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null())
+}
+
+/// A line of saule-system's own in `LOG`, with the seconds since start.
+fn note(what: &str) {
+    let up = fs::read_to_string("/proc/uptime").unwrap_or_default();
+    let up = up.split_whitespace().next().unwrap_or("?");
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(LOG) {
+        let _ = writeln!(file, "[{up}] saule-system: {what}");
+    }
+}
+
+/// The bus's settings: a system bus that root alone may connect to and
+/// say anything on. Its two users are bluetoothd and bluetoothctl, both
+/// run from here; the session is not one.
+const BUS_SETTINGS: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <deny user="*"/>
+    <allow user="root"/>
+  </policy>
+  <policy user="root">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+"#;
 
 /// Where BlueZ keeps what was paired: on the data disk when there is
 /// one, for root alone, since it holds the keys devices are trusted by.
@@ -437,7 +594,7 @@ fn output_of(command: &mut Command, limit: Duration) -> Option<String> {
 }
 
 /// The client colours what it prints: without the escape sequences.
-fn strip_colours(text: &str) -> String {
+pub fn strip_colours(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -551,12 +708,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_bus_runs_as_root_on_its_own_settings() {
+        // An account of the distribution's (messagebus) would end it at
+        // once: this system has none.
+        assert!(!BUS_SETTINGS.contains("<user>"));
+        assert!(BUS_SETTINGS.contains(BUS_SOCKET));
+    }
+
+    #[test]
     fn what_the_client_prints_is_read_without_its_colours() {
         let show = "Controller 00:1A:7D:DA:71:13 (public)\n\tName: saule\n\t\u{1b}[0;94mPowered: yes\u{1b}[0m\n\tDiscoverable: no\n";
         let plain = strip_colours(show);
         assert_eq!(value(&plain, "Powered"), "yes");
         assert_eq!(value(&plain, "Name"), "saule");
         assert_eq!(value(&plain, "Pairable"), "");
+    }
+
+    #[test]
+    fn a_speaker_is_one_blue_alsa_can_play_to() {
+        let pcms = "/org/bluealsa/hci0/dev_00_1A_7D_DA_71_13/a2dpsrc/sink\n/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsnk/source\n";
+        assert_eq!(
+            sink_of(pcms, "00:1A:7D:DA:71:13").as_deref(),
+            Some("/org/bluealsa/hci0/dev_00_1A_7D_DA_71_13/a2dpsrc/sink")
+        );
+        assert_eq!(sink_of(pcms, "11:22:33:44:55:66"), None);
+        assert_eq!(sink_of(pcms, "AA:BB:CC:DD:EE:FF"), None);
+        assert_eq!(sink_of("", "00:1A:7D:DA:71:13"), None);
     }
 
     #[test]

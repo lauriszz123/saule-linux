@@ -178,16 +178,8 @@ fn draws_here(exec: &str) -> bool {
     let Some(program) = words(exec).into_iter().next() else {
         return false;
     };
-    let path = if program.contains('/') {
-        PathBuf::from(&program)
-    } else {
-        let Some(found) = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).map(|d| d.join(&program)).find(|f| f.is_file()))
-            .flatten()
-        else {
-            return false;
-        };
-        found
+    let Some(path) = found(&program) else {
+        return false;
     };
     let Ok(bytes) = fs::read(&path) else {
         return false;
@@ -198,6 +190,21 @@ fn draws_here(exec: &str) -> bool {
     WAYLAND_SPEAKERS
         .iter()
         .any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+/// Where `program` is: itself with a slash in it, or in the PATH, or in
+/// /usr/games, where Debian puts its games (Mines is /usr/games/gnome-mines
+/// and its entry says only `gnome-mines`) and which a session's PATH need
+/// not have.
+fn found(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        return Some(PathBuf::from(program));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/usr/games", "/usr/local/games"].map(PathBuf::from))
+        .map(|d| d.join(program))
+        .find(|f| f.is_file())
 }
 
 /// The command an `Exec` line runs, as words: its field codes (`%U`, the
@@ -251,6 +258,9 @@ pub fn open(id: &str) -> bool {
     };
     let words = words(&app.exec);
     let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    let Some(program) = found(program) else {
         return false;
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
