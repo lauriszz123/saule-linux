@@ -46,6 +46,8 @@
 
 #include <epoxy/egl.h>
 #include <gbm.h>
+#include <glib/gstdio.h>
+#include <gst/gst.h>
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 
@@ -271,6 +273,70 @@ static WebKitUserContentManager *page_content(void)
         webkit_user_script_unref(script);
     }
     return content;
+}
+
+/* GStreamer's list of what it has, kept in the app's cache under a name
+ * of when the system's plugins and graphics drivers last changed, and
+ * made here, in the app's own process, which sees the graphics chip: a
+ * list made where VA-API found no chip, or before its driver was
+ * installed, was kept and read by every page after, which then decoded
+ * all video on the processor. Which of VA-API's decoders there are is
+ * said where a report finds it. */
+static void prepare_video(const char *cache_dir)
+{
+    if (!g_getenv("GST_REGISTRY") && cache_dir && *cache_dir) {
+        GStatBuf plugins = { 0 }, drivers = { 0 };
+        g_stat("/usr/lib/x86_64-linux-gnu/gstreamer-1.0", &plugins);
+        g_stat("/usr/lib/x86_64-linux-gnu/dri", &drivers);
+        char *dir = g_build_filename(cache_dir, "gstreamer", NULL);
+        g_mkdir_with_parents(dir, 0700);
+        char *name = g_strdup_printf("registry-%ld-%ld.bin", (long)plugins.st_mtime, (long)drivers.st_mtime);
+        /* Older lists go. */
+        GDir *folder = g_dir_open(dir, 0, NULL);
+        if (folder) {
+            const char *entry;
+            while ((entry = g_dir_read_name(folder))) {
+                if (g_str_has_prefix(entry, "registry-") && strcmp(entry, name) != 0) {
+                    char *old = g_build_filename(dir, entry, NULL);
+                    g_unlink(old);
+                    g_free(old);
+                }
+            }
+            g_dir_close(folder);
+        }
+        char *path = g_build_filename(dir, name, NULL);
+        g_setenv("GST_REGISTRY", path, TRUE);
+        g_free(path);
+        g_free(name);
+        g_free(dir);
+    }
+    gst_init(NULL, NULL);
+    static const char *decoders[] = { "vah264dec", "vah265dec", "vavp8dec", "vavp9dec", "vaav1dec" };
+    GString *found = g_string_new(NULL);
+    for (unsigned i = 0; i < G_N_ELEMENTS(decoders); i++) {
+        GstElementFactory *factory = gst_element_factory_find(decoders[i]);
+        if (factory) {
+            g_string_append_printf(found, "%s%s", found->len ? " " : "", decoders[i]);
+            gst_object_unref(factory);
+        }
+    }
+    g_printerr("web: video decoded on the graphics chip: %s\n",
+        found->len ? found->str : "none (no VA-API decoder: the processor decodes)");
+    g_string_free(found, TRUE);
+}
+
+/* A setting of WebKit's that is not in its API, by name, turned off. */
+static void feature_off(WebKitSettings *settings, const char *name)
+{
+    WebKitFeatureList *all = webkit_settings_get_all_features();
+    for (gsize i = 0; i < webkit_feature_list_get_length(all); i++) {
+        WebKitFeature *feature = webkit_feature_list_get(all, i);
+        if (g_strcmp0(webkit_feature_get_identifier(feature), name) == 0) {
+            webkit_settings_set_feature_enabled(settings, feature, FALSE);
+            break;
+        }
+    }
+    webkit_feature_list_unref(all);
 }
 
 static gboolean paints_on_gpu(void)
@@ -1067,9 +1133,11 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     small = small_computer();
     /* A video decoded on the chip where it can be: VA-API's decoders
      * before the processor's (an absent one is passed over). */
-    if (gpu_paints)
+    if (gpu_paints) {
         g_setenv("GST_PLUGIN_FEATURE_RANK",
             "vah264dec:MAX,vah265dec:MAX,vavp8dec:MAX,vavp9dec:MAX,vaav1dec:MAX,vampeg2dec:MAX", FALSE);
+        prepare_video(cache_dir);
+    }
     if (small) {
         g_setenv("JSC_useFTLJIT", "false", FALSE);
         /* A video's data kept ahead and behind: WebKit's own is 300 MB,
@@ -1207,6 +1275,10 @@ SwPage *sw_page_new(int width, int height, double scale)
         "media-playback-requires-user-gesture", TRUE,
         "javascript-can-open-windows-automatically", FALSE,
         NULL);
+    /* Each frame composited whole, not only where WebKit thinks it
+     * changed: on YouTube a video that moved with its card was left
+     * where it was, and the card's old picture around it. */
+    feature_off(settings, "UseDamagingInformationForCompositing");
     page->web = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
         "display", the_display,
         "network-session", the_session,
