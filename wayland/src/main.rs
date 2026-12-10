@@ -180,6 +180,7 @@ fn run() -> Result<(), String> {
             state.said(key, said);
         }
         state.pinch_due();
+        state.configure_due();
         let windows = state.windows.len();
         for id in state.display.service(windows).opened {
             if !apps::open(&id) {

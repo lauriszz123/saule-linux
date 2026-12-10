@@ -107,7 +107,15 @@ pub struct Window {
     gpu_failed: bool,
     /// The app's process, where the connection says (`ending`).
     pid: Option<i32>,
+    /// Since when its first commit has waited for the window manager to
+    /// say its size: told in its first configure, so that the app draws
+    /// its first frame at the size it is shown at, not one of its own
+    /// that the window is then resized from (`configure_due`).
+    waiting: Option<std::time::Instant>,
 }
+
+/// How long a new window's first configure waits for its size.
+const SIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct ClientState {
@@ -256,10 +264,23 @@ impl State {
 
     /// How long the main loop may wait: not past the end of a pinch.
     pub fn wait_ms(&self) -> i32 {
-        if self.pinch.is_some() {
+        if self.pinch.is_some() || self.windows.iter().any(|w| w.waiting.is_some()) {
             50
         } else {
             1000
+        }
+    }
+
+    /// New windows whose size the window manager hasn't said in time:
+    /// configured without one, the app choosing.
+    pub fn configure_due(&mut self) {
+        for window in &mut self.windows {
+            if window.waiting.is_some_and(|since| since.elapsed() >= SIZE_WAIT) {
+                window.waiting = None;
+                if !window.toplevel.is_initial_configure_sent() {
+                    window.toplevel.send_configure();
+                }
+            }
         }
     }
 
@@ -340,6 +361,8 @@ impl State {
                     toplevel.with_pending_state(|state| state.size = Some((w as i32, h as i32).into()));
                     if toplevel.is_initial_configure_sent() {
                         toplevel.send_pending_configure();
+                    } else if self.windows[at].waiting.take().is_some() {
+                        toplevel.send_configure();
                     }
                 }
             }
@@ -959,10 +982,18 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         take_buffer(surface);
-        // A toplevel or popup is first configured once it has committed.
-        for window in &self.windows {
+        // A toplevel or popup is first configured once it has committed:
+        // a toplevel with the size the window manager gives it, waited
+        // for a moment where it hasn't said one yet.
+        for window in &mut self.windows {
             if window.toplevel.wl_surface() == surface && !window.toplevel.is_initial_configure_sent() {
-                window.toplevel.send_configure();
+                let sized = window.toplevel.with_pending_state(|state| state.size.is_some());
+                if sized {
+                    window.waiting = None;
+                    window.toplevel.send_configure();
+                } else if window.waiting.is_none() {
+                    window.waiting = Some(std::time::Instant::now());
+                }
             }
             for popup in &window.popups {
                 if popup.wl_surface() == surface && !popup.is_initial_configure_sent() {
@@ -1031,6 +1062,7 @@ impl XdgShellHandler for State {
             shared_on: false,
             gpu_failed: false,
             title: String::new(),
+            waiting: None,
         });
     }
 
