@@ -340,6 +340,16 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     };
     let mut db = Db::open(&layout.state());
     let mut have: HashSet<String> = db.installed.keys().cloned().collect();
+    // A folder's packages (the stick's, or an update's: the web engine)
+    // go in again where another version of them is installed, as
+    // `upgrade` takes them from the archive: passed over, a newer web
+    // engine an update brought was never installed.
+    if options.from.is_some() {
+        have.retain(|name| match (index.get(name), db.installed.get(name)) {
+            (Some(p), Some(i)) => p.version == i.version,
+            _ => true,
+        });
+    }
     let mut wanted: Vec<String> = if options.all {
         let mut names: Vec<String> = index.packages.keys().cloned().collect();
         names.sort();

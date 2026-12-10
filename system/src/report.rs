@@ -411,6 +411,11 @@ fn gather(notes: &str) -> String {
     text.push_str(&busy(Path::new("/proc")));
 
     section(&mut text, "What each web page process has loaded for video and drawing");
+    text.push_str(&web_engine(
+        &read("/data/system/var/lib/pkg/installed"),
+        Path::new("/data/system/var/cache/pkg/incoming/index").exists(),
+        &read("/run/saule/system/tools"),
+    ));
     text.push_str(&web_loaded(Path::new("/proc")));
 
     section(&mut text, "Memory by program");
@@ -720,6 +725,24 @@ fn memory_by_program(proc: &Path) -> String {
 /// how it plays video and draws: GStreamer's plugins (`libgstva` is the
 /// chip decoding, `libgstlibav` and `libgstvpx` the processor), VA-API and
 /// its driver, Mesa's drivers, libvpx and libavcodec.
+/// Which web engine is installed (pkg's list of what is), whether an
+/// update's is still waiting to go in, and how the install stands.
+fn web_engine(installed: &str, waiting: bool, tools: &str) -> String {
+    let version = installed
+        .lines()
+        .find_map(|line| line.strip_prefix("saule-webkit\t"))
+        .and_then(|rest| rest.split('\t').next())
+        .unwrap_or("none");
+    let state = tools
+        .lines()
+        .find_map(|line| line.strip_prefix("state\t"))
+        .unwrap_or("unknown");
+    format!(
+        "  engine installed: saule-webkit {version}; an update's waiting to go in: {}; tools: {state}\n",
+        if waiting { "yes" } else { "no" }
+    )
+}
+
 fn web_loaded(proc: &Path) -> String {
     let mut text = String::new();
     let mut pids: Vec<u32> = fs::read_dir(proc)
@@ -1162,6 +1185,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_web_engine_is_named_with_its_version() {
+        let installed = "libfoo\t1.0\tneeded\nsaule-webkit\t2.54.4-saule202612102050\tasked\n";
+        let said = web_engine(installed, true, "state\tinstalling\ncount\t0\n");
+        assert_eq!(
+            said,
+            "  engine installed: saule-webkit 2.54.4-saule202612102050; an update's waiting to go in: yes; tools: installing\n"
+        );
+        assert!(web_engine("", false, "").contains("saule-webkit none;"));
+    }
 
     #[test]
     fn the_nice_is_read_past_a_name_with_spaces() {
