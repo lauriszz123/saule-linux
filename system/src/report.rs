@@ -410,6 +410,9 @@ fn gather(notes: &str) -> String {
     section(&mut text, "Processor time by program, since each started");
     text.push_str(&busy(Path::new("/proc")));
 
+    section(&mut text, "What each web page process has loaded for video and drawing");
+    text.push_str(&web_loaded(Path::new("/proc")));
+
     section(&mut text, "Memory by program");
     text.push_str(&memory_by_program(Path::new("/proc")));
 
@@ -713,6 +716,58 @@ fn memory_by_program(proc: &Path) -> String {
 /// more: the seconds it has, its share of the time since it started (of
 /// one core: two cores busy are 200%), and its command; busiest first. And
 /// the kernel's own time, all of it, from `/proc/stat`.
+/// For each of WebKit's processes, the libraries it has mapped that say
+/// how it plays video and draws: GStreamer's plugins (`libgstva` is the
+/// chip decoding, `libgstlibav` and `libgstvpx` the processor), VA-API and
+/// its driver, Mesa's drivers, libvpx and libavcodec.
+fn web_loaded(proc: &Path) -> String {
+    let mut text = String::new();
+    let mut pids: Vec<u32> = fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .collect();
+    pids.sort_unstable();
+    for pid in pids {
+        let folder = proc.join(pid.to_string());
+        let command = read(&folder.join("cmdline").to_string_lossy()).replace('\0', " ");
+        let command = command.trim();
+        if !command.contains("wpe-webkit-2.0/WPE") || command.starts_with("/usr/bin/bwrap") {
+            continue;
+        }
+        let maps = read(&folder.join("maps").to_string_lossy());
+        let mut names: Vec<&str> = maps
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(5))
+            .filter_map(|path| path.rsplit('/').next())
+            .filter(|name| {
+                name.starts_with("libgst")
+                    && (name.contains("va") || name.contains("libav") || name.contains("vpx") || name.contains("dav1d") || name.contains("openh264") || name.contains("gl"))
+                    || name.ends_with("_drv_video.so")
+                    || name.ends_with("_dri.so")
+                    || name.starts_with("libgallium")
+                    || name.starts_with("libva")
+                    || name.starts_with("libvpx")
+                    || name.starts_with("libavcodec")
+                    || name.starts_with("libdav1d")
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let _ = writeln!(text, "{pid:>5} {command}");
+        if names.is_empty() {
+            let _ = writeln!(text, "      none of them");
+        } else {
+            let _ = writeln!(text, "      {}", names.join(" "));
+        }
+    }
+    if text.is_empty() {
+        text.push_str("no web page process running\n");
+    }
+    text
+}
+
 fn busy(proc: &Path) -> String {
     // The kernel counts in ticks of this many a second (`USER_HZ`), which
     // is 100 on every architecture Saule Linux runs on.

@@ -12,7 +12,11 @@
 //!   /run/saule/spikes.log          each time the processor was busy (half
 //!                                  of all cores or more, or one core
 //!                                  nearly all of it) or waiting for a
-//!                                  disk, the threads that were busy then
+//!                                  disk, the threads that were busy then;
+//!                                  and each minute a program took more
+//!                                  than half a core over (`HOT`), its
+//!                                  threads, which on many cores is busy
+//!                                  without either
 //!
 //! Every two seconds it reads `/proc/stat` and nothing else, unless the
 //! last two seconds were busy: then the threads are looked at, and again
@@ -48,6 +52,11 @@ const LINE_EVERY: u32 = 30;
 const BUSY: f64 = 50.0;
 const ONE_CORE: f64 = 90.0;
 const WAITING: f64 = 25.0;
+
+/// A program this busy over a minute (a share of one core) has its
+/// threads looked at: a video spread over a few threads takes a core
+/// and more of eight without any of them filling one.
+const HOT: f64 = 50.0;
 
 /// How large the files may grow before their older half goes.
 const HISTORY_MOST: u64 = 600 * 1024;
@@ -151,6 +160,22 @@ fn run() {
             usb: usb(Path::new("/sys/bus/usb/devices")),
         });
         append(HISTORY, HISTORY_MOST, &line);
+        if looking.is_none() {
+            if let Some((share, name)) = hottest(&minute_procs, &procs, seconds) {
+                if share >= HOT {
+                    append(
+                        SPIKES,
+                        SPIKES_MOST,
+                        &format!(
+                            "{} {name} took {share:.0}% of a core over the minute; the next {} s:",
+                            clock(then, false),
+                            EVERY.as_secs()
+                        ),
+                    );
+                    looking = Some((threads(Path::new("/proc")), stat.clone()));
+                }
+            }
+        }
         minute_stat = stat.clone();
         minute_irqs = irqs;
         minute_procs = procs;
@@ -461,6 +486,15 @@ fn busiest(before: &HashMap<u32, (u64, String)>, after: &HashMap<u32, (u64, Stri
     } else {
         top.join(", ")
     }
+}
+
+/// The busiest program between two looks, and its share of one core.
+fn hottest(before: &HashMap<u32, (u64, String)>, after: &HashMap<u32, (u64, String)>, seconds: f64) -> Option<(f64, String)> {
+    after
+        .iter()
+        .map(|(pid, (time, name))| (time.saturating_sub(before.get(pid).map(|b| b.0).unwrap_or(0)), name))
+        .max_by_key(|(t, _)| *t)
+        .map(|(t, name)| (t as f64 / (seconds * 100.0) * 100.0, name.clone()))
 }
 
 /// How much of the last minute something waited for the processor, for
