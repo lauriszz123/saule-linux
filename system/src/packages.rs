@@ -61,8 +61,11 @@ struct Outdated {
 pub struct Packages(Arc<Mutex<Stands>>);
 
 pub fn start() -> Packages {
+    // When it last looked is the lists' date, said at once: Software
+    // Update said "Never checked" for the minute before they were read.
     let packages = Packages(Arc::new(Mutex::new(Stands {
         state: "idle".into(),
+        checked: lists_read(),
         ..Stands::default()
     })));
     packages.say();

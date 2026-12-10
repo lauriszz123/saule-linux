@@ -109,6 +109,10 @@ G_DEFINE_FINAL_TYPE(SauleInput, saule_input, WPE_TYPE_INPUT_METHOD_CONTEXT)
 static WPEInputMethodContext *display_create_input(WPEDisplay *display, WPEView *view);
 
 static SauleDisplay *the_display;
+/* The pages there are, to tell of a change in what they are drawn in. */
+static GPtrArray *the_pages;
+/* Pages drawn in linear buffers only (see sw_buffers_linear). */
+static gboolean linear_only;
 static WebKitNetworkSession *the_session;
 static WebKitWebContext *the_context;
 static char *downloads_dir;
@@ -335,7 +339,7 @@ static WPEBufferFormats *display_get_preferred_buffer_formats(WPEDisplay *displa
     for (unsigned f = 0; f < G_N_ELEMENTS(fourccs); f++) {
         gboolean linear = FALSE;
         EGLint count = 0;
-        if (queries && eglQueryDmaBufModifiersEXT(egl, (EGLint)fourccs[f], 0, NULL, NULL, &count) && count > 0) {
+        if (queries && !linear_only && eglQueryDmaBufModifiersEXT(egl, (EGLint)fourccs[f], 0, NULL, NULL, &count) && count > 0) {
             EGLuint64KHR *modifiers = g_new0(EGLuint64KHR, count);
             EGLBoolean *external = g_new0(EGLBoolean, count);
             if (eglQueryDmaBufModifiersEXT(egl, (EGLint)fourccs[f], count, modifiers, external, &count)) {
@@ -1239,13 +1243,36 @@ SwPage *sw_page_new(int width, int height, double scale)
     sw_page_resize(page, width, height, scale);
     wpe_view_map(page->view);
     wpe_view_set_visible(page->view, TRUE);
+    if (!the_pages)
+        the_pages = g_ptr_array_new();
+    g_ptr_array_add(the_pages, page);
     return page;
+}
+
+/* The app's window could not show the buffers pages were drawn in: from
+ * now on they are drawn in linear ones, which any chip shares, and each
+ * page is told to make new ones. 0 where that was so already. */
+int sw_buffers_linear(void)
+{
+    if (!the_display || !the_display->gpu || linear_only)
+        return 0;
+    linear_only = TRUE;
+    g_clear_object(&the_display->formats);
+    for (guint i = 0; the_pages && i < the_pages->len; i++) {
+        SwPage *page = g_ptr_array_index(the_pages, i);
+        WPEToplevel *toplevel = page->view ? wpe_view_get_toplevel(page->view) : NULL;
+        if (toplevel)
+            wpe_toplevel_preferred_buffer_formats_changed(toplevel);
+    }
+    return 1;
 }
 
 void sw_page_free(SwPage *page)
 {
     if (!page)
         return;
+    if (the_pages)
+        g_ptr_array_remove(the_pages, page);
     if (page->pace)
         g_source_remove(page->pace);
     if (page->dialog) {

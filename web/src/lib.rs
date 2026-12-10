@@ -312,6 +312,25 @@ fn set_dark(dark: bool) {
     }
 }
 
+/// The app's window could not show the GPU buffers pages were drawn in:
+/// pages are drawn in linear buffers from now on, which any chip shares,
+/// and make new ones. False where they were already, or the engine is
+/// from before this and has no such function.
+#[saule_export(class = "Web")]
+fn linear_buffers() -> bool {
+    if !started() {
+        return false;
+    }
+    match optional(c"sw_buffers_linear") {
+        Some(at) => {
+            // SAFETY: the engine's `int sw_buffers_linear(void)`, with it running.
+            let linear = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(at) };
+            unsafe { linear() != 0 }
+        }
+        None => false,
+    }
+}
+
 /// Why `start` failed: the engine is not installed, or did not start;
 /// "" when it did not fail.
 #[saule_export(class = "Web")]

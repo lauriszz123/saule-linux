@@ -26,6 +26,7 @@ typedef struct SwPage SwPage;
 
 int sw_start(const char *data_dir, const char *cache_dir, const char *downloads, const char *render_node);
 int sw_gpu(void);
+int sw_buffers_linear(void);
 void sw_pump(void);
 int sw_wait(int *fds, int cap, int *timeout_ms);
 
