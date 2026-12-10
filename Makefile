@@ -436,17 +436,6 @@ session:
 drivers:
 	scripts/build-drivers.sh $(DRIVERS)
 
-# The apps alone, into build/apps: also what the window manager, nested on a
-# desktop, opens with `SAULE_APPS=../saule-linux/build/apps saule run .`.
-apps:
-	@test -n "$(SAULE)" || { echo "saule not found: install it or pass SAULE=/path/to/saule"; exit 1; }
-	rm -rf $(APPS_OUT)
-	mkdir -p $(APPS_OUT)
-	for app in $(APPS); do \
-		name=$$(sed -n 's/^name: *"\(.*\)".*/\1/p' $$app/saule.config); \
-		$(SAULE) build $$app -o $(APPS_OUT)/$${name:-$$(basename $$app)} || exit 1; \
-	done
-
 # The apps as the image has them: run by its Saule, with no runtime of
 # their own.
 image-apps:
@@ -579,6 +568,21 @@ usb: usb-image
 	dd if=$(USB_IMAGE) of=$(DEVICE) bs=4M conv=fsync status=progress
 
 endif  # not Darwin
+
+# The apps alone, into build/apps: also what the window manager, nested on a
+# desktop, opens with `SAULE_APPS=../saule-linux/build/apps saule run .`.
+# Built for the machine they are made on, on a Mac too: nothing of Linux's
+# is needed, but for Web's engine. One that fails is named at the end, and
+# the rest are still built.
+apps:
+	@test -n "$(SAULE)" || { echo "saule not found: install it or pass SAULE=/path/to/saule"; exit 1; }
+	rm -rf $(APPS_OUT)
+	mkdir -p $(APPS_OUT)
+	failed=""; for app in $(APPS); do \
+		name=$$(sed -n 's/^name: *"\(.*\)".*/\1/p' $$app/saule.config); \
+		$(SAULE) build $$app -o $(APPS_OUT)/$${name:-$$(basename $$app)} || failed="$$failed $$(basename $$app)"; \
+	done; \
+	test -z "$$failed" || { echo "not built:$$failed" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Running
