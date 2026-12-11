@@ -70,7 +70,7 @@ its own rows here. The system map is `UI-SYSTEM-MAP.md`.
 | 43 | P1 | Shell | §15 RTL | The shell kept left-to-right in every language | Mirrored at once: menu bar from the right, Dock reversed, window buttons at the right with close outermost, title-bar reach told by physical side; uikit `View.keepsDirection` and `LeftToRight` for what must not mirror | `saule-uikit/src/framework/Framework.sau`, `layout/Direction.sau`, `shell/TitleStrip.sau`; `saule-wm/src/ui` |
 | 44 | P1 | Look | §3 | The look's glass did not reach uikit | `glass BLUR COVER` in the look file sets `Glass.blur` and `Glass.cover`; Reduce transparency follows under Slate and Retro | `saule-wm/api/src/SystemLook.sau`, `src/service/SettingsService.sau` |
 | 45 | P0 | Shell | §13 screen reader | Shell views had no roles, labels or states | Menu bar, menus and their items, status items, window buttons, Dock, switcher, launcher rows, notices, dialogs, Mission Control, home tiles and screenshot tools say what they are, their value and state (expanded, selected, checked, disabled); menus are modal | `saule-wm/src/ui` |
-| 46 | P0 | Shell | §13 keyboard | Menus from the menu bar and the Dock worked by pointer only | Up, Down, Return, Space and Escape in every shell menu; Left and Right go along the menu bar, system and app menus alike | `saule-wm/src/ui/MenuKeys.sau`, `SystemMenu.sau`, `Desktop.sau` |
+| 46 | P0 | Shell | §13 keyboard | The menu bar, its menus and the Dock worked by pointer only | Up, Down, Return, Space and Escape in every shell menu; Left and Right go along the menu bar, system and app menus alike; Control-F2 opens the menu bar, Control-F3 lights the Dock with a focus ring (Left and Right along it, Return opens, Up its menu) | `saule-wm/src/ui/MenuKeys.sau`, `DockKeys.sau`, `SystemMenu.sau`, `Desktop.sau`, `wm/Keymap.sau` |
 | 47 | P1 | Motion | §12 | The shell's lengths were its own literals, outside Reduce motion's pace | Every named length on a `Durations` kind through `MotionPrefs.time`; hand-worked approaches through `MotionPrefs.rate`; going away at `Durations.away` | `saule-uikit/src/animation/Animation.sau`; `saule-wm/src/ui`, `wm/Session.sau` |
 | 48 | P2 | Phone | §4 form factors | No phone shell: a small touch screen ran the tablet's | A touch screen under 500 pt across, or `SAULE_FORM=phone`: apps full screen, no Split View or Slide Over, Dock on the home screen only, compact status bar, switcher one row of large cards; `DeviceForm.phone` for apps | `saule-wm/src/wm/System.sau`, `Session.sau`, `src/ui`; `api/src/DeviceForm.sau` |
 | 49 | P2 | Title bar | §13 | Each window button was read twice: an unsized copy sat in the buttons' row | The plain button made only where Slate and Retro use it | `saule-wm/src/ui/TitleBar.sau` |
@@ -134,7 +134,7 @@ stage 3.
 | uikit controls and overlays | y | y | y | y | y | none known |
 | Settings → Accessibility | y | y | not checked | y | y | not checked |
 | Settings → Language & Region | y | y | not checked | y | y | not checked |
-| Window manager shell | y (menus; no shortcut to the menu bar or Dock yet) | y | not checked | y | y | not checked |
+| Window manager shell | y (menus; Control-F2 menu bar, Control-F3 Dock) | y | not checked | y | y | not checked |
 | Every other screen | stage 3 | stage 3 | stage 3 | stage 3 | stage 3 | stage 3 |
 
 ## Tokens created
@@ -153,6 +153,6 @@ stage 3.
 
 ## Remaining debt, ranked
 1. Stage 3, apps: every screen through the accessibility matrix, 200 % text and right-to-left; prominent buttons, field labels, width classes, glass sidebars and toolbars; tabular figures in numeric columns; `Look.sau` palettes onto tokens; the Settings sidebar full height; path-bar chevrons in right-to-left; apps laid out for the phone form.
-2. Stage 2 leftovers: the tablet switcher's Dock in right-to-left (flag 3); a key to reach the menu bar and the Dock, as macOS's Control-F2 and F3; Alt-Tab cards, menu keys and the phone switcher still to be tried by hand.
+2. Stage 2 leftovers: the tablet switcher's Dock in right-to-left (flag 3); Alt-Tab cards, menu and Dock keys and the phone switcher still to be tried by hand.
 3. Translation (flag 4).
 4. Carets in mixed-direction text (flag 5).
