@@ -40,6 +40,10 @@ class Answer implements WmAppEvents
   fn dropped(paths: table<string>, x: float, y: float)
   end
 
+  -- Nor media keys: it plays nothing (`WmSettings.setPlaying`).
+  fn mediaPressed(button: string)
+  end
+
   fn noticeAnswered(notice: integer, action: string, reply: string)
     if notice == self.notice then
       self.heard = true
