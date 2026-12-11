@@ -835,6 +835,9 @@ static gboolean toplevel_set_fullscreen(WPEToplevel *toplevel, gboolean fullscre
 {
     SauleToplevel *self = SAULE_TOPLEVEL(toplevel);
     WPEToplevelState state = wpe_toplevel_get_state(toplevel);
+    /* Said in the session's log, so a report shows whether a page's
+       full-screen button reached this far. */
+    fprintf(stderr, "web: the page %s full screen\n", fullscreen ? "goes" : "leaves");
     if (fullscreen)
         state |= WPE_TOPLEVEL_STATE_FULLSCREEN;
     else
