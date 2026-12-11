@@ -1495,6 +1495,26 @@ void sw_page_forward(SwPage *page) { webkit_web_view_go_forward(page->web); }
 void sw_page_reload(SwPage *page) { webkit_web_view_reload(page->web); }
 void sw_page_stop(SwPage *page) { webkit_web_view_stop_loading(page->web); }
 
+/* Escape in a page shown full screen: its window leaves full screen, as
+ * a system's own way out does, and WebKit takes the page out after it
+ * (a video back in its place), whatever the page's scripts do. */
+void sw_page_leave_fullscreen(SwPage *page)
+{
+    WPEToplevel *toplevel = page->view ? wpe_view_get_toplevel(page->view) : NULL;
+    if (!toplevel)
+        return;
+    WPEToplevelState state = wpe_toplevel_get_state(toplevel);
+    if (!(state & WPE_TOPLEVEL_STATE_FULLSCREEN))
+        return;
+    fprintf(stderr, "web: Escape takes the page out of full screen\n");
+    wpe_toplevel_state_changed(toplevel, state & ~WPE_TOPLEVEL_STATE_FULLSCREEN);
+    /* WebKit finds the window already out of full screen and does not ask
+       for it again (`toplevel_set_fullscreen`): the app is told here. */
+    page->fullscreen = FALSE;
+    page->version++;
+    page_event(page, "fullscreen\t%d", 0);
+}
+
 unsigned sw_page_version(SwPage *page) { return page->version; }
 
 char *sw_page_uri(SwPage *page)

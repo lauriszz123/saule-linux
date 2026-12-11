@@ -166,6 +166,7 @@ engine_api! {
     sw_page_forward(page: *mut SwPage) -> ();
     sw_page_reload(page: *mut SwPage) -> ();
     sw_page_stop(page: *mut SwPage) -> ();
+    sw_page_leave_fullscreen(page: *mut SwPage) -> ();
     sw_page_version(page: *mut SwPage) -> c_uint;
     sw_page_uri(page: *mut SwPage) -> *mut c_char;
     sw_page_title(page: *mut SwPage) -> *mut c_char;
@@ -510,6 +511,11 @@ impl WebPage {
 
     pub fn stop(&self) {
         unsafe { sw_page_stop(self.page) };
+    }
+
+    /// Out of full screen, as the system's own way out takes a page.
+    pub fn leave_fullscreen(&self) {
+        unsafe { sw_page_leave_fullscreen(self.page) };
     }
 
     /// A new size, in points, and how many pixels a point is.

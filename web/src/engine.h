@@ -39,6 +39,7 @@ void sw_page_back(SwPage *page);
 void sw_page_forward(SwPage *page);
 void sw_page_reload(SwPage *page);
 void sw_page_stop(SwPage *page);
+void sw_page_leave_fullscreen(SwPage *page);
 
 unsigned sw_page_version(SwPage *page);
 char *sw_page_uri(SwPage *page);
