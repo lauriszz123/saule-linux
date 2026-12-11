@@ -24,9 +24,10 @@ manager, its shell, and `api` shared with apps), and
 | Motion curves | `Tokens.sau` `Easings` | `enter` OutCubic, `exit` InCubic, `move` InOutCubic, `fade` OutQuad |
 | Touch sizes | `saule-uikit/src/core/Geometry.sau` `Touch` | `pick(desktop, touch)`: 28/44 pt targets; `on()`, `phone()`, `textScale` |
 | Width classes | `Tokens.sau` `WidthClass`, `widthClass(width)` | Compact < 600, Medium < 900, Expanded < 1400, Large; `margin()`, `readable(width)` |
+| Heights | `Tokens.sau` `Sizes` | `bar`, `foot`, `row`, `sidebarRow`, `formRow`, `control`, `margin`; each × `grown()`, the text size chosen past 100 %, so bars and rows still hold their text at 200 % |
 | System look (WM) | `saule-wm/api/src/SystemLook.sau` | light/dark, accent, text size steps (90–200 %), increase contrast, reduce transparency; written to the look file every app reads |
 | WM palette | `saule-wm/src/ui/Palette.sau` | the shell's own colours, glass tints (launcher 0.55, Dock 0.22), radius 8, padding 12, gap 4 |
-| Per-app palettes | `Look.sau` in calendar, editor, files, preview, task-manager, web | app colours on top of uikit's (see the audit report's debt list) |
+| Per-app looks | `Look.sau` in calendar, editor, files, preview, task-manager, web | the app's own accents and fills only; sizes from `Sizes` and type from `TextRole`, recomputed as the look changes (`fit`) |
 
 ## Glass material
 
@@ -68,11 +69,12 @@ What uses each: the window manager (WM) and the apps.
 | ColorWell, ColorPicker | `controls/ColorWell.sau`, `ColorPicker.sau` | settings |
 | ProgressView, ProgressTrack, Spinner | `controls/Progress.sau` | settings |
 | TabBar, TabView, TabTrack | `controls/Tabs.sau` | uikit only |
-| TableView | `data/Table.sau` | uikit only |
+| TableView | `data/Table.sau` | uikit only (numeric columns in `TabularFigures`) |
 | Grid | `data/Grid.sau` | uikit only |
 | HStack, VStack, Spacer, FlowStack | `layout/Stacks.sau` | everything |
 | ZStack, Positioned | `layout/ZStack.sau` | WM, most apps |
 | Box, Text | `painting/Paint.sau` | everything |
+| TabularFigures | `painting/Paint.sau` | calculator, calendar, clock, editor, task-manager, terminal; uikit's Table |
 | Icon, IconButton | `painting/Icon.sau` | WM, files, settings, web |
 | Image | `painting/Image.sau` | preview |
 | Shortcut, KeyCap | `painting/Shortcut.sau` | WM, settings |
@@ -80,7 +82,8 @@ What uses each: the window manager (WM) and the apps.
 | LazyList, LazyGrid | `scrolling/Lazy.sau` | files, task-manager |
 | TextField | `text/TextField.sau` | WM, app-store, calendar, disk-utility, editor, files, settings, web |
 | TextEditor, EditableParagraph | `text/TextEditor.sau` | editor |
-| Toolbar, Screen, Divider | `shell/Shell.sau` | uikit only |
+| Toolbar, Screen, Divider | `shell/Shell.sau` | calendar, clock, editor, files, preview, settings, task-manager |
+| NavigationStack | `shell/Navigation.sau` | disk-utility, files, settings (narrow windows and phones) |
 | Menus (`showMenu`), MenuRow | `overlays/Menu.sau` | apps' context and pop-up menus |
 | Dialogs | `overlays/Dialog.sau` | apps' sheets and alerts |
 | Toasts (`ToastLayer`) | `overlays/Toast.sau` | uikit only |
@@ -93,12 +96,12 @@ Taken over from the window manager's former `systemui`:
 | BarButton | `controls/BarButton.sau` | calendar, disk-utility, editor, files, preview |
 | EmptyState | `controls/EmptyState.sau` | calendar, disk-utility, files, task-manager |
 | FocusRing | `controls/FocusRing.sau` | uikit controls |
-| Group, Row | `controls/Group.sau`, `Row.sau` | about, app-store, disk-utility, settings |
+| Group, Row | `controls/Group.sau`, `Row.sau` | about, app-store, disk-utility, editor, settings, terminal |
 | SearchField | `controls/SearchField.sau` | files, task-manager |
-| Segmented | `controls/Segmented.sau` | app-store, clock, files, settings, task-manager |
+| Segmented | `controls/Segmented.sau` | app-store, clock, disk-utility, editor, files, settings, task-manager |
 | SourceRow | `controls/SourceRow.sau` | files, settings |
-| Alert, Sheet, ContextMenu | `overlays/Sheet.sau`, `overlays/ContextMenu.sau` | calendar, disk-utility, editor, files, preview, task-manager, web |
-| TitleStrip, StripPlace | `shell/TitleStrip.sau` | toolbars in the unified title bar |
+| Alert, Sheet, ContextMenu | `overlays/Sheet.sau`, `overlays/ContextMenu.sau` | calendar, disk-utility, editor, files, preview, task-manager, terminal, web |
+| TitleStrip, StripPlace, StripClaim, StripGrip | `shell/TitleStrip.sau` | toolbars in the unified title bar; Web's own bar claims it |
 | WindowGlass | `shell/WindowGlass.sau` | files, settings, terminal |
 | LeftToRight | `layout/Direction.sau` | what keeps left-to-right in a mirrored layout |
 
@@ -141,5 +144,5 @@ Taken over from the window manager's former `systemui`:
 |---|---|---|
 | Desktop | default | 28 pt targets, 13 pt body text, pointer hover |
 | Tablet | `SAULE_FORM=tablet`, `Touch.on()` | 44 pt targets, text × 1.2, tab bars as a floating glass capsule, tablet shell (home, search, slide over, split view) |
-| Phone | a touch screen under 500 pt across, or `SAULE_FORM=phone`; `Touch.phone()`, `DeviceForm.phone()` | as tablet, plus a home indicator to keep clear of; the shell as an iPhone's: apps full screen, no Split View or Slide Over, Dock on the home screen only, compact status bar, switcher one row of large cards |
+| Phone | a touch screen under 500 pt across, or `SAULE_FORM=phone`; `Touch.phone()`, `DeviceForm.phone()` | as tablet, plus a home indicator to keep clear of; the shell as an iPhone's: apps full screen, no Split View or Slide Over, Dock on the home screen only, compact status bar, switcher one row of large cards. Apps with a sidebar (Files, Settings, Disk Utility) show one screen at a time on a `NavigationStack`; Web's address field and toolbar run along the foot, as Safari's on an iPhone |
 | Window width | `widthClass(width)` | Compact, Medium, Expanded, Large: margins, readable width, columns |

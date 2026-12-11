@@ -3,15 +3,15 @@
 The pass runs in three stages: uikit (the toolkit, which every app and the
 window manager draws with), then the window manager, then the apps. This
 report covers stage 1, uikit, with the Shine, window manager and Settings
-changes it needed (rows 1–38), and stage 2, the window manager and its
-shell (rows 39–49). Stage 3 is listed under remaining debt and will add
-its own rows here. The system map is `UI-SYSTEM-MAP.md`.
+changes it needed (rows 1–38); stage 2, the window manager and its shell
+(rows 39–49); and stage 3, the apps, one at a time, with the uikit
+changes they needed (rows 50–68). The system map is `UI-SYSTEM-MAP.md`.
 
 ## Summary
-- Screens audited: the window manager's shell (stage 2); app screens are stage 3 (Settings' Accessibility and Language & Region panes were added in stage 1)
+- Screens audited: the window manager's shell (stage 2); every app's screens and sheets (stage 3), each at desktop size, 200 % text, right to left and on a phone
 - Components audited: 27 (every row of the map's component inventory)
-- Fixed: 49 (P0: 4, P1: 22, P2: 23); stage 1: 38, stage 2: 11
-- Flagged, not changed: 9 open (P3 / NEEDS-DECISION); 3 of stage 1's flags settled in stage 2
+- Fixed: 68 (P0: 7, P1: 35, P2: 26); stage 1: 38, stage 2: 11, stage 3: 19
+- Flagged, not changed: 4 open (P3 / NEEDS-DECISION); 3 of stage 1's flags settled in stage 2, 5 in stage 3
 - Invariant conflicts logged: 5, each settled by a decision taken with the project owner
 
 ## Invariant verification
@@ -74,12 +74,34 @@ its own rows here. The system map is `UI-SYSTEM-MAP.md`.
 | 47 | P1 | Motion | §12 | The shell's lengths were its own literals, outside Reduce motion's pace | Every named length on a `Durations` kind through `MotionPrefs.time`; hand-worked approaches through `MotionPrefs.rate`; going away at `Durations.away` | `saule-uikit/src/animation/Animation.sau`; `saule-wm/src/ui`, `wm/Session.sau` |
 | 48 | P2 | Phone | §4 form factors | No phone shell: a small touch screen ran the tablet's | A touch screen under 500 pt across, or `SAULE_FORM=phone`: apps full screen, no Split View or Slide Over, Dock on the home screen only, compact status bar, switcher one row of large cards; `DeviceForm.phone` for apps | `saule-wm/src/wm/System.sau`, `Session.sau`, `src/ui`; `api/src/DeviceForm.sau` |
 | 49 | P2 | Title bar | §13 | Each window button was read twice: an unsized copy sat in the buttons' row | The plain button made only where Slate and Retro use it | `saule-wm/src/ui/TitleBar.sau` |
+| 50 | P1 | Tables | §9.2 | Figures in numeric columns were proportional, so they did not line up | `TabularFigures(view)`: text inside it has equal-width figures, inherited at mount; Table wraps its numeric columns' cells in it | `saule-uikit/src/painting/Paint.sau`, `framework/Framework.sau`, `data/Table.sau` |
+| 51 | P1 | uikit controls | §13 screen reader | BarButton, Segmented, its segments, SourceRow and Group headings had no roles | Button (selected when on, disabled), radio group with its name and radio buttons, list item (selected), heading level 2; list items and column headers read whole | `saule-uikit/src/controls`, `framework/Accessibility.sau` |
+| 52 | P1 | Phone | §4 form factors | Apps with a sidebar had no layout for a phone | `NavigationStack(root:, top:)`: one screen at a time, the next sliding in from the side reading goes towards (a fade with Reduce motion); Files, Settings and Disk Utility use it | `saule-uikit/src/shell/Navigation.sau` |
+| 53 | P1 | 200 % text | §13 | Bars, rows and controls kept their heights as the text doubled; bar icons stayed small; segmented choices ran off a phone | `Sizes.*` × `Sizes.grown()`; BarButton icons grow with the text; Segmented's padding gives way to half | `saule-uikit/src/core/Tokens.sau`, `controls/BarButton.sau`, `controls/Segmented.sau` |
+| 54 | P2 | Forms | §9.1 field labels | A Row's label was not tied to its control; no row leading on to more | The label names the control; `Row.beside` and `Row.link` (value and chevron) | `saule-uikit/src/controls/Row.sau` |
+| 55 | P2 | Builder blocks | §13 | Views made in a builder block and handed to `TabularFigures`, `NavigationStack`, `WindowGlass` or `LeftToRight` were shown twice | They claim their children | `saule-uikit/src/painting/Paint.sau`, `shell/Navigation.sau`, `shell/WindowGlass.sau`, `layout/Direction.sau` |
+| 56 | P1 | Files | §13, §15, §4 | Sidebar, headings, column headers and rows unnamed; path-bar chevrons kept their direction in right to left; cramped at 200 %; no phone layout | Named list, headings, sortable column headers and rows; chevrons mirrored; sizes from tokens, grown; phone: places, then the folder pushed over them | `files/src/views` |
+| 57 | P1 | Settings | §13, §4, §2 | The page title appeared twice; links and back rows unnamed; literal type sizes; cramped at 200 %; no phone layout | The strip names the page; links are `Row.link`; back rows are buttons; type from `TextRole`; sizes grown; narrow windows and phones on a `NavigationStack` | `settings/src/views` |
+| 58 | P0 | Terminal | §13 screen reader, §9.1 | The screen was not in the accessibility tree; the settings card was hand-drawn, its controls unnamed | The screen read as a text area; settings on uikit's `Sheet` with rows, a named size control and Done as the main action | `terminal/src/views/TerminalCanvas.sau`, `TerminalView.sau` |
+| 59 | P1 | Web | §3 toolbar, §13, §4 | A stand-in strip over Web's own bar; picture buttons unnamed; literal sizes; the address field squeezed on a phone | The bar is the window's strip; every button, the address field, tabs and suggestions named; sizes from tokens; on a phone the field and toolbar run along the foot, as Safari on an iPhone | `web/src/views` |
+| 60 | P1 | Editor | §3 toolbar, §13, §9.1 | The document's name shown twice in the strip; the text not in the tree; sheets of hand-made rows | One centred title; the document read as a text area; settings and Find in Files on uikit's rows and buttons with labelled fields, Find as the main action | `editor/src/views` |
+| 61 | P1 | Preview | §3 toolbar, §13, §9.1 | Name shown twice; pictures and Markdown not read; Open not prominent | One centred title; pictures and pages read as images, Markdown as headings and text; Open is the main action | `preview/src/views` |
+| 62 | P0 | Calendar | §13, §15, §4 | The month was not in the tree; the event sheet's steps were bare signs; the month drew left to right in every language; weekday names overlapped at large text; the month vanished at 200 % in a narrow window | The month reads its name, the day chosen and its events; named steps; the month and arrow keys follow reading direction; names shortened by measure; the day keeps to a third of the window, the month's name under the bar | `calendar/src/views`, `model/Showing.sau` |
+| 63 | P1 | Task Manager | §13, §9.2 | Column headers, rows and meters unnamed; columns too narrow at 200 % | Sortable column headers, rows read with every column, meters read as one; tabular figures; columns and rows grown | `task-manager/src/views` |
+| 64 | P2 | About | §13, §15 | Facts read as loose words; clipped at the foot; overflowed at 200 %; names kept right-aligned in right to left | Each fact read as one; scrolls; a list at large text; names aligned towards the middle either way | `about/src/AboutView.sau` |
+| 65 | P1 | App Store | §13, §9.1 | Title shown twice; Get, Open and Delete were not buttons; search and password unlabelled | One title; named buttons and rows; labelled fields | `app-store/src/StoreView.sau` |
+| 66 | P0 | Calculator | §13 screen reader | The keys were not buttons: a screen reader read loose signs | Each key a button named by what it does (Divide, Negative, All Clear), the waiting operation as chosen; display and keys keep their size, as a phone's calculator does | `calculator/src/CalculatorView.sau` |
+| 67 | P1 | Clock | §13, §4 | Start, Lap, Reset and the timer's lengths unnamed; the choice of view ran off a phone at 200 % | Named buttons, laps and lengths (a radio group); the choice names the window; big figures keep their size, tabular | `clock/src/ClockWindow.sau` |
+| 68 | P1 | Disk Utility | §4, §13 | A narrow window opened on an empty page behind a "‹  Disks" text; volumes and the erase sheet unnamed | A `NavigationStack` with Back to Disks; disks, volumes and the sheet named; format a segmented choice, Erase destructive | `disk-utility/src/DiskWindow.sau`, `EraseSheet.sau` |
 
 Found on the way and fixed in the Saule toolchain: `saule install` and
 `saule update` wrote a native package over the library running programs
 had loaded, which crashed the window manager (saule#111); `saule check`
 did not judge imports from dynamic packages, so an import that failed at
-run passed the check (saule#113).
+run passed the check (saule#113); `saule update` left a project's
+`saule.lock` at an old commit once another project had updated the shared
+copy (saule#115). A bare variable in a builder block that silently does
+nothing is filed for a checker warning (saule#114).
 
 ## Animations added
 | # | Element | Event | Property | Token used | Curve | Rationale (§12.6 line) |
@@ -105,16 +127,16 @@ run passed the check (saule#113).
 | # | Area | Rule | Observation | Options | Why not auto-fixed |
 |---|---|---|---|---|---|
 | 1 | systemui | §0.2 tokens, one component per job | systemui had its own Alert, ContextMenu, FocusRing, Group, Row, Segmented, Sheet and Toast beside uikit's | Settled: moved into uikit and systemui removed | — |
-| 2 | Apps | §0.2 tokens | Six apps keep their own `Look.sau` palettes | Fold them into uikit tokens in stage 3; keep the per-app accents only | Stage 3 |
+| 2 | Apps | §0.2 tokens | Six apps kept their own `Look.sau` palettes | Settled in stage 3: sizes and type on `Sizes` and `TextRole`; the apps' own accents and fills stay | — |
 | 3 | Window manager | §15 RTL | The shell (title bar buttons, menu bar, Dock, panels) was not mirrored | Settled in stage 2 (fix 43). Still open: the tablet switcher's Dock keeps its order | Small; with stage 3's touch pass |
 | 4 | Language | §15 translation | Choosing Arabic, Hebrew, Persian or Urdu mirrors apps, but their text stays English: nothing is translated | A string catalogue per app with a fallback to English | A translation system is its own project |
 | 5 | Text editing | §15 RTL | In a line mixing directions, the caret goes by the logical order measured from the line's own side; pure Latin or pure Hebrew/Arabic lines are exact | Map carets through Shine's shaped clusters | Needs a cluster map from Shine |
-| 6 | Apps' own drawing | §15 RTL | Views that paint themselves (Task Manager's graph, Terminal's grid, Calendar's month) are mirrored as boxes but draw inside as before | Check each in stage 3; `View.mirrors()` false where a view must not mirror | Stage 3 |
-| 7 | Tables | §9.2 | Numeric columns are right-aligned, but their cells' text is the app's: tabular figures are opt-in (`TextStyle.tabular`) | Apps opt in in stage 3; or Table applies it to numeric columns' Text | The cell views belong to apps |
+| 6 | Apps' own drawing | §15 RTL | Views that paint themselves are mirrored as boxes but draw inside as before | Calendar's month settled in stage 3 (fix 62). Terminal's grid stays left to right, as a terminal's text is; Task Manager's graphs still run left to right | Whether a time graph runs right to left is the owner's call |
+| 7 | Tables | §9.2 | Numeric columns' figures were proportional | Settled in stage 3: Table applies `TabularFigures` (fix 50) | — |
 | 8 | Fonts | §9.2 | DejaVu Sans already has equal-width digits, so tabular figures change nothing there; Inter (shipped on Saule Linux) gains them | None needed | Informational |
 | 9 | Behind-window blur | §3 | Sidebars and Terminal's background could not show the desktop blurred | Settled in stage 2 (fixes 39–41) | — |
-| 10 | Saule | tooling | A bare variable in a builder block (the TabView bar) does nothing and nothing warns | File a Saule issue for a checker warning | Asked separately |
-| 11 | 200 % text | §13 | uikit scales every `TextStyle`, but whether each screen holds at 200 % is per screen | Audit in stage 3 | Stage 3 |
+| 10 | Saule | tooling | A bare variable in a builder block (the TabView bar) does nothing and nothing warns | Filed as saule#114 | — |
+| 11 | 200 % text | §13 | Whether each screen holds at 200 % is per screen | Settled in stage 3: every app captured at 200 % on a desktop and a phone and fixed where it did not hold | — |
 
 ## Invariant conflicts
 | # | Rule that conflicted | Invariant it would have violated | Options presented |
@@ -126,8 +148,10 @@ run passed the check (saule#113).
 | 5 | §12 one duration per kind | §1.2 existing animations not modified | The shell keeps its own lengths, or moves onto uikit's `Durations` by kind. Decided: by kind |
 
 ## Accessibility matrix
-uikit's controls give every screen these; each screen is checked in
-stage 3.
+Screen reader: the accessibility tree read for each screen. 200 % text:
+each screen captured on a desktop and a phone. Reduced transparency and
+motion come with uikit's glass and motion and were not tried per app;
+keyboard and contrast are still to be checked per screen.
 
 | Screen | Keyboard | Screen reader | 200% text | Reduced transparency | Reduced motion | Contrast failures |
 |---|---|---|---|---|---|---|
@@ -135,7 +159,10 @@ stage 3.
 | Settings → Accessibility | y | y | not checked | y | y | not checked |
 | Settings → Language & Region | y | y | not checked | y | y | not checked |
 | Window manager shell | y (menus; Control-F2 menu bar, Control-F3 Dock) | y | not checked | y | y | not checked |
-| Every other screen | stage 3 | stage 3 | stage 3 | stage 3 | stage 3 | stage 3 |
+| Files, Settings | not checked | y | y | via uikit | via uikit | not checked |
+| Terminal, Web, Editor, Preview | not checked | y | y | via uikit | via uikit | not checked |
+| Calendar, Clock, Calculator, App Store, About | not checked | y | y | via uikit | via uikit | not checked |
+| Task Manager, Disk Utility | not checked | y (empty states; their lists need Saule Linux) | y | via uikit | via uikit | not checked |
 
 ## Tokens created
 | Token | Value | Why | Replaced N literals |
@@ -148,11 +175,14 @@ stage 3.
 | `Glass.*` | blur 30, cover 0.55, steps | §3 one material | every overlay's own recipe |
 | `Touch.pick` | 28/44 pt | §5 targets | not counted |
 | `WidthClass` | 600, 900, 1400 | §4 layout | new |
+| `Sizes.*`, `Sizes.grown()` | bar 40/52, foot 24/30, row 28/44, form row 40/48, control 28/44; × the text size past 100 % | §4, §13 200 % text | the apps' own bar, row and threshold sizes |
 | `MotionPrefs.rate(seconds)` | 3 / time | §12, hand-worked approaches on a kind | the shell's own rates |
 | `MenuRow.inset`, `Table.gutter`, `Dialogs.veil`, `Viewport.edgeDepth`, `Waiting.threshold` | 4, 16, 8, 24, 0.4 s | values used three or more times in their component | their own repeats |
 
 ## Remaining debt, ranked
-1. Stage 3, apps: every screen through the accessibility matrix, 200 % text and right-to-left; prominent buttons, field labels, width classes, glass sidebars and toolbars; tabular figures in numeric columns; `Look.sau` palettes onto tokens; the Settings sidebar full height; path-bar chevrons in right-to-left; apps laid out for the phone form.
-2. Stage 2 leftovers: the tablet switcher's Dock in right-to-left (flag 3); Alt-Tab cards, menu and Dock keys and the phone switcher still to be tried by hand.
-3. Translation (flag 4).
-4. Carets in mixed-direction text (flag 5).
+1. To try by hand: pushing and popping the `NavigationStack` in Files, Settings and Disk Utility; Web's foot bar while typing on a phone; sheets opened from menus; Task Manager's and Disk Utility's lists on Saule Linux (the test machine has neither).
+2. Keyboard and contrast checked screen by screen (the matrix).
+3. Stage 2 leftovers: the tablet switcher's Dock in right-to-left (flag 3); Alt-Tab cards, menu and Dock keys and the phone switcher still to be tried by hand.
+4. Task Manager's graphs in right to left (flag 6).
+5. Translation (flag 4).
+6. Carets in mixed-direction text (flag 5).
