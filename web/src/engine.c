@@ -258,12 +258,63 @@ static unsigned memory_mb(void)
  * tablet for a computer with a mouse in one place and for a touchscreen
  * in another (Vimm's Lair's emulator, EmulatorJS, failed to start a game
  * on a menu button it never made). */
+/* A page that asks for full screen within a moment of a click or a key
+ * (a video's full-screen button) and is refused (by WebKit, for no user
+ * activation it saw) is asked again by the engine, whose scripts run as
+ * the person's own gesture: YouTube's button did nothing while its F key
+ * worked. The original request is kept for that; why it was refused is
+ * said on the engine's error output. */
+static const char FULLSCREEN_SCRIPT[] =
+    "(function () {"
+    " var last = 0;"
+    " var mark = function (e) { if (e.isTrusted) last = Date.now(); };"
+    " ['pointerdown', 'pointerup', 'click', 'keydown'].forEach(function (t) { addEventListener(t, mark, true); });"
+    " var asked = null;"
+    " var P = Element.prototype, R = P.requestFullscreen, W = P.webkitRequestFullscreen;"
+    " var V = window.HTMLVideoElement && HTMLVideoElement.prototype.webkitEnterFullscreen;"
+    " if (!R) return;"
+    " var ask = function (el, why) {"
+    "  if (Date.now() - last > 1500 || document.fullscreenElement) return;"
+    "  asked = { el: el, at: Date.now() };"
+    "  try { webkit.messageHandlers.sauleFullscreen.postMessage(String(why)); } catch (x) {}"
+    " };"
+    " Object.defineProperty(window, '__sauleFullscreenAgain', { value: function () {"
+    "  var a = asked; asked = null;"
+    "  if (a && Date.now() - a.at < 3000 && a.el.isConnected && !document.fullscreenElement) R.call(a.el).catch(function () {});"
+    " } });"
+    " P.requestFullscreen = function () {"
+    "  var el = this, p = R.apply(el, arguments);"
+    "  p.catch(function (e) { ask(el, e && e.message); });"
+    "  return p;"
+    " };"
+    " var later = function (el, how) { setTimeout(function () { ask(el, how + ' did nothing'); }, 400); };"
+    " if (W) P.webkitRequestFullscreen = P.webkitRequestFullScreen = function () { W.apply(this, arguments); later(this, 'webkitRequestFullscreen'); };"
+    " if (V) HTMLVideoElement.prototype.webkitEnterFullscreen = HTMLVideoElement.prototype.webkitEnterFullScreen ="
+    "  function () { try { V.apply(this, arguments); } catch (x) {} later(this, 'webkitEnterFullscreen'); };"
+    "})();";
+
+static void ask_fullscreen_again(void);
+
+static void fullscreen_refused(WebKitUserContentManager *content, JSCValue *why, gpointer data)
+{
+    char *text = jsc_value_to_string(why);
+    fprintf(stderr, "web: a page's full screen was refused (%s): asked again\n", text ? text : "");
+    g_free(text);
+    ask_fullscreen_again();
+}
+
 static WebKitUserContentManager *page_content(void)
 {
     static WebKitUserContentManager *content;
     if (content)
         return content;
     content = webkit_user_content_manager_new();
+    WebKitUserScript *fullscreen = webkit_user_script_new(FULLSCREEN_SCRIPT,
+        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(content, fullscreen);
+    webkit_user_script_unref(fullscreen);
+    webkit_user_content_manager_register_script_message_handler(content, "sauleFullscreen", NULL);
+    g_signal_connect(content, "script-message-received::sauleFullscreen", G_CALLBACK(fullscreen_refused), NULL);
     if (g_strcmp0(g_getenv("SAULE_WEB_TOUCH"), "1") == 0) {
         WebKitUserScript *script = webkit_user_script_new(
             "Object.defineProperty(Navigator.prototype, 'maxTouchPoints',"
@@ -1498,6 +1549,16 @@ void sw_page_stop(SwPage *page) { webkit_web_view_stop_loading(page->web); }
 /* Escape in a page shown full screen: its window leaves full screen, as
  * a system's own way out does, and WebKit takes the page out after it
  * (a video back in its place), whatever the page's scripts do. */
+/* Each page asked again for the full screen it was refused, if it was. */
+static void ask_fullscreen_again(void)
+{
+    for (guint i = 0; the_pages && i < the_pages->len; i++) {
+        SwPage *page = g_ptr_array_index(the_pages, i);
+        webkit_web_view_evaluate_javascript(page->web,
+            "window.__sauleFullscreenAgain && window.__sauleFullscreenAgain()", -1, NULL, NULL, NULL, NULL, NULL);
+    }
+}
+
 void sw_page_leave_fullscreen(SwPage *page)
 {
     WPEToplevel *toplevel = page->view ? wpe_view_get_toplevel(page->view) : NULL;
