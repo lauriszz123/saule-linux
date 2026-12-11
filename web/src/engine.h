@@ -69,6 +69,8 @@ void sw_set_dark(int dark);
 void sw_page_magnify(SwPage *page, double by, double x, double y);
 double sw_page_magnification(SwPage *page);
 
+char *sw_clipboard_take(void);
+void sw_clipboard_give(const char *text);
 void sw_free(void *pointer);
 
 #endif

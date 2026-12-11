@@ -15,6 +15,35 @@ pub fn is_modifier(code: u32) -> bool {
     matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
 }
 
+/// The Super keys, left and right.
+pub fn is_super(code: u32) -> bool {
+    matches!(code, 125 | 126)
+}
+
+const LEFT_CTRL: u32 = 29;
+const LEFT_SHIFT: u32 = 42;
+
+/// A Mac's Command shortcut sent as Super with `code` (C, V, X, Z): the
+/// modifiers a Linux app has it on. Ctrl; in a terminal, copy and paste
+/// with Shift as well (Ctrl+C is the shell's). None for any other key.
+pub fn command_as(code: u32, terminal: bool) -> Option<&'static [u32]> {
+    const CTRL: &[u32] = &[LEFT_CTRL];
+    const CTRL_SHIFT: &[u32] = &[LEFT_CTRL, LEFT_SHIFT];
+    match code {
+        46 | 47 if terminal => Some(CTRL_SHIFT),
+        46 | 47 | 45 | 44 => Some(CTRL),
+        _ => None,
+    }
+}
+
+/// Whether the app called `app_id` (its Wayland app id) is a terminal.
+pub fn is_terminal(app_id: &str) -> bool {
+    let id = app_id.to_ascii_lowercase();
+    ["terminal", "foot", "kitty", "alacritty", "konsole", "xterm", "wezterm", "terminator", "tilix", "kgx", "console", "ghostty", "st-256color", "urxvt"]
+        .iter()
+        .any(|name| id.contains(name))
+}
+
 /// The key that types `c` in `keymap`'s first layout, and the
 /// modifiers it is typed with (`SHIFT`, `ALT_GR`): how text typed on the
 /// on-screen keyboard, which comes as text and not as keys, reaches a

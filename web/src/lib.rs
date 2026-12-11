@@ -312,6 +312,38 @@ fn set_dark(dark: bool) {
     }
 }
 
+/// What a page copied since this was last asked, to put on the system's
+/// clipboard; "" for nothing new (or an engine from before this).
+#[saule_export(class = "Web")]
+fn clipboard_take() -> String {
+    if !started() {
+        return String::new();
+    }
+    let Some(at) = optional(c"sw_clipboard_take") else {
+        return String::new();
+    };
+    // SAFETY: the engine's `char *sw_clipboard_take(void)`, with it running;
+    // the string is ours, freed by `taken`.
+    let take = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_char>(at) };
+    taken(unsafe { take() }).unwrap_or_default()
+}
+
+/// The system clipboard's text, for a page to paste: given before a
+/// paste is asked for.
+#[saule_export(class = "Web")]
+fn clipboard_give(text: String) {
+    if !started() {
+        return;
+    }
+    if let Some(at) = optional(c"sw_clipboard_give") {
+        let text = c_text(&text);
+        // SAFETY: the engine's `void sw_clipboard_give(const char *)`, with
+        // it running; the string lives through the call.
+        let give = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char)>(at) };
+        unsafe { give(text.as_ptr()) };
+    }
+}
+
 /// The app's window could not show the GPU buffers pages were drawn in:
 /// pages are drawn in linear buffers from now on, which any chip shares,
 /// and make new ones. False where they were already, or the engine is

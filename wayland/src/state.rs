@@ -90,6 +90,16 @@ pub struct Window {
     pub focused: bool,
     /// Keys held down in it, as Linux numbers them.
     pub held: Vec<u32>,
+    /// The Super key is down: what the window manager sends with it is
+    /// a Mac's Command shortcut (copy, paste, cut, undo, redo), which a
+    /// Linux app has on Ctrl (`key`). Super itself is not passed on.
+    command: bool,
+    /// The keys pressed as such, and the modifiers each was sent with,
+    /// let go with it.
+    commanded: Vec<(u32, Vec<u32>)>,
+    /// A terminal's app (`is_terminal`): its copy and paste take Shift
+    /// as well, Ctrl+C being the shell's.
+    terminal: bool,
     /// Where each popup's surface was drawn, and the box it covers.
     placed_popups: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)>,
     title: String,
@@ -195,6 +205,11 @@ impl State {
             .add_keyboard(xkb, 500, 30)
             .or_else(|_| seat.add_keyboard(XkbConfig::default(), 500, 30))
             .expect("a keyboard, with the US layout at least");
+        // Num Lock on, as the display server has it from the start: the
+        // keypad types digits in a Linux app as it does elsewhere.
+        let mut locks = keyboard.modifier_state();
+        locks.num_lock = true;
+        keyboard.set_modifier_state(locks);
         let pointer = seat.add_pointer();
         let data_device = DataDeviceState::new::<State>(dh);
         let outputs = OutputManagerState::new_with_xdg_output::<State>(dh);
@@ -493,6 +508,35 @@ impl State {
         let Some(code) = keys::code(name) else {
             return;
         };
+        if keys::is_super(code) {
+            self.windows[at].command = down;
+            return;
+        }
+        // Let go of a key pressed as Command's: with the modifiers it
+        // was sent with.
+        if !down {
+            if let Some(i) = self.windows[at].commanded.iter().position(|(c, _)| *c == code) {
+                let (_, with) = self.windows[at].commanded.remove(i);
+                self.windows[at].held.retain(|&c| c != code);
+                self.send_key(code, false);
+                for modifier in with.into_iter().rev() {
+                    self.send_key(modifier, false);
+                }
+                return;
+            }
+        }
+        if down && self.windows[at].command && !keys::is_modifier(code) {
+            if let Some(with) = keys::command_as(code, self.windows[at].terminal) {
+                let with: Vec<u32> = with.iter().copied().filter(|m| !self.windows[at].held.contains(m)).collect();
+                for &modifier in &with {
+                    self.send_key(modifier, true);
+                }
+                self.windows[at].held.push(code);
+                self.send_key(code, true);
+                self.windows[at].commanded.push((code, with));
+                return;
+            }
+        }
         let held = &mut self.windows[at].held;
         if down {
             // The app repeats a held key itself, at the pace it was told.
@@ -1055,6 +1099,9 @@ impl XdgShellHandler for State {
             dirty: false,
             focused: false,
             held: Vec::new(),
+            command: false,
+            commanded: Vec::new(),
+            terminal: false,
             placed_popups: Vec::new(),
             frame: None,
             layout: Vec::new(),
@@ -1142,6 +1189,9 @@ impl XdgShellHandler for State {
         let Some(key) = self.windows.iter().find(|w| w.toplevel == surface).map(|w| w.key) else {
             return;
         };
+        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == surface) {
+            window.terminal = keys::is_terminal(&app_id);
+        }
         match crate::apps::of_window(&app_id) {
             Some(app) => self.display.set_app(key, &app.id, &app.name),
             None if !app_id.is_empty() => self.display.set_app(key, &app_id, &app_id),

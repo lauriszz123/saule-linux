@@ -517,9 +517,17 @@ struct SwPage {
     gboolean fullscreen;
     /* A box on the page has the keyboard (what the app was told last). */
     gboolean editing;
+
+    /* How far down the page is scrolled, in its points, as last told the
+     * app (-1 before it is); whether the page has been asked again, and
+     * the wait before asking once more while it may still be moving. */
+    int scrolled;
+    gboolean asking_scroll;
+    guint scroll_again;
 };
 
 static void page_event(SwPage *page, const char *format, ...) G_GNUC_PRINTF(2, 3);
+static void ask_scroll(SwPage *page);
 
 static void page_event(SwPage *page, const char *format, ...)
 {
@@ -865,8 +873,12 @@ static void load_changed(WebKitWebView *web, WebKitLoadEvent event, gpointer dat
     page->version++;
     if (event == WEBKIT_LOAD_COMMITTED)
         page->rest_scale = 0;
-    if (event == WEBKIT_LOAD_FINISHED)
+    if (event == WEBKIT_LOAD_FINISHED) {
         page_event(page, "loaded");
+        /* A page opens where it was left (back, a reload) or at its top. */
+        page->touched_at = g_get_monotonic_time();
+        ask_scroll(page);
+    }
 }
 
 static gboolean load_failed(WebKitWebView *web, WebKitLoadEvent event, const char *uri, GError *error, gpointer data)
@@ -1076,6 +1088,43 @@ static SwPage *download_page(WebKitDownload *download)
     return web ? g_object_get_data(G_OBJECT(web), "saule-page") : NULL;
 }
 
+/* Each download by a number of its own, for the app to tell them apart
+ * as they go: from 1. */
+static int downloads_made;
+
+static int download_id(WebKitDownload *download)
+{
+    return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "saule-id"));
+}
+
+/* How far a download has come, told the app as it goes
+ * ("downloading\t<id>\t<0 to 1>\t<bytes so far>\t<bytes in all, 0 not
+ * known>\t<file's name>"): each thousandth of the way, not each block. */
+static void download_progress(WebKitDownload *download, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    SwPage *page = download_page(download);
+    if (!page)
+        return;
+    double done = webkit_download_get_estimated_progress(download);
+    int step = (int)(done * 1000.0) + 1;
+    if (step == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "saule-step")))
+        return;
+    g_object_set_data(G_OBJECT(download), "saule-step", GINT_TO_POINTER(step));
+    WebKitURIResponse *response = webkit_download_get_response(download);
+    guint64 total = response ? webkit_uri_response_get_content_length(response) : 0;
+    const char *where = webkit_download_get_destination(download);
+    char *name = where ? g_path_get_basename(where) : g_strdup("");
+    char *shown = one_line(name);
+    char ratio[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(ratio, sizeof ratio, "%.4f", done);
+    page_event(page, "downloading\t%d\t%s\t%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t%s", download_id(download), ratio,
+        webkit_download_get_received_data_length(download), total, shown);
+    g_free(shown);
+    g_free(name);
+}
+
 static void download_finished(WebKitDownload *download, gpointer data)
 {
     (void)data;
@@ -1083,7 +1132,7 @@ static void download_finished(WebKitDownload *download, gpointer data)
     const char *where = webkit_download_get_destination(download);
     if (page && where && !g_object_get_data(G_OBJECT(download), "saule-failed")) {
         char *path = one_line(where);
-        page_event(page, "downloaded\t%s", path);
+        page_event(page, "downloaded\t%s\t%d", path, download_id(download));
         g_free(path);
     }
 }
@@ -1095,7 +1144,7 @@ static void download_failed(WebKitDownload *download, GError *error, gpointer da
     SwPage *page = download_page(download);
     if (page && !g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER)) {
         char *why = one_line(error->message);
-        page_event(page, "download-failed\t%s", why);
+        page_event(page, "download-failed\t%s\t%d", why, download_id(download));
         g_free(why);
     }
 }
@@ -1107,6 +1156,8 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
     g_signal_connect(download, "decide-destination", G_CALLBACK(download_destination), NULL);
     g_signal_connect(download, "finished", G_CALLBACK(download_finished), NULL);
     g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
+    g_object_set_data(G_OBJECT(download), "saule-id", GINT_TO_POINTER(++downloads_made));
+    g_signal_connect(download, "notify::estimated-progress", G_CALLBACK(download_progress), NULL);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1249,6 +1300,7 @@ SwPage *sw_page_new(int width, int height, double scale)
     if (!the_display)
         return NULL;
     SwPage *page = g_new0(SwPage, 1);
+    page->scrolled = -1;
     page->memory_fd = -1;
     g_queue_init(&page->events);
 
@@ -1279,6 +1331,14 @@ SwPage *sw_page_new(int width, int height, double scale)
      * changed: on YouTube a video that moved with its card was left
      * where it was, and the card's old picture around it. */
     feature_off(settings, "UseDamagingInformationForCompositing");
+    /* Said to sites as a desktop Safari on Linux, as GNOME Web says it:
+     * WPE's own ("Mozilla/5.0 (Linux; x86_64) AppleWebKit/605.1.15
+     * (KHTML, like Gecko)") names no browser, and sites that know only
+     * the browsers they test on served it a page for phones, an old
+     * one, or none (SAULE_WEB_AGENT for another, to try a site with). */
+    const char *agent = g_getenv("SAULE_WEB_AGENT");
+    webkit_settings_set_user_agent(settings, agent && *agent ? agent :
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
     page->web = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
         "display", the_display,
         "network-session", the_session,
@@ -1347,6 +1407,8 @@ void sw_page_free(SwPage *page)
         g_ptr_array_remove(the_pages, page);
     if (page->pace)
         g_source_remove(page->pace);
+    if (page->scroll_again)
+        g_source_remove(page->scroll_again);
     if (page->dialog) {
         webkit_script_dialog_close(page->dialog);
         webkit_script_dialog_unref(page->dialog);
@@ -1549,6 +1611,51 @@ void sw_page_presented(SwPage *page)
     tell_shown(page);
 }
 
+/* Where the page is scrolled to: asked of it while it is being used (a
+ * wheel, a finger, a key) and for a moment after, as a glide goes on,
+ * and told the app when it changed ("scrolled\t<y>"): the window fades
+ * the page out under its bar once it is scrolled, as every other list. */
+
+static gboolean scroll_asked_again(gpointer data)
+{
+    SwPage *page = data;
+    page->scroll_again = 0;
+    ask_scroll(page);
+    return G_SOURCE_REMOVE;
+}
+
+static void scroll_told(GObject *web, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(web), result, NULL);
+    SwPage *page = g_object_get_data(web, "saule-page");
+    if (!page) {
+        g_clear_object(&value);
+        return;
+    }
+    page->asking_scroll = FALSE;
+    if (value) {
+        int y = (int)jsc_value_to_double(value);
+        g_object_unref(value);
+        if (y != page->scrolled) {
+            page->scrolled = y;
+            page_event(page, "scrolled\t%d", y);
+        }
+    }
+    /* Still moving, or may be: asked again a little later. */
+    if (g_get_monotonic_time() - page->touched_at < G_USEC_PER_SEC && !page->scroll_again)
+        page->scroll_again = g_timeout_add(60, scroll_asked_again, page);
+}
+
+static void ask_scroll(SwPage *page)
+{
+    if (page->asking_scroll)
+        return;
+    page->asking_scroll = TRUE;
+    webkit_web_view_evaluate_javascript(page->web, "Math.max(0,Math.round(window.scrollY))", -1, NULL, NULL, NULL,
+        scroll_told, NULL);
+}
+
 static guint32 now_ms(void)
 {
     return (guint32)(g_get_monotonic_time() / 1000);
@@ -1566,6 +1673,7 @@ static void send(SwPage *page, WPEEvent *event)
     }
     wpe_view_event(page->view, event);
     wpe_event_unref(event);
+    ask_scroll(page);
 }
 
 void sw_page_pointer(SwPage *page, int kind, double x, double y, int button, int modifiers)
@@ -1618,9 +1726,16 @@ void sw_page_text(SwPage *page, const char *text)
 
 void sw_page_focus(SwPage *page, int on)
 {
-    if (on)
+    /* The window is the one in front once its page has the keyboard:
+     * WebKit blinks the insertion point, and shows a selection in the
+     * accent colour rather than grey, only in an active window. */
+    if (on) {
+        WPEToplevel *toplevel = wpe_view_get_toplevel(page->view);
+        WPEToplevelState state = wpe_toplevel_get_state(toplevel);
+        if (!(state & WPE_TOPLEVEL_STATE_ACTIVE))
+            wpe_toplevel_state_changed(toplevel, state | WPE_TOPLEVEL_STATE_ACTIVE);
         wpe_view_focus_in(page->view);
-    else
+    } else
         wpe_view_focus_out(page->view);
 }
 
@@ -1774,6 +1889,52 @@ void sw_set_dark(int dark)
 double sw_page_zoom_level(SwPage *page)
 {
     return webkit_web_view_get_zoom_level(page->web);
+}
+
+/* ---------------------------------------------------------------------- */
+/* The clipboard. WebKit copies to, and pastes from, the display's
+ * clipboard: here one of the engine's own (the display has none), which
+ * the app joins to the system's. What a page copied is taken from it
+ * (sw_clipboard_take) and put on the system's; before a paste, the
+ * system's text is put on it (sw_clipboard_give). */
+
+/* How many times the engine's clipboard had changed when last looked at,
+ * counting the app's own changes: a change past it is a page's copy. */
+static gint64 clipboard_seen;
+
+static WPEClipboard *engine_clipboard(void)
+{
+    return the_display ? wpe_display_get_clipboard(WPE_DISPLAY(the_display)) : NULL;
+}
+
+char *sw_clipboard_take(void)
+{
+    WPEClipboard *clipboard = engine_clipboard();
+    if (!clipboard)
+        return NULL;
+    gint64 count = wpe_clipboard_get_change_count(clipboard);
+    if (count == clipboard_seen)
+        return NULL;
+    clipboard_seen = count;
+    WPEClipboardContent *content = wpe_clipboard_get_content(clipboard);
+    const char *text = content ? wpe_clipboard_content_get_text(content) : NULL;
+    return text ? g_strdup(text) : NULL;
+}
+
+void sw_clipboard_give(const char *text)
+{
+    WPEClipboard *clipboard = engine_clipboard();
+    if (!clipboard || !text)
+        return;
+    WPEClipboardContent *now = wpe_clipboard_get_content(clipboard);
+    const char *held = now ? wpe_clipboard_content_get_text(now) : NULL;
+    if (held && strcmp(held, text) == 0)
+        return;
+    WPEClipboardContent *content = wpe_clipboard_content_new();
+    wpe_clipboard_content_set_text(content, text);
+    wpe_clipboard_set_content(clipboard, content);
+    wpe_clipboard_content_unref(content);
+    clipboard_seen = wpe_clipboard_get_change_count(clipboard);
 }
 
 void sw_free(void *pointer)
