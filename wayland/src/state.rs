@@ -28,6 +28,9 @@ use smithay::delegate_xdg_shell;
 use smithay::delegate_viewporter;
 use smithay::delegate_dmabuf;
 use smithay::delegate_pointer_gestures;
+use smithay::delegate_cursor_shape;
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
@@ -38,7 +41,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::wayland::viewporter::{ensure_viewport_valid, ViewporterState};
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, XkbConfig};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, PointerHandle,
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
@@ -176,6 +179,9 @@ pub struct State {
     /// zoom by. Held for its global.
     #[allow(dead_code)]
     gestures: PointerGesturesState,
+    // Lets an app name its pointer (`wp_cursor_shape_v1`), drawn from
+    // Saule's own set, as GTK 4, Qt 6, Firefox and Chromium ask for it.
+    _cursor_shapes: CursorShapeManagerState,
     /// A pinch going on: its scale since it began, and when the last of
     /// it came. The window manager says no end: one is made once none has
     /// come for `PINCH_OVER`.
@@ -266,6 +272,7 @@ impl State {
             clipboard: String::new(),
             under: None,
             gestures: PointerGesturesState::new::<State>(dh),
+            _cursor_shapes: CursorShapeManagerState::new::<State>(dh),
             pinch: None,
             ending: crate::ending::Ending::default(),
         }
@@ -1235,9 +1242,13 @@ impl SeatHandler for State {
         let Some(key) = self.under else {
             return;
         };
+        // Every pointer is one of Saule's (shine's names), so a Linux app
+        // looks like the rest of the system. An app drawing its own image
+        // (`Surface`) gets the arrow: its theme's picture is not shown. One
+        // hiding it (a video player full screen) has none.
         let name = match image {
-            CursorImageStatus::Named(CursorIcon::Text) => "text",
-            CursorImageStatus::Named(CursorIcon::Pointer) => "hand",
+            CursorImageStatus::Named(icon) => keys::cursor_name(icon),
+            CursorImageStatus::Hidden => "none",
             _ => "arrow",
         };
         self.display.set_cursor(key, name);
@@ -1318,6 +1329,9 @@ impl XdgDecorationHandler for State {
     }
 }
 
+impl TabletSeatHandler for State {}
+
+delegate_cursor_shape!(State);
 delegate_compositor!(State);
 delegate_shm!(State);
 delegate_xdg_shell!(State);

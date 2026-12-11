@@ -70,7 +70,13 @@ fetch() {
         mv "$tarball.part" "$tarball"
     fi
     echo "$WPE_SHA256  $tarball" | sha256sum -c --quiet
-    [ -d "$src" ] || tar -C "$work" -xf "$tarball"
+    if [ ! -d "$src" ]; then
+        tar -C "$work" -xf "$tarball"
+        # Saule's changes to WebKit (scripts/patches/wpewebkit-VERSION-*).
+        for patch in "$here"/scripts/patches/wpewebkit-"$WPE_VERSION"-*.patch; do
+            [ -f "$patch" ] && patch -d "$src" -p1 --quiet < "$patch"
+        done
+    fi
 }
 
 deps() {

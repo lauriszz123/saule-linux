@@ -21,6 +21,8 @@
 //!                               through ([`BRIDGE`]) run, or not
 //!   linux-app   ID              the Linux app whose desktop entry is
 //!                               ID opened, by the bridge (Spotlight)
+//!   linux-media BUS BUTTON      a Linux app's player (`org.mpris.…`)
+//!                               played, paused, skipped (Now Playing)
 //!   search                      the search agent ([`SEARCH`]) run, if it
 //!                               is not: listed in the answer as the app
 //!                               `search`
@@ -573,6 +575,24 @@ fn act(request: &str) {
             let rest = [String::from("a:--open"), format!("a:{id}")];
             if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
                 log::warn(&format!("Linux apps: {id} not opened: {reason}"));
+            }
+        }
+        ("linux-media", Some(bus)) => {
+            // A Linux app's play, pause, next or previous, pressed in the
+            // window manager's Now Playing: the bridge's own program sends
+            // it on the person's session bus (`wayland/src/media.rs`).
+            let button = fields.get(2).cloned().unwrap_or_default();
+            let player = bus.starts_with("org.mpris.MediaPlayer2.")
+                && bus.len() <= 255
+                && bus.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            let known = ["playpause", "play", "pause", "next", "previous"].contains(&button.as_str());
+            let running = with(|state| state.bridge.pid.is_some()) == Some(true);
+            if !player || !known || !running {
+                return;
+            }
+            let rest = [String::from("a:--media"), format!("a:{bus}"), format!("a:{button}")];
+            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+                log::warn(&format!("Linux apps: {button} not sent to {bus}: {reason}"));
             }
         }
         ("linux-apps", Some(on)) => {

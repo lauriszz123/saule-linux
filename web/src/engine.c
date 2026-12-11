@@ -478,6 +478,11 @@ struct SwPage {
     WPEView *view;
     unsigned version;
 
+    /* The mouse buttons held down, as WPE's modifiers: said with every
+       move, or a drag reads as the pointer passing over (no text was
+       selected by dragging across it). */
+    guint held_buttons;
+
     /* The frame waiting to be shown, and the one shown. */
     WPEBuffer *pending;
     WPEBuffer *shown;
@@ -1681,16 +1686,22 @@ void sw_page_pointer(SwPage *page, int kind, double x, double y, int button, int
     guint32 time = now_ms();
     WPEModifiers mods = (WPEModifiers)modifiers;
     if (kind == SW_MOVE) {
-        send(page, wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, page->view, WPE_INPUT_SOURCE_MOUSE, time, mods, x, y, 0, 0));
+        send(page, wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, page->view, WPE_INPUT_SOURCE_MOUSE, time,
+            mods | page->held_buttons, x, y, 0, 0));
         return;
     }
     guint which = button == 2 ? WPE_BUTTON_SECONDARY : button == 3 ? WPE_BUTTON_MIDDLE : WPE_BUTTON_PRIMARY;
+    guint bit = which == WPE_BUTTON_PRIMARY ? WPE_MODIFIER_POINTER_BUTTON1
+        : which == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2 : WPE_MODIFIER_POINTER_BUTTON3;
     if (kind == SW_DOWN) {
+        page->held_buttons |= bit;
         guint count = wpe_view_compute_press_count(page->view, x, y, which, time);
         send(page, wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, page->view, WPE_INPUT_SOURCE_MOUSE, time,
-            mods | (which == WPE_BUTTON_PRIMARY ? WPE_MODIFIER_POINTER_BUTTON1 : WPE_MODIFIER_POINTER_BUTTON3), which, x, y, count));
+            mods | page->held_buttons, which, x, y, count));
     } else {
-        send(page, wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, page->view, WPE_INPUT_SOURCE_MOUSE, time, mods, which, x, y, 0));
+        page->held_buttons &= ~bit;
+        send(page, wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, page->view, WPE_INPUT_SOURCE_MOUSE, time,
+            mods | page->held_buttons, which, x, y, 0));
     }
 }
 
@@ -1774,6 +1785,38 @@ void sw_page_choose_option(SwPage *page, int index)
     webkit_option_menu_close(page->options);
     g_object_unref(page->options);
     page->options = NULL;
+}
+
+/* A script run in the page, its answer not wanted. */
+void sw_page_run(SwPage *page, const char *script)
+{
+    webkit_web_view_evaluate_javascript(page->web, script, -1, NULL, NULL, NULL, NULL, NULL);
+}
+
+/* A script's answer, as text: said as the event "answer TAG TEXT" once
+   the page has given it ("" for none, or an error). */
+static void asked_told(GObject *web, GAsyncResult *result, gpointer data)
+{
+    char *tag = data;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(web), result, NULL);
+    SwPage *page = g_object_get_data(web, "saule-page");
+    if (page) {
+        char *text = NULL;
+        if (value && jsc_value_is_string(value))
+            text = jsc_value_to_string(value);
+        /* One line: the events are a line each. */
+        if (text)
+            g_strdelimit(text, "\r\n", ' ');
+        page_event(page, "answer\t%s\t%s", tag, text ? text : "");
+        g_free(text);
+    }
+    g_clear_object(&value);
+    g_free(tag);
+}
+
+void sw_page_ask(SwPage *page, const char *tag, const char *script)
+{
+    webkit_web_view_evaluate_javascript(page->web, script, -1, NULL, NULL, NULL, asked_told, g_strdup(tag));
 }
 
 void sw_page_find(SwPage *page, const char *text, int backwards)

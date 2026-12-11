@@ -106,6 +106,11 @@ struct Kept {
 impl Kept {
     fn open() -> Kept {
         let _ = std::fs::create_dir_all("/run/saule");
+        // A session started again: what the one before printed (why it
+        // ended) is kept as `session.log.old`, not written over.
+        if std::fs::metadata(KEPT).map(|m| m.len() > 0).unwrap_or(false) {
+            let _ = std::fs::rename(KEPT, format!("{KEPT}.old"));
+        }
         Kept {
             file: File::create(KEPT).ok(),
             written: 0,

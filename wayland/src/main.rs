@@ -18,6 +18,7 @@ mod icons;
 mod compose;
 mod ending;
 mod keys;
+mod media;
 mod saule;
 mod state;
 
@@ -44,16 +45,27 @@ const APP_ENV: [(&str, &str); 9] = [
 
 /// A D-Bus session bus for the apps, which GTK and WebKit look for, at
 /// `$XDG_RUNTIME_DIR/bus` (init tells every app it is there while the
-/// bridge runs): where `dbus-daemon` is installed.
-fn session_bus() -> Option<std::process::Child> {
+/// bridge runs): where `dbus-daemon` is installed. One already answering
+/// there (a desktop's own, where the bridge runs nested) is used as it
+/// is; only a socket nobody answers on is replaced.
+///
+/// The daemon started, if one was, and whether there is a bus at all.
+fn session_bus() -> (Option<std::process::Child>, bool) {
     let daemon = std::path::Path::new("/usr/bin/dbus-daemon");
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    if !daemon.exists() {
-        return None;
-    }
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return (None, false);
+    };
     let socket = std::path::Path::new(&runtime).join("bus");
-    let _ = std::fs::remove_file(&socket);
     let address = format!("unix:path={}", socket.display());
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        // SAFETY: before any thread is started.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
+        return (None, true);
+    }
+    if !daemon.exists() {
+        return (None, false);
+    }
+    let _ = std::fs::remove_file(&socket);
     // Its settings, of our own: the system has the system bus's only.
     // Anything the person runs may talk to anything else they run.
     let config = std::path::Path::new(&runtime).join("saule-bus.conf");
@@ -69,18 +81,20 @@ fn session_bus() -> Option<std::process::Child> {
         ),
     );
     if written.is_err() {
-        return None;
+        return (None, false);
     }
     let child = std::process::Command::new(daemon)
         .args(["--nofork", "--nopidfile"])
         .arg(format!("--config-file={}", config.display()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let Ok(child) = child else {
+        return (None, false);
+    };
     // SAFETY: before any thread is started.
     unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
-    Some(child)
+    (Some(child), true)
 }
 
 fn main() {
@@ -91,6 +105,18 @@ fn main() {
     if let [_, flag, id] = args.as_slice() {
         if flag == "--open" {
             std::process::exit(if saule::open_in_running(id) { 0 } else { 1 });
+        }
+    }
+    // `saule-wayland --media BUS BUTTON`: a Linux app's play, pause, next
+    // or previous pressed in the window manager's Now Playing (or a key),
+    // which init runs as the person (`media.rs`).
+    if let [_, flag, bus, button] = args.as_slice() {
+        if flag == "--media" {
+            if let Err(e) = media::send(bus, button) {
+                eprintln!("saule-wayland: {e}");
+                std::process::exit(1);
+            }
+            return;
         }
     }
     if let Err(e) = run() {
@@ -134,7 +160,10 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let bus = session_bus();
+    let (bus, there) = session_bus();
+    if there {
+        media::watch();
+    }
 
     let mut state = State::new(&dh, saule, &layouts, device.map(|(dev, _)| dev));
     eprintln!("saule-wayland: listening at {name} (keyboard: {})", if layouts.is_empty() { "us" } else { &layouts });

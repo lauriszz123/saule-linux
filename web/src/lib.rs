@@ -186,6 +186,8 @@ engine_api! {
     sw_page_answer_dialog(page: *mut SwPage, ok: c_int, text: *const c_char) -> ();
     sw_page_choose_option(page: *mut SwPage, index: c_int) -> ();
     sw_page_find(page: *mut SwPage, text: *const c_char, backwards: c_int) -> ();
+    sw_page_run(page: *mut SwPage, script: *const c_char) -> ();
+    sw_page_ask(page: *mut SwPage, tag: *const c_char, script: *const c_char) -> ();
     sw_page_zoom(page: *mut SwPage, level: f64) -> ();
     sw_page_zoom_level(page: *mut SwPage) -> f64;
     sw_free(pointer: *mut c_void) -> ();
@@ -683,6 +685,20 @@ impl WebPage {
     pub fn find(&self, text: &str, backwards: bool) {
         let text = c_text(text);
         unsafe { sw_page_find(self.page, text.as_ptr(), backwards as c_int) };
+    }
+
+    /// Run `script` in the page; what it gives back is not wanted.
+    pub fn run(&self, script: &str) {
+        let script = c_text(script);
+        unsafe { sw_page_run(self.page, script.as_ptr()) };
+    }
+
+    /// Run `script` in the page, and say what it gives back, as text, in
+    /// the event `answer` with `tag` ("" where it gives no text).
+    pub fn ask(&self, tag: &str, script: &str) {
+        let tag = c_text(tag);
+        let script = c_text(script);
+        unsafe { sw_page_ask(self.page, tag.as_ptr(), script.as_ptr()) };
     }
 
     #[saule(getter)]

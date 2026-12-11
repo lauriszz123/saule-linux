@@ -250,3 +250,38 @@ mod finding {
         assert_eq!(find(&lt, 'a'), Some((30, &[][..])));
     }
 }
+
+/// Saule's pointer (shine's `Mouse.setCursor` name) for a shape a
+/// Wayland app names: the nearest of Saule's set where it has no such
+/// picture (a busy pointer is the arrow, a zoom the crosshair).
+pub fn cursor_name(icon: smithay::input::pointer::CursorIcon) -> &'static str {
+    use smithay::input::pointer::CursorIcon as I;
+    match icon {
+        I::Text | I::VerticalText => "ibeam",
+        I::Pointer | I::Alias | I::Copy => "pointer",
+        I::Grab => "hand",
+        I::Grabbing => "grab",
+        I::Crosshair | I::Cell | I::ZoomIn | I::ZoomOut => "crosshair",
+        I::Move | I::AllScroll => "resizeall",
+        I::EResize | I::WResize | I::EwResize | I::ColResize => "resizeleftright",
+        I::NResize | I::SResize | I::NsResize | I::RowResize => "resizeupdown",
+        I::NwResize | I::SeResize | I::NwseResize => "resizenwse",
+        I::NeResize | I::SwResize | I::NeswResize => "resizenesw",
+        _ => "arrow",
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::cursor_name;
+    use smithay::input::pointer::CursorIcon as I;
+
+    #[test]
+    fn named_pointers_map_onto_saules_set() {
+        assert_eq!(cursor_name(I::Text), "ibeam");
+        assert_eq!(cursor_name(I::Pointer), "pointer");
+        assert_eq!(cursor_name(I::Grabbing), "grab");
+        assert_eq!(cursor_name(I::EwResize), "resizeleftright");
+        assert_eq!(cursor_name(I::Wait), "arrow");
+    }
+}

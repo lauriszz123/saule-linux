@@ -1,0 +1,26 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp	2026-12-11 22:30:48.515099270 +0200
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp	2026-12-11 22:30:48.516078601 +0200
+@@ -239,7 +239,9 @@
+ 
+ void CoordinatedBackingStoreProxy::createOrDestroyTiles(const IntRect& unscaledVisibleRect, const IntRect& unscaledContentsRect, const IntSize& unscaledViewportSize, float contentsScale, int maxTextureSize, Damage& damage, Vector<uint32_t>& tilesToCreate, Vector<uint32_t>& tilesToRemove)
+ {
+-    float coverAreaMultiplier = MemoryPressureHandler::singleton().isUnderMemoryPressure() ? 1.0f : 2.0f;
++    // Saule: half a screen above and below even when memory is short, so
++    // a fast scroll does not show white (see computeCoverAndKeepRect).
++    float coverAreaMultiplier = MemoryPressureHandler::singleton().isUnderMemoryPressure() ? 2.0f : 3.0f;
+     bool contentsScaleChanged = m_contentsScale != contentsScale;
+     m_contentsScale = contentsScale;
+ 
+@@ -504,8 +506,10 @@
+ 
+     // If we cover more that the actual viewport we can be smart about which tiles we choose to render.
+     if (m_coverAreaMultiplier > 1) {
+-        // The initial cover area covers equally in each direction, according to the coverAreaMultiplier.
+-        coverRect.inflateX(m_visibleRect.width() * (m_coverAreaMultiplier - 1) / 2);
++        // Saule: pages scroll up and down, so the cover area reaches above
++        // and below by the multiplier and not to the sides: a whole screen
++        // each way (3x), a half under memory pressure (2x), which is less
++        // memory than the 2x in both directions it was.
+         coverRect.inflateY(m_visibleRect.height() * (m_coverAreaMultiplier - 1) / 2);
+         keepRect = coverRect;
+         ASSERT(keepRect.contains(coverRect));
