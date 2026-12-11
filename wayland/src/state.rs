@@ -125,7 +125,15 @@ pub struct Window {
     /// its first frame at the size it is shown at, not one of its own
     /// that the window is then resized from (`configure_due`).
     waiting: Option<std::time::Instant>,
+    /// The size the window manager last said, and since when: an app
+    /// that drew its first frame at a size of its own and let the one it
+    /// was told go by (RetroArch) is told once more (`configure_due`).
+    wanted: Option<((i32, i32), std::time::Instant)>,
 }
+
+/// How long an app has to take the size it was told before it is told
+/// again.
+const SIZE_AGAIN: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// How long a new window's first configure waits for its size.
 const SIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
@@ -286,7 +294,8 @@ impl State {
 
     /// How long the main loop may wait: not past the end of a pinch.
     pub fn wait_ms(&self) -> i32 {
-        if self.pinch.is_some() || self.windows.iter().any(|w| w.waiting.is_some()) {
+        let sizing = self.windows.iter().any(|w| w.waiting.is_some() || w.wanted.is_some());
+        if self.pinch.is_some() || sizing {
             50
         } else {
             1000
@@ -301,6 +310,23 @@ impl State {
                 window.waiting = None;
                 if !window.toplevel.is_initial_configure_sent() {
                     window.toplevel.send_configure();
+                }
+            }
+            // Drawn at a size other than the one it was told, a moment
+            // after: told it again, once.
+            if let Some(((w, h), since)) = window.wanted {
+                if since.elapsed() >= SIZE_AGAIN && window.toplevel.is_initial_configure_sent() {
+                    window.wanted = None;
+                    let g = compose::geometry(window.toplevel.wl_surface());
+                    let drawn = g.size.w > 0 && g.size.h > 0;
+                    if drawn && (g.size.w, g.size.h) != (w, h) {
+                        eprintln!(
+                            "saule-wayland: \"{}\" drew {}x{}, not the {}x{} it was told: told again",
+                            window.title, g.size.w, g.size.h, w, h
+                        );
+                        window.toplevel.with_pending_state(|state| state.size = Some((w, h).into()));
+                        window.toplevel.send_configure();
+                    }
                 }
             }
         }
@@ -379,6 +405,7 @@ impl State {
         match said {
             Said::Configure(w, h) => {
                 if w > 0 && h > 0 {
+                    self.windows[at].wanted = Some(((w as i32, h as i32), std::time::Instant::now()));
                     let toplevel = self.windows[at].toplevel.clone();
                     toplevel.with_pending_state(|state| state.size = Some((w as i32, h as i32).into()));
                     if toplevel.is_initial_configure_sent() {
@@ -1117,6 +1144,7 @@ impl XdgShellHandler for State {
             gpu_failed: false,
             title: String::new(),
             waiting: None,
+            wanted: None,
         });
     }
 
