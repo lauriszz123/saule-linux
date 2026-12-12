@@ -12,6 +12,10 @@
 //!                                 started, for looking at by hand
 //!   saule-tasks quit PID          ask a process to end (SIGTERM)
 //!   saule-tasks kill PID          end it (SIGKILL)
+//!   saule-tasks signal PID NAME   send it TERM, KILL, HUP, STOP, CONT…
+//!   saule-tasks renice PID N      how nice it is to others, -20 to 19
+//!   saule-tasks info PID          all that is known of one process
+//!                                 (see `tasks_info.rs`)
 //!
 //! It runs as whoever starts it and can end only what that account may:
 //! the person's own apps, not the system's services. Refused, it says why
@@ -29,8 +33,19 @@
 //!   gpu   BUSY VRAMUSED VRAMTOTAL      percent and kB; -1 for what the
 //!                                      graphics chip does not say
 //!   p     PID PPID UID USER KIND CPU RSS THREADS STATE NAME COMMAND
+//!         NICE STARTED CPUTIME READ WRITE WAKEUPS SOCKETS
 //!                                      CPU in tenths of a percent of one
-//!                                      processor, RSS in kB
+//!                                      processor, RSS in kB; STARTED in
+//!                                      seconds since 1970, CPUTIME in
+//!                                      tenths of a second; READ and WRITE
+//!                                      bytes a second to and from disks,
+//!                                      WAKEUPS times a second it woke
+//!                                      (tenths), SOCKETS its open network
+//!                                      and local sockets: -1 for what may
+//!                                      not be read (another's process)
+//!
+//! and the machine's other lines (`tasks_machine.rs`): each processor's
+//! speed, temperatures and fans, disks, network, mounts, battery, uptime.
 //!
 //! KIND is what the process is to a person: `a` an app (a program out of
 //! the apps' folder), `w` the session, `s` a service (started with the
@@ -43,6 +58,11 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
+
+#[path = "tasks_info.rs"]
+mod info;
+#[path = "tasks_machine.rs"]
+mod machine;
 
 /// Where Saule Linux keeps its apps, unless `SAULE_APPS` names another.
 const APPS: &str = "/bin/apps";
@@ -65,8 +85,11 @@ fn main() {
         }
         Some("quit") => signal(args.get(1), libc::SIGTERM),
         Some("kill") => signal(args.get(1), libc::SIGKILL),
+        Some("signal") => info::signal(args.get(1), args.get(2)),
+        Some("renice") => info::renice(args.get(1), args.get(2)),
+        Some("info") => info::info(args.get(1)),
         _ => {
-            eprintln!("usage: saule-tasks watch [SECONDS] | once | quit PID | kill PID");
+            eprintln!("usage: saule-tasks watch [SECONDS] | once | quit PID | kill PID | signal PID NAME | renice PID N | info PID");
             2
         }
     };
@@ -136,6 +159,7 @@ struct Process {
     /// two together tell a process from another given its number later).
     ticks: u64,
     started: u64,
+    nice: i64,
     rss_kb: u64,
     threads: u64,
     name: String,
@@ -154,6 +178,11 @@ struct Sampler {
     page_kb: u64,
     users: HashMap<u32, String>,
     apps: String,
+    /// Each process's disk bytes read and written, and times it has
+    /// woken, at the last sample.
+    counted: HashMap<(i32, u64), (i64, i64, i64)>,
+    boot: u64,
+    machine: machine::Machine,
 }
 
 impl Sampler {
@@ -169,6 +198,13 @@ impl Sampler {
             page_kb: if page > 0 { page as u64 / 1024 } else { 4 },
             users: users(&fs::read_to_string("/etc/passwd").unwrap_or_default()),
             apps: apps_folder(std::env::var("SAULE_APPS").ok()),
+            counted: HashMap::new(),
+            boot: fs::read_to_string("/proc/stat")
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0),
+            machine: machine::Machine::default(),
         }
     }
 
@@ -220,10 +256,14 @@ impl Sampler {
         let (gpu, vram_used, vram) = graphics();
         text.push_str(&format!("gpu\t{gpu}\t{vram_used}\t{vram}\n"));
 
+        // Speeds, sensors, disks, network, mounts, battery.
+        self.machine.lines(elapsed, &mut text);
+
         // The processes.
         let processes = processes(self.page_kb);
         let kinds = kinds(&processes, &self.apps);
         let mut seen = HashMap::with_capacity(processes.len());
+        let mut counted = HashMap::with_capacity(processes.len());
         for p in &processes {
             let key = (p.pid, p.started);
             let before = self.seen.get(&key).copied().unwrap_or(p.ticks);
@@ -234,8 +274,19 @@ impl Sampler {
                 Some(name) => name.clone(),
                 None => p.uid.to_string(),
             };
+            // Disk bytes and wake-ups, as rates since the last sample.
+            let now = counters(p.pid);
+            let then = self.counted.get(&key).copied().unwrap_or(now);
+            let per = |n: i64, b: i64, scale: f64| {
+                if n < 0 || b < 0 {
+                    -1
+                } else {
+                    ((n - b).max(0) as f64 * scale / elapsed) as i64
+                }
+            };
+            counted.insert(key, now);
             text.push_str(&format!(
-                "p\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "p\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 p.pid,
                 p.ppid,
                 p.uid,
@@ -246,13 +297,48 @@ impl Sampler {
                 p.threads,
                 p.state,
                 clean(&p.name),
-                clean(&p.command)
+                clean(&p.command),
+                p.nice,
+                self.boot + p.started / self.per_second as u64,
+                p.ticks * 10 / self.per_second as u64,
+                per(now.0, then.0, 1.0),
+                per(now.1, then.1, 1.0),
+                per(now.2, then.2, 10.0),
+                sockets(p.pid)
             ));
         }
         self.seen = seen;
+        self.counted = counted;
         text.push_str("end\n");
         text
     }
+}
+
+/// A process's disk bytes read and written so far and the times it has
+/// woken (switched away from willingly): -1 where they may not be read.
+fn counters(pid: i32) -> (i64, i64, i64) {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    let field = |text: &str, name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|v| v.trim().parse::<i64>().ok()))
+            .unwrap_or(-1)
+    };
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    (
+        field(&io, "read_bytes:"),
+        field(&io, "write_bytes:"),
+        field(&status, "voluntary_ctxt_switches:"),
+    )
+}
+
+/// How many sockets a process has open: -1 where that may not be read.
+fn sockets(pid: i32) -> i64 {
+    let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return -1;
+    };
+    fds.flatten()
+        .filter(|e| fs::read_link(e.path()).is_ok_and(|t| t.to_string_lossy().starts_with("socket:")))
+        .count() as i64
 }
 
 /// A field with nothing in it that would end the field or the line.
@@ -491,6 +577,7 @@ fn parse_stat(stat: &str, page_kb: u64) -> Option<Process> {
         ticks: number(11)? + number(12)?,
         threads: number(17).unwrap_or(1),
         started: number(19).unwrap_or(0),
+        nice: rest.get(16).and_then(|w| w.parse::<i64>().ok()).unwrap_or(0),
         rss_kb: number(21).unwrap_or(0) * page_kb,
         name,
         ..Process::default()
