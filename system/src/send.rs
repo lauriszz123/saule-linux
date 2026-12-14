@@ -11,6 +11,10 @@
 //!
 //! GitHub is known by its published host key ([`GITHUB`]): a server that
 //! answers in its name without it is not sent anything.
+//!
+//! The repository cleans itself: each time a machine sends a report, it
+//! deletes its own that are older than [`KEEP_DAYS`] days, keeping its
+//! newest [`KEEP_NEWEST`] whatever their age ([`stale`]).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +32,11 @@ const REPOSITORY: &str = "git@github.com:lauriszz123/saule-reports.git";
 const GITHUB: &str =
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const BUSYBOX: &str = "/usr/bin/busybox";
+/// How long a report is kept in the repository, and how many of a
+/// machine's newest are kept however old.
+const KEEP_DAYS: u64 = 14;
+const KEEP_NEWEST: usize = 5;
 
 /// The key to send with: the one on the data disk, or one on a drive,
 /// taken onto it first. None: reports are not sent.
@@ -139,7 +148,65 @@ fn push(key: &Path, work: &Path, name: &str, moment: &str, text: &str) -> Result
     ])
     .map_err(|_| "The report could not be prepared.".to_string())?;
     run(&["push", "-q", REPOSITORY, &format!("HEAD:refs/heads/{branch}")])
-        .map_err(|_| "Unable to send. Check the internet connection.".to_string())
+        .map_err(|_| "Unable to send. Check the internet connection.".to_string())?;
+
+    // Sent: this machine's old reports go. Nothing said when that fails;
+    // the next report tries again.
+    let mine = branch.rsplit_once('/').map(|(m, _)| m.to_string()).unwrap_or_default();
+    let listed = Command::new(&git)
+        .args(["ls-remote", "--heads", REPOSITORY, &format!("refs/heads/{mine}/*")])
+        .current_dir(work)
+        .env("PATH", PATH)
+        .env("HOME", work)
+        .env("GIT_SSH_COMMAND", &ssh)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let (Ok(listed), Some(cutoff)) = (listed, cutoff()) {
+        let refs: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1).map(String::from))
+            .collect();
+        let going = stale(&refs, &cutoff, KEEP_NEWEST);
+        if !going.is_empty() {
+            let mut args = vec!["push", "-q", "--delete", REPOSITORY];
+            args.extend(going.iter().map(String::as_str));
+            let _ = run(&args);
+        }
+    }
+    Ok(())
+}
+
+/// The moment [`KEEP_DAYS`] days ago, as a report's moment is written
+/// (`2026-12-14-223357`, report.rs's `stamp`).
+fn cutoff() -> Option<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let then = now.checked_sub(KEEP_DAYS * 24 * 60 * 60)?;
+    let out = Command::new(BUSYBOX)
+        .args(["date", "-d", &format!("@{then}"), "+%Y-%m-%d-%H%M%S"])
+        .output()
+        .ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    is_moment(&said).then_some(said)
+}
+
+/// Whether `text` is a moment as a report's is written: digits and
+/// dashes, `YYYY-MM-DD-HHMMSS`, so that two compare as their times do.
+fn is_moment(text: &str) -> bool {
+    text.len() == 17
+        && text.char_indices().all(|(i, c)| if matches!(i, 4 | 7 | 10) { c == '-' } else { c.is_ascii_digit() })
+}
+
+/// Of a machine's report branches (`refs/heads/reports/MACHINE/MOMENT`),
+/// those to delete: older than `cutoff`, past the newest `keep`. A branch
+/// whose moment is not one is never deleted.
+pub fn stale(refs: &[String], cutoff: &str, keep: usize) -> Vec<String> {
+    let mut dated: Vec<(&str, &String)> = refs
+        .iter()
+        .filter_map(|r| r.rsplit('/').next().filter(|m| is_moment(m)).map(|m| (m, r)))
+        .collect();
+    dated.sort_by(|a, b| b.0.cmp(a.0));
+    dated.into_iter().skip(keep).filter(|(moment, _)| *moment < cutoff).map(|(_, r)| r.clone()).collect()
 }
 
 #[cfg(test)]
@@ -154,6 +221,47 @@ mod tests {
         );
         assert_eq!(branch("a b/../c", "x:y"), "reports/a-b----c/x-y");
         assert_eq!(branch("", ""), "reports/unknown/unknown");
+    }
+
+    fn refs(moments: &[&str]) -> Vec<String> {
+        moments.iter().map(|m| format!("refs/heads/reports/Iconia/{m}")).collect()
+    }
+
+    #[test]
+    fn reports_older_than_the_cutoff_go_but_the_newest_stay() {
+        let all = refs(&[
+            "2026-11-01-100000",
+            "2026-12-14-223357",
+            "2026-11-20-090000",
+            "2026-11-02-100000",
+            "2026-12-01-120000",
+            "2026-11-30-235959",
+            "2026-11-03-100000",
+        ]);
+        let going = stale(&all, "2026-11-30-235959", 2);
+        assert_eq!(
+            going,
+            refs(&["2026-11-20-090000", "2026-11-03-100000", "2026-11-02-100000", "2026-11-01-100000"])
+        );
+    }
+
+    #[test]
+    fn the_newest_stay_however_old() {
+        let all = refs(&["2025-01-01-000000", "2025-01-02-000000"]);
+        assert!(stale(&all, "2026-12-01-000000", 5).is_empty());
+        assert_eq!(stale(&all, "2026-12-01-000000", 1), refs(&["2025-01-01-000000"]));
+    }
+
+    #[test]
+    fn a_branch_that_is_not_a_report_s_is_never_deleted() {
+        let all = vec![
+            "refs/heads/reports/Iconia/now".to_string(),
+            "refs/heads/main".to_string(),
+            "refs/heads/reports/Iconia/2020-01-01-000000".to_string(),
+        ];
+        assert_eq!(stale(&all, "2026-01-01-000000", 0), vec!["refs/heads/reports/Iconia/2020-01-01-000000".to_string()]);
+        assert!(is_moment("2026-12-14-223357"));
+        assert!(!is_moment("2026-12-14-22335x"));
     }
 
     #[test]

@@ -28,6 +28,14 @@ up to send reports also sends it to the private repository
   `sent off` or `sent failed WHY`. The window manager says "System
   Report Sent", or "System Report Not Sent" with the reason.
 
+## Cleaning itself
+
+Each time a machine sends a report, it deletes its own report branches
+older than 14 days, keeping its newest 5 whatever their age
+(`KEEP_DAYS`, `KEEP_NEWEST` in `send.rs`). A branch whose name is not a
+report's moment is never deleted. Reports fetched to this machine stay
+in `build/reports/`.
+
 ## Where the key is kept
 
 The private half is `keys/report-deploy` on the build machine. `keys/` is
