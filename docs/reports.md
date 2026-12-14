@@ -1,0 +1,54 @@
+# System reports over the internet
+
+A system report (Settings → General → About → Create Report, or the
+report shortcut) is saved to every USB drive plugged in. A machine set
+up to send reports also sends it to the private repository
+`lauriszz123/saule-reports`, so it can be read without the drive.
+
+## How it is sent
+
+`system/src/send.rs`, in saule-system, as root:
+
+- **Where it goes.** Each report becomes a branch of its own,
+  `reports/MACHINE/MOMENT`, with the report as its only file. It is
+  pushed with git over SSH, so nothing is fetched first and two machines
+  never collide.
+- **The key.** The repository's deploy key may write to that repository
+  alone. It is not in any update, because updates are public. It comes
+  once, on a USB drive, as `saule-report.key` at the drive's top. The
+  next report copies it to `/data/system/report.key` (root's alone, mode
+  600). After that the drive can go, and the copy on it should be
+  deleted.
+- **GitHub's identity.** GitHub is checked against its published host
+  key, built in. Nothing is sent to a server without it.
+- **What it needs.** It needs the command-line tools (git, ssh) that
+  every machine installs from `config/packages.list`. Without them, or
+  without the key, reports go to drives only, as before.
+- **What the screen says.** The status file `report` says `sent N`,
+  `sent off` or `sent failed WHY`. The window manager says "System
+  Report Sent", or "System Report Not Sent" with the reason.
+
+## Where the key is kept
+
+The private half is `keys/report-deploy` on the build machine. `keys/` is
+never committed. The public half is the repository's only deploy key,
+"Saule Linux machines". To replace a lost or leaked key:
+
+```
+gh repo deploy-key list -R lauriszz123/saule-reports
+gh repo deploy-key delete ID -R lauriszz123/saule-reports
+ssh-keygen -t ed25519 -N '' -C 'saule-linux report sender' -f keys/report-deploy
+gh repo deploy-key add keys/report-deploy.pub -R lauriszz123/saule-reports --allow-write --title 'Saule Linux machines'
+```
+
+Then copy the new private key to a drive as `saule-report.key` for each
+machine.
+
+## Reading them
+
+```
+scripts/fetch-reports.sh
+```
+
+This fetches each report not already in `build/reports/`, named
+`MACHINE-saule-report-MOMENT.txt`.

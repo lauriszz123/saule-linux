@@ -81,6 +81,7 @@ mod requests;
 mod routes;
 mod sound;
 mod tools;
+mod send;
 mod update;
 mod watch;
 mod wifi;

@@ -16,6 +16,8 @@
 //!
 //!   written N NAME|none      how many drives the Nth report was written
 //!                            to under NAME, or that there was no drive
+//!   sent N|off|failed WHY    the Nth report sent over the internet too
+//!                            (`send.rs`), not (no key), or why not
 
 use std::fmt::Write as _;
 use std::fs;
@@ -36,7 +38,7 @@ pub struct Report {
 }
 
 pub fn start() -> Report {
-    files::say("report", &["written 0 none".to_string()]);
+    files::say("report", &["written 0 none".to_string(), "sent off".to_string()]);
     Report { made: 0 }
 }
 
@@ -64,8 +66,16 @@ impl Report {
             // On the drive before it is said to be: a drive is often
             // pulled out the moment the notice shows.
             let _ = Command::new(BUSYBOX).arg("sync").status();
+            // Over the internet too, where the key to send with has come.
+            let sent = match crate::send::key() {
+                None => "sent off".to_string(),
+                Some(key) => match crate::send::send(&key, &name, &moment, &text) {
+                    Ok(()) => format!("sent {made}"),
+                    Err(why) => format!("sent failed {why}"),
+                },
+            };
             let said = if drives > 0 { name } else { "none".to_string() };
-            files::say("report", &[format!("written {made} {said}")]);
+            files::say("report", &[format!("written {made} {said}"), sent]);
         });
     }
 }
