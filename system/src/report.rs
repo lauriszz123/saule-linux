@@ -18,11 +18,16 @@
 //!                            to under NAME, or that there was no drive
 //!   sent N|off|failed WHY    the Nth report sent over the internet too
 //!                            (`send.rs`), not (no key), or why not
+//!   at SECONDS               when the last report was done (Unix time)
+//!   making yes|no            whether one is being made now; asked for
+//!                            again meanwhile, none more is
 
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files;
 
@@ -35,11 +40,36 @@ const MOST: usize = 256 * 1024;
 
 pub struct Report {
     made: u32,
+    said: Arc<Mutex<Said>>,
+}
+
+/// What `report` says.
+#[derive(Clone)]
+struct Said {
+    written: String,
+    sent: String,
+    at: u64,
+    making: bool,
+}
+
+impl Said {
+    fn say(&self) {
+        files::say(
+            "report",
+            &[
+                format!("written {}", self.written),
+                format!("sent {}", self.sent),
+                format!("at {}", self.at),
+                format!("making {}", if self.making { "yes" } else { "no" }),
+            ],
+        );
+    }
 }
 
 pub fn start() -> Report {
-    files::say("report", &["written 0 none".to_string(), "sent off".to_string()]);
-    Report { made: 0 }
+    let said = Said { written: "0 none".to_string(), sent: "off".to_string(), at: 0, making: false };
+    said.say();
+    Report { made: 0, said: Arc::new(Mutex::new(said)) }
 }
 
 impl Report {
@@ -47,9 +77,18 @@ impl Report {
     /// [`NOW`] first, and the rest of what this program does (the volume,
     /// the brightness) does not wait for it.
     pub fn ask(&mut self, notes: &str) {
+        {
+            let Ok(mut said) = self.said.lock() else { return };
+            if said.making {
+                return;
+            }
+            said.making = true;
+            said.say();
+        }
         self.made += 1;
         let made = self.made;
         let notes = notes.to_string();
+        let shared = self.said.clone();
         std::thread::spawn(move || {
             let moment = stamp();
             let name = format!("saule-report-{moment}.txt");
@@ -68,14 +107,20 @@ impl Report {
             let _ = Command::new(BUSYBOX).arg("sync").status();
             // Over the internet too, where the key to send with has come.
             let sent = match crate::send::key() {
-                None => "sent off".to_string(),
+                None => "off".to_string(),
                 Some(key) => match crate::send::send(&key, &name, &moment, &text) {
-                    Ok(()) => format!("sent {made}"),
-                    Err(why) => format!("sent failed {why}"),
+                    Ok(()) => format!("{made}"),
+                    Err(why) => format!("failed {why}"),
                 },
             };
-            let said = if drives > 0 { name } else { "none".to_string() };
-            files::say("report", &[format!("written {made} {said}"), sent]);
+            let written = if drives > 0 { name } else { "none".to_string() };
+            if let Ok(mut said) = shared.lock() {
+                said.written = format!("{made} {written}");
+                said.sent = sent;
+                said.at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                said.making = false;
+                said.say();
+            }
         });
     }
 }
