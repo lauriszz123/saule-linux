@@ -554,6 +554,13 @@ update: usb-image
 	@test -f $(UPDATE_KEY) || { echo "no signing key at $(UPDATE_KEY): make update-key makes one"; exit 1; }
 	PACKAGES_OWN=$(if $(wildcard $(WEBKIT)/index),$(WEBKIT)) scripts/mkupdate.sh $(INSTALL_HOST) $(USB)/root $(UPDATE_KEY) $(BUILD)
 
+# Publish the newest update over the internet (docs/releasing.md):
+# `make release NOTES=notes.md`.
+release:
+	scripts/release.sh $(NOTES)
+
+.PHONY: release
+
 update-key:
 	cd install && cargo build --release
 	$(INSTALL_HOST) keygen $(UPDATE_KEY) config/update.pub

@@ -103,6 +103,8 @@ fn main() {
         "upgrade" => upgrade(&layout, &options.words, options.yes, options.progress),
         "outdated" => outdated(&layout),
         "fetch" => fetch(&layout, &options.words),
+        "get" => get(&options.words),
+        "download" => download(&options.words),
         "help" | "--help" | "-h" => usage(),
         other => {
             eprintln!("pkg: there is no command “{other}”.");
@@ -119,7 +121,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: pkg update | search WORD… | show NAME | list | outdated\n       sudo pkg install NAME… | remove NAME… | autoremove | upgrade [NAME…]\n       pkg files NAME | name FILE.deb
        sudo pkg install FILE.deb       (a downloaded package, and what it needs)
-       pkg fetch DIR NAME… | install --from DIR [--all] [NAME…]\n       (--root ROOT to work in a folder, -y not to ask)"
+       pkg fetch DIR NAME… | install --from DIR [--all] [NAME…]\n       pkg get URL | download URL FILE\n       (--root ROOT to work in a folder, -y not to ask)"
     );
     exit(2);
 }
@@ -923,6 +925,42 @@ impl Progress {
 
 /// Download `names` and all they need into `dir`, with an index of them,
 /// for `install --from` to install without the network.
+/// `pkg get URL`: what is at `URL` (over HTTPS, its certificate checked),
+/// printed. What Software Update reads a release's note with
+/// (saule-system's `update.rs`).
+fn get(words: &[String]) -> io::Result<()> {
+    let [url] = words else {
+        return Err(io::Error::other("say what to get: pkg get URL"));
+    };
+    io::stdout().write_all(&net::get(url)?)?;
+    Ok(())
+}
+
+/// `pkg download URL FILE`: what is at `URL`, written to `FILE` as it
+/// comes (whole, or not at all), saying how far along it is on a line
+/// each percent (`progress DONE TOTAL`) and, at the end, its SHA-256
+/// (`sha256 HEX`). How a system update is downloaded.
+fn download(words: &[String]) -> io::Result<()> {
+    let [url, file] = words else {
+        return Err(io::Error::other("say what to download and where: pkg download URL FILE"));
+    };
+    let to = PathBuf::from(file);
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut said = u64::MAX;
+    let hash = net::get_to(url, &to, &mut |done, total| {
+        let percent = if total > 0 { done * 100 / total } else { 0 };
+        if percent != said {
+            said = percent;
+            println!("progress {done} {total}");
+            let _ = io::stdout().flush();
+        }
+    })?;
+    println!("sha256 {hash}");
+    Ok(())
+}
+
 fn fetch(layout: &Layout, words: &[String]) -> io::Result<()> {
     let Some((dir, names)) = words.split_first() else {
         return Err(io::Error::other("say where to put them, and what."));
