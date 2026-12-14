@@ -169,6 +169,7 @@ pub fn install(request: &Request) -> io::Result<()> {
     }
     if let Some(device) = tools_device {
         bring_tools(&device, medium)?;
+        bring_report_key(&device, medium)?;
     }
 
     say("step boot");
@@ -229,6 +230,45 @@ fn bring_tools(data_device: &Path, medium: &Path) -> io::Result<()> {
     };
     copy_tree(&from, &into, &mut progress)?;
     data.unmount()
+}
+
+/// The key system reports are sent with (saule-system's `send.rs`), when
+/// the stick carries one (`saule-report.key`, put there by `make
+/// usb-image` from `keys/`; never in an update, which is public): onto
+/// the data disk, root's alone, so the machine sends its reports from the
+/// first start. A stick without one leaves nothing.
+fn bring_report_key(data_device: &Path, medium: &Path) -> io::Result<()> {
+    let Ok(key) = fs::read(medium.join(REPORT_KEY)) else {
+        return Ok(());
+    };
+    if !is_private_key(&key) {
+        return Ok(());
+    }
+    let data = Mounted::new(data_device, Path::new(TARGET_AT), false)?;
+    let into = data.path().join("system");
+    fs::create_dir_all(&into)?;
+    keep_secret(&into.join("report.key"), &key)?;
+    data.unmount()
+}
+
+/// The report key's name on the stick.
+const REPORT_KEY: &str = "saule-report.key";
+
+fn is_private_key(text: &[u8]) -> bool {
+    String::from_utf8_lossy(text).trim_start().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+}
+
+/// `bytes` written to `path`, readable by its owner alone from the
+/// moment it exists, root's.
+fn keep_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let part = path.with_extension("part");
+    let _ = fs::remove_file(&part);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&part, path)
 }
 
 struct Progress {
@@ -650,6 +690,21 @@ fn overlay(pack: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_report_key_is_kept_for_root_alone_and_only_a_key_is_taken() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("saule-report-key-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let key = b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert!(super::is_private_key(key));
+        assert!(!super::is_private_key(b"ssh-ed25519 AAAA public half"));
+        super::keep_secret(&base.join("report.key"), key).unwrap();
+        assert_eq!(std::fs::read(base.join("report.key")).unwrap(), key);
+        let mode = std::fs::metadata(base.join("report.key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_tools_are_copied_with_their_links_and_never_through_an_old_one() {
         let base = std::env::temp_dir().join(format!("saule-tools-{}", std::process::id()));

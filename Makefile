@@ -542,6 +542,11 @@ usb-image: kernel installer $(GEN_CPIO)
 			$(USB)/root/drivers/$$pack.cpio.gz --drivers $(BUILD)/drivers/$$pack || exit 1; \
 	done
 	cp config/drivers.list $(USB)/root/drivers.list
+	# The key system reports are sent with (docs/reports.md), at the
+	# stick's top: the installer keeps it on the data disk. Only on the
+	# stick: an update takes none of it (install/src/update.rs, `bundle`).
+	rm -f $(USB)/root/saule-report.key
+	if [ -f keys/report-deploy ]; then install -m 0600 keys/report-deploy $(USB)/root/saule-report.key; fi
 	echo "$(BOOT_OPTIONS)" > $(USB)/root/cmdline
 	$(INSTALL_HOST) config "$(BOOT_OPTIONS) $(STICK_OPTIONS) saule.installer=1" /installer.cpio.gz > $(USB)/root/grub/grub.cfg
 	$(INSTALL_HOST) image $(USB_IMAGE) $(USB)/root --efi $(USB)/efi.img

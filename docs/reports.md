@@ -14,11 +14,16 @@ up to send reports also sends it to the private repository
   pushed with git over SSH, so nothing is fetched first and two machines
   never collide.
 - **The key.** The repository's deploy key may write to that repository
-  alone. It is not in any update, because updates are public. It comes
-  once, on a USB drive, as `saule-report.key` at the drive's top. The
-  next report copies it to `/data/system/report.key` (root's alone, mode
-  600). After that the drive can go, and the copy on it should be
-  deleted.
+  alone. It is never in an update, because updates are public: an update
+  takes a fixed list of files (`install/src/update.rs`, `bundle`), and a
+  test checks the key is not among them. It comes on the USB stick:
+  `make usb-image` puts `keys/report-deploy` at the stick's top as
+  `saule-report.key` (`D:\saule-report.key` on Windows).
+  - Installing from the stick copies it to `/data/system/report.key`
+    (root's alone, mode 600), so the machine sends reports from its
+    first start.
+  - A machine already installed takes it from the stick the next time a
+    report is made with the stick plugged in.
 - **GitHub's identity.** GitHub is checked against its published host
   key, built in. Nothing is sent to a server without it.
 - **What it needs.** It needs the command-line tools (git, ssh) that
@@ -49,8 +54,11 @@ ssh-keygen -t ed25519 -N '' -C 'saule-linux report sender' -f keys/report-deploy
 gh repo deploy-key add keys/report-deploy.pub -R lauriszz123/saule-reports --allow-write --title 'Saule Linux machines'
 ```
 
-Then copy the new private key to a drive as `saule-report.key` for each
-machine.
+Then build the stick again (`make usb-image`) and flash it, or copy the
+new private key to the stick as `saule-report.key`, and on each machine
+make a report with the stick plugged in. Remove
+`/data/system/report.key` on a machine first if it still has the old
+key: a key on the stick that differs from the kept one replaces it.
 
 ## Reading them
 

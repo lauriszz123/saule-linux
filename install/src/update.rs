@@ -570,6 +570,7 @@ mod tests {
         fs::write(root.join("drivers/gen3.cpio.gz"), b"new gen3").unwrap();
         fs::write(root.join("cmdline"), b"quiet\n").unwrap();
         fs::write(root.join("installer.cpio.gz"), b"not part of an update").unwrap();
+        fs::write(root.join("saule-report.key"), REPORT_KEY).unwrap();
 
         let (private, public) = (work.join("update.key"), work.join("update.pub"));
         if !private.exists() {
@@ -578,6 +579,22 @@ mod tests {
         let out = work.join("saule.update");
         bundle(&out, &root, &private, version, None).unwrap();
         (out, fs::read_to_string(public).unwrap())
+    }
+
+    /// The report key a stick carries (`make usb-image`), as a marker.
+    const REPORT_KEY: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nthe stick's alone\n";
+
+    #[test]
+    fn the_report_key_on_a_stick_is_never_in_an_update() {
+        let work = folder("report-key");
+        let (out, _) = made(&work, "2026.12.15");
+        let bytes = fs::read(&out).unwrap();
+        let found = bytes.windows(REPORT_KEY.len()).any(|w| w == REPORT_KEY);
+        assert!(!found, "the update carries the stick's report key");
+        let mut file = File::open(&out).unwrap();
+        let header = read_header(&mut file).unwrap();
+        assert!(header.files.iter().all(|(name, _)| !name.contains("report")));
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
