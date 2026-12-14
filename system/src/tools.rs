@@ -66,6 +66,14 @@ pub fn start() {
             // is tried again after them.
             let incoming = Path::new(INCOMING);
             let mut held = false;
+            // Every update brings the web engine, most often the version
+            // already installed: that is not unpacked again (minutes of
+            // a netbook's processor at every start after an update).
+            let index = fs::read_to_string(incoming.join("index")).unwrap_or_default();
+            let have = fs::read_to_string(INSTALLED).unwrap_or_default();
+            if incoming.join("index").is_file() && all_installed(&index, &have) {
+                let _ = fs::remove_dir_all(incoming);
+            }
             if incoming.join("index").is_file() {
                 let total = fs::read_to_string(incoming.join("index"))
                     .map(|t| t.lines().count())
@@ -290,6 +298,31 @@ fn missing(list: &str, installed: &HashSet<String>) -> Vec<String> {
         .collect()
 }
 
+/// Whether every package of a folder's `index` is installed already, at
+/// the same version, by pkg's list of what is (`installed`): both a
+/// package a line, its name and version first, tabs between.
+fn all_installed(index: &str, installed: &str) -> bool {
+    let have: HashSet<(&str, &str)> = installed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
+    let mut any = false;
+    for line in index.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(version)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        if !have.contains(&(name, version)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 fn installed() -> HashSet<String> {
     fs::read_to_string(INSTALLED)
         .unwrap_or_default()
@@ -381,6 +414,29 @@ fn say(state: &str, count: usize, total: usize, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ENGINE: &str = "saule-webkit\t2.54.4-saule202612112314\tlibc6,libgles2\t\tpool/saule/saule-webkit.deb\t1a7d\t40364432\t139128\tweb\t0\tWPE WebKit\n";
+
+    #[test]
+    fn an_engine_installed_at_the_same_version_is_not_installed_again() {
+        let have = "foot\t1.16\tasked\nsaule-webkit\t2.54.4-saule202612112314\tasked\n";
+        assert!(all_installed(ENGINE, have));
+    }
+
+    #[test]
+    fn a_new_or_missing_engine_is_installed() {
+        assert!(!all_installed(ENGINE, "saule-webkit\t2.54.3-saule1\tasked\n"));
+        assert!(!all_installed(ENGINE, "foot\t1.16\tasked\n"));
+        assert!(!all_installed(ENGINE, ""));
+        let two = format!("{ENGINE}foot\t1.17\t\n");
+        assert!(!all_installed(&two, "saule-webkit\t2.54.4-saule202612112314\tasked\nfoot\t1.16\tasked\n"));
+    }
+
+    #[test]
+    fn an_empty_or_broken_index_is_left_to_pkg() {
+        assert!(!all_installed("", "foot\t1.16\tasked\n"));
+        assert!(!all_installed("saule-webkit\n", "saule-webkit\t1\tasked\n"));
+    }
 
     #[test]
     fn what_the_list_has_and_is_not_installed_is_missing() {
