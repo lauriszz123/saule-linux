@@ -35,3 +35,13 @@ else
     "$tool" bundle "$out" "$root" --key "$key" --version "$version"
 fi
 echo "update: $out ($(du -h "$out" | cut -f1))"
+
+# The graphics files, beside it: each machine downloads those of its own
+# chips (install/src/graphics.rs).
+for folder in "$root/disk/$version/graphics"/*/; do
+    [ -d "$folder" ] || continue
+    name=$(basename "$folder")
+    graphics=$out_dir/saule-linux-$version-$name.graphics
+    "$tool" graphics-bundle "$graphics" "$folder" --name "$name" --key "$key" --version "$version"
+    echo "graphics: $graphics ($(du -h "$graphics" | cut -f1))"
+done

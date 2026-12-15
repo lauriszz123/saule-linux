@@ -599,6 +599,9 @@ impl System {
         // (../init/src/disk.rs): the folder for the stick's version.
         let mut apps = Vec::new();
         collect(medium, Path::new(APPS), &mut apps);
+        // Of the graphics files, those of this machine's chips.
+        let used = crate::graphics::in_use();
+        apps.retain(|path| !crate::graphics::left_out(path, &used));
         apps.sort();
         files.extend(apps);
 
@@ -677,7 +680,10 @@ fn collect(medium: &Path, under: &Path, out: &mut Vec<String>) {
         let path = under.join(entry.file_name());
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => collect(medium, &path, out),
-            Ok(kind) if kind.is_file() => out.push(path.to_string_lossy().into_owned()),
+            // A link to a file is copied as the file.
+            Ok(kind) if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) => {
+                out.push(path.to_string_lossy().into_owned())
+            }
             _ => {}
         }
     }

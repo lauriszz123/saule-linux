@@ -231,6 +231,15 @@ fn gather(notes: &str) -> String {
     text.push_str(&boot_entries(Path::new("/sys/firmware/efi")));
 
     section(&mut text, "Screens and graphics");
+    // Each chip by name, its driver and whether it is powered; what init
+    // gave each (`../init/src/graphics`); NVIDIA's own driver, if loaded.
+    text.push_str(&graphics_chips(Path::new("/sys/bus/pci/devices"), &read("/usr/share/misc/pci.ids")));
+    for given in read("/run/saule/graphics").lines() {
+        line(&mut text, "init", given);
+    }
+    if let Some(version) = read("/proc/driver/nvidia/version").lines().next() {
+        line(&mut text, "nvidia", version);
+    }
     for (name, _) in sorted("/sys/class/drm") {
         let folder = format!("/sys/class/drm/{name}");
         let status = first_line(&format!("{folder}/status"));

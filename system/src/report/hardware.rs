@@ -128,6 +128,47 @@ pub(super) fn pci(root: &Path) -> String {
     text
 }
 
+/// The graphics chips under `root` (PCI display controllers), a line
+/// each: their ids, their name as `ids` (pci.ids) has it, their driver,
+/// and whether the bus has them powered or off (`runtime_status`: a
+/// laptop's second chip is `suspended` while nothing draws on it).
+pub(super) fn graphics_chips(root: &Path, ids: &str) -> String {
+    let mut text = String::new();
+    for (address, path) in sorted(&root.to_string_lossy()) {
+        let value = |file: &str| first_line(&path.join(file).to_string_lossy()).replace("0x", "");
+        if !value("class").starts_with("03") {
+            continue;
+        }
+        let (vendor, device) = (value("vendor"), value("device"));
+        let name = pci_name(ids, &vendor, &device).unwrap_or("(not in pci.ids)");
+        let driver = link_name(&path.join("driver"));
+        let driver = if driver.is_empty() { "(no driver)".to_string() } else { driver };
+        let power = value("power/runtime_status");
+        let _ = writeln!(text, "{address} {vendor}:{device} {name} | {driver} | power {power}");
+    }
+    text
+}
+
+/// A device's name in pci.ids: under its vendor's line, a tab in.
+fn pci_name<'a>(ids: &'a str, vendor: &str, device: &str) -> Option<&'a str> {
+    let mut inside = false;
+    for line in ids.lines() {
+        if let Some(rest) = line.strip_prefix('\t') {
+            if inside && !rest.starts_with('\t') {
+                if let Some(name) = rest.strip_prefix(device).and_then(|r| r.strip_prefix("  ")) {
+                    return Some(name.trim());
+                }
+            }
+        } else if !line.starts_with('#') && !line.is_empty() {
+            if inside {
+                return None;
+            }
+            inside = line.starts_with(vendor) && line[vendor.len()..].starts_with("  ");
+        }
+    }
+    None
+}
+
 /// Every USB device under `root` (not its interfaces, nor the hubs' own
 /// ports), a line each.
 pub(super) fn usb(root: &Path) -> String {
@@ -306,6 +347,15 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn graphics_chips_are_named_and_their_power_said() {
+        let ids = "# pci.ids\n10de  NVIDIA Corporation\n\t1398  GM107M [GeForce GTX 845M]\n\t139b  GM107M [GeForce GTX 960M]\n\t\t1028 06e4  GeForce GTX 960M\n8086  Intel Corporation\n\t191b  HD Graphics 530\n";
+        assert_eq!(pci_name(ids, "10de", "139b"), Some("GM107M [GeForce GTX 960M]"));
+        assert_eq!(pci_name(ids, "8086", "191b"), Some("HD Graphics 530"));
+        assert_eq!(pci_name(ids, "10de", "1e04"), None);
+        assert_eq!(pci_name(ids, "1002", "6798"), None);
     }
 
     #[test]

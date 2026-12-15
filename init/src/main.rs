@@ -44,6 +44,7 @@ mod console;
 mod disk;
 mod failure;
 mod firmware;
+mod graphics;
 mod groups;
 mod installer;
 mod launcher;
@@ -130,6 +131,9 @@ fn main() {
     // The apps, which a stick and an installed system keep on the disk
     // and not in memory.
     disk::attach(cmdline.installer);
+    // A PC's AMD and NVIDIA chips, their drivers read from the disk, before
+    // the session draws on the screen (`graphics/`).
+    graphics::start();
     // Then what was installed since: anything waiting installed, and its
     // commands linked in after the system's own.
     if !cmdline.installer && storage::mounted() {

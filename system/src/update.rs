@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::files;
+use crate::graphics::{Graphics, GraphicsFile};
 
 const TOOL: &str = "/sbin/saule-install";
 const PKG: &str = "/bin/pkg";
@@ -61,7 +62,7 @@ const FEED: &str = "https://github.com/lauriszz123/saule-linux/releases/latest/d
 /// than ten minutes after a new one went out.
 const LATEST: &str = "https://api.github.com/repos/lauriszz123/saule-linux/releases/latest";
 /// Where a release's files are, by its tag (`v` and its version).
-const FILES: &str = "https://github.com/lauriszz123/saule-linux/releases/download";
+pub const FILES: &str = "https://github.com/lauriszz123/saule-linux/releases/download";
 /// Where an update is downloaded to: on the data disk, kept until the
 /// next one.
 const DOWNLOADS: &str = "/data/system/var/cache/update";
@@ -78,6 +79,8 @@ pub struct Release {
     pub size: u64,
     pub sha256: String,
     pub notes: String,
+    /// The graphics files beside the update (`graphics.rs`).
+    pub graphics: Vec<GraphicsFile>,
 }
 
 #[derive(Default)]
@@ -92,14 +95,17 @@ struct Status {
 }
 
 #[derive(Clone)]
-pub struct Update(Arc<Mutex<Status>>);
+pub struct Update(Arc<Mutex<Status>>, Graphics);
 
-pub fn start() -> Update {
-    let update = Update(Arc::new(Mutex::new(Status {
-        state: "idle".to_string(),
-        online: "idle".to_string(),
-        ..Status::default()
-    })));
+pub fn start(graphics: Graphics) -> Update {
+    let update = Update(
+        Arc::new(Mutex::new(Status {
+            state: "idle".to_string(),
+            online: "idle".to_string(),
+            ..Status::default()
+        })),
+        graphics,
+    );
     update.say();
     let looking = update.clone();
     std::thread::spawn(move || {
@@ -114,7 +120,7 @@ pub fn start() -> Update {
 
 /// The version of the system running: the first line of its release
 /// file, or "unknown".
-fn version() -> String {
+pub fn version() -> String {
     fs::read_to_string(RELEASE)
         .ok()
         .and_then(|text| text.lines().next().map(|line| line.trim().to_string()))
@@ -166,6 +172,7 @@ pub fn parse_release(text: &str) -> Result<Release, String> {
             "file" => release.file = value.to_string(),
             "size" => release.size = value.parse().unwrap_or(0),
             "sha256" => release.sha256 = value.to_lowercase(),
+            "graphics" => release.graphics.extend(GraphicsFile::parse(value)),
             "notes" => in_notes = true,
             _ => {}
         }
@@ -193,6 +200,41 @@ pub fn older(a: &str, b: &str) -> bool {
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The note of the release of `version`.
+pub fn release_of(version: &str) -> Result<Release, String> {
+    pkg(&["get", &format!("{FILES}/v{version}/release.txt")])
+        .map_err(|_| "Unable to reach the update server. Check the internet connection.".to_string())
+        .and_then(|text| parse_release(&text))
+}
+
+/// `pkg download` of `url` into `to`, `progress` told as it comes; the
+/// file's SHA-256.
+pub fn download(url: &str, to: &str, mut progress: impl FnMut(u64, u64)) -> Result<String, String> {
+    let mut child = Command::new(PKG)
+        .args(["download", url, to])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Software Update is not available on this system.".to_string())?;
+    let mut hash = String::new();
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("progress ") {
+                let mut parts = rest.split(' ').map(|p| p.parse::<u64>().unwrap_or(0));
+                progress(parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+            } else if let Some(rest) = line.strip_prefix("sha256 ") {
+                hash = rest.trim().to_lowercase();
+            }
+        }
+    }
+    let ok = child.wait().is_ok_and(|status| status.success());
+    if !ok || hash.is_empty() {
+        return Err("The update could not be downloaded. Check the internet connection.".to_string());
+    }
+    Ok(hash)
 }
 
 /// `pkg ARGS…`, its standard output if it worked, else what it said.
@@ -336,33 +378,12 @@ impl Update {
 
     /// `pkg download`, its progress said as it comes; the file's SHA-256.
     fn fetch(&self, url: &str, to: &str) -> Result<String, String> {
-        let mut child = Command::new(PKG)
-            .args(["download", url, to])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "Software Update is not available on this system.".to_string())?;
-        let mut hash = String::new();
-        if let Some(out) = child.stdout.take() {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(rest) = line.strip_prefix("progress ") {
-                    let mut parts = rest.split(' ').map(|p| p.parse::<u64>().unwrap_or(0));
-                    let (done, total) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-                    self.change(|s| {
-                        let total = if total > 0 { total } else { s.progress.map_or(0, |p| p.1) };
-                        s.progress = Some((done, total));
-                    });
-                } else if let Some(rest) = line.strip_prefix("sha256 ") {
-                    hash = rest.trim().to_lowercase();
-                }
-            }
-        }
-        let ok = child.wait().is_ok_and(|status| status.success());
-        if !ok || hash.is_empty() {
-            return Err("The update could not be downloaded. Check the internet connection.".to_string());
-        }
-        Ok(hash)
+        download(url, to, |done, total| {
+            self.change(|s| {
+                let total = if total > 0 { total } else { s.progress.map_or(0, |p| p.1) };
+                s.progress = Some((done, total));
+            });
+        })
     }
 
     /// Install the update in the file at `path`.
@@ -396,6 +417,13 @@ impl Update {
                         .unwrap_or("")
                         .trim()
                         .to_string();
+                    // The graphics files of this machine's chips, for the
+                    // new version: from the release just downloaded, else
+                    // asked for. Without them it starts as it would have
+                    // before them, and fetches them then.
+                    let offered = this.0.lock().ok().and_then(|s| s.latest.clone());
+                    let offered = offered.filter(|release| release.version == version).map(|r| r.graphics);
+                    this.1.bring(&version, offered.as_deref());
                     format!("done {version}")
                 }
                 Ok(output) => {
@@ -452,7 +480,7 @@ mod tests {
         assert!(!acceptable("/run/media/a\nb"));
     }
 
-    const NOTE: &str = "SAULE-RELEASE 1\nversion 2026.12.15.0130\nfile saule-linux-2026.12.15.0130.update\nsize 151439804\nsha256 41DD7CF61FBC293DBC19E3D2522F3715D4AFB673A101974C1784DCCF027AE655\nnotes\n## Saule Linux 2026.12.15.0130\n\n- Glass blurs again.\n";
+    const NOTE: &str = "SAULE-RELEASE 1\nversion 2026.12.15.0130\nfile saule-linux-2026.12.15.0130.update\nsize 151439804\nsha256 41DD7CF61FBC293DBC19E3D2522F3715D4AFB673A101974C1784DCCF027AE655\ngraphics amd saule-linux-2026.12.15.0130-amd.graphics 46137344 2CABE10253005F55BF4BBC0EBB25C0964D66F7C4121FFA47853FF1E70EA1AA54\nnotes\n## Saule Linux 2026.12.15.0130\n\n- Glass blurs again.\n";
 
     #[test]
     fn a_release_s_note_says_what_it_is_and_what_is_new() {
@@ -462,6 +490,9 @@ mod tests {
         assert_eq!(release.size, 151439804);
         assert_eq!(release.sha256, "41dd7cf61fbc293dbc19e3d2522f3715d4afb673a101974c1784dccf027ae655");
         assert_eq!(release.notes, "## Saule Linux 2026.12.15.0130\n\n- Glass blurs again.");
+        assert_eq!(release.graphics.len(), 1);
+        assert_eq!(release.graphics[0].name, "amd");
+        assert_eq!(release.graphics[0].size, 46137344);
     }
 
     #[test]

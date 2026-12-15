@@ -239,6 +239,10 @@ WIFI_DIR := $(if $(filter 1,$(WIFI)),$(BUILD)/wifi)
 # named from (the pci.ids package), of which the graphics chips' makers
 # are kept.
 GRAPHICS_FIRMWARE := $(BUILD)/graphics-firmware
+# The AMD and NVIDIA chips' drivers and firmware (scripts/build-graphics.sh):
+# base/ goes into every system's disk folder, the rest are the graphics
+# files, each machine taking those of its own chips.
+GRAPHICS := $(BUILD)/graphics
 # What Bay Trail's audio DSP loads (scripts/fetch-sound-firmware.sh), and
 # how the codecs of tablets are led to their speakers (config/sound).
 SOUND_FIRMWARE := $(BUILD)/sound-firmware
@@ -306,7 +310,7 @@ ifeq ($(HOST_OS),Darwin)
   VNC_OPEN = open vnc://127.0.0.1:5901
 endif
 
-.PHONY: all kernel init session apps image-apps drivers initramfs test packages tools wayland
+.PHONY: all kernel graphics init session apps image-apps drivers initramfs test packages tools wayland
 .PHONY: installer usb-image usb run-usb run-disk
 .PHONY: run run-gui run-vnc run-netbook run-vesa
 .PHONY: menuconfig check-config clean distclean
@@ -383,8 +387,14 @@ $(KOUT)/.config: $(KCONFIG) $(KSRC)/Makefile
 	@scripts/check-config.sh $(KCONFIG) $@
 
 kernel: $(KOUT)/.config
-	$(MAKE) -C $(KSRC) O=$(KOUT) -j$(JOBS) bzImage
+	$(MAKE) -C $(KSRC) O=$(KOUT) -j$(JOBS) bzImage modules
 	@echo "kernel: $(BZIMAGE) ($$(du -h $(BZIMAGE) | cut -f1))"
+
+# What a PC's AMD and NVIDIA chips need, kept on the disk: the kernel's
+# modules, their firmware, NVIDIA's own driver built against this kernel
+# (scripts/build-graphics.sh). Needs zstd and kmod.
+graphics: kernel
+	scripts/build-graphics.sh $(KSRC) $(KOUT) $(GRAPHICS)
 
 menuconfig: $(KOUT)/.config
 	$(MAKE) -C $(KSRC) O=$(KOUT) menuconfig
@@ -529,7 +539,7 @@ tools: packages
 		scripts/mktools.sh $(PKG) $(PACKAGES) $(TOOLS_TREE) && touch $$stamp; \
 	else echo "tools: $(TOOLS_TREE) is up to date"; fi
 
-usb-image: kernel installer $(GEN_CPIO)
+usb-image: kernel graphics installer $(GEN_CPIO)
 	rm -rf $(USB)
 	mkdir -p $(USB)/root/grub $(USB)/root/drivers
 	$(MAKE) initramfs INITRAMFS=$(USB)/root/initramfs.cpio.gz DRIVERS=none ON_DISK=1
@@ -540,6 +550,11 @@ usb-image: kernel installer $(GEN_CPIO)
 	install -m 0755 $(WMCTL) $(SEARCH_AGENT) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
 	install -m 0755 $(WAYLAND) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-wayland
 	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
+	cp -a $(GRAPHICS)/base/. $(USB)/root/disk/$(SYSTEM_VERSION)/
+	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/graphics
+	for name in amd nvidia-580 nvidia-620; do \
+		cp -a $(GRAPHICS)/$$name $(USB)/root/disk/$(SYSTEM_VERSION)/graphics/$$name || exit 1; \
+	done
 	$(MAKE) tools
 	cp -al $(TOOLS_TREE) $(USB)/root/tools
 	cp $(BZIMAGE) $(USB)/root/vmlinuz

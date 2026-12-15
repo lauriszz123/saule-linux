@@ -68,9 +68,9 @@ use crate::disks;
 use crate::layout::{self, SYSTEM_LABEL};
 use crate::sys::Mounted;
 
-const MAGIC: &str = "SAULE-UPDATE 1";
+pub(crate) const MAGIC: &str = "SAULE-UPDATE 1";
 const SIGNATURE: u64 = 64;
-const TARGET_AT: &str = "/run/saule/update";
+pub(crate) const TARGET_AT: &str = "/run/saule/update";
 /// The file the apps travel in front of, and where they are kept.
 const INITRAMFS: &str = "initramfs.cpio.gz";
 const DISK: &str = "disk";
@@ -81,7 +81,7 @@ const INCOMING: &str = "/data/system/var/cache/pkg/incoming";
 const PACKAGES: &str = "packages/";
 
 /// The public half of the key updates are signed with, in hexadecimal.
-const PUBLIC: &str = include_str!("../../config/update.pub");
+pub(crate) const PUBLIC: &str = include_str!("../../config/update.pub");
 
 /// What an update says of itself before its files.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub struct Header {
     /// Each file's name and length, in the order their bytes follow.
     pub files: Vec<(String, u64)>,
     /// Where the first file's bytes start.
-    body_at: u64,
+    pub(crate) body_at: u64,
 }
 
 fn refuse<T>(why: impl Into<String>) -> io::Result<T> {
@@ -102,6 +102,9 @@ fn refuse<T>(why: impl Into<String>) -> io::Result<T> {
 fn allowed(name: &str) -> bool {
     if matches!(name, "vmlinuz" | "initramfs.cpio.gz" | "drivers.list" | "packages/index") {
         return true;
+    }
+    if let Some(graphics) = name.strip_prefix(crate::graphics::PREFIX) {
+        return crate::graphics::named(graphics);
     }
     if let Some(deb) = name.strip_prefix(PACKAGES) {
         return deb.ends_with(".deb")
@@ -189,7 +192,7 @@ fn digest_and_signature(file: &mut File) -> io::Result<(Sha512, [u8; 64])> {
     Ok((hash, signature))
 }
 
-fn key_from_hex(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn key_from_hex(hex: &str) -> Option<[u8; 32]> {
     let hex = hex.trim();
     if hex.len() != 64 || !hex.is_ascii() {
         return None;
@@ -281,7 +284,8 @@ pub fn bundle(
                 root.display()
             ));
         }
-        true => cpio::pack(&root.join(DISK).join(version))?,
+        // The graphics files travel apart (`graphics.rs`).
+        true => cpio::pack_except(&root.join(DISK).join(version), &[Path::new("graphics")])?,
         false => Vec::new(),
     };
 
@@ -370,24 +374,36 @@ pub fn apply(path: &Path) -> io::Result<()> {
         ));
     }
 
-    let device = disks::all().into_iter().find_map(|disk| {
-        let (number, _) = disks::labelled_partition(&disk, SYSTEM_LABEL)?;
-        Some(Path::new("/dev").join(layout::partition_name(&disk.name, number)))
-    });
-    let Some(device) = device else {
+    let Some(device) = system_device() else {
         return refuse("This computer has no installed Saule Linux to update.");
     };
 
     println!("step write");
     // Init keeps this partition mounted, read only, for the apps on it.
     let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
-    let written = write_into(&mut file, &header, target.path(), &running, Path::new(INCOMING));
+    let pack = pack_for_update(&mut file, &header)?;
+    let written = write_into(
+        &mut file,
+        &header,
+        target.path(),
+        &running,
+        Path::new(INCOMING),
+        pack.as_deref(),
+    );
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
     target.unmount()?;
     written?;
     println!("done {}", header.version);
     Ok(())
+}
+
+/// The installed system's partition.
+pub(crate) fn system_device() -> Option<PathBuf> {
+    disks::all().into_iter().find_map(|disk| {
+        let (number, _) = disks::labelled_partition(&disk, SYSTEM_LABEL)?;
+        Some(Path::new("/dev").join(layout::partition_name(&disk.name, number)))
+    })
 }
 
 /// Whether `version` comes before `than`: both numbers between dots
@@ -424,10 +440,15 @@ fn write_into(
     target: &Path,
     running: &str,
     incoming: &Path,
+    pack: Option<&str>,
 ) -> io::Result<()> {
-    // The driver packs this machine has: those are replaced, no others
+    // The driver pack this machine's chips take (`pack`), where the update
+    // says which; else the packs it has: those are replaced, no others
     // are added.
-    let has_pack = |name: &str| target.join(name).is_file();
+    let has_pack = |name: &str| match pack {
+        Some(pack) => name == format!("drivers/{pack}.cpio.gz"),
+        None => target.join(name).is_file(),
+    };
     // A version is a folder's name here: an update that calls itself
     // anything else brings no apps.
     let named = !header.version.is_empty()
@@ -509,6 +530,9 @@ fn write_into(
         }
         fs::rename(part, place)?;
     }
+    if let Some(pack) = pack {
+        switch_pack(target, pack)?;
+    }
     fs::write(target.join("version"), format!("{}\n", header.version))?;
     File::open(target)?.sync_all()?;
 
@@ -523,6 +547,77 @@ fn write_into(
         }
     }
     Ok(())
+}
+
+/// Start the machine with `pack`, if it started with another: GRUB's
+/// configuration told, and the other packs let go of. A laptop whose
+/// NVIDIA chip had no pack took Intel's, and takes NVIDIA's (which has
+/// Intel's drivers too) once an update brings it.
+fn switch_pack(target: &Path, pack: &str) -> io::Result<()> {
+    let wanted = format!("/drivers/{pack}.cpio.gz");
+    if !target.join(&wanted[1..]).is_file() {
+        return Ok(());
+    }
+    let config = target.join("grub/grub.cfg");
+    let Ok(text) = fs::read_to_string(&config) else {
+        return Ok(());
+    };
+    let changed: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let Some(files) = line.trim_start().strip_prefix("initrd ") else {
+                return line.to_string();
+            };
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let mut files: Vec<&str> = files
+                .split_whitespace()
+                .filter(|file| !(file.starts_with("/drivers/") && file.ends_with(".cpio.gz")))
+                .collect();
+            files.push(&wanted);
+            format!("{indent}initrd {}", files.join(" "))
+        })
+        .collect();
+    let mut changed = changed.join("\n");
+    if text.ends_with('\n') {
+        changed.push('\n');
+    }
+    if changed != text {
+        let part = config.with_extension("cfg.new");
+        fs::write(&part, &changed)?;
+        File::open(&part)?.sync_all()?;
+        fs::rename(&part, &config)?;
+    }
+    for old in fs::read_dir(target.join("drivers")).into_iter().flatten().flatten() {
+        let name = old.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".cpio.gz") && format!("/drivers/{name}") != wanted {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    Ok(())
+}
+
+/// The pack this machine's chips take, of those the update in `file`
+/// carries, by its `drivers.list`; `None` where it says none.
+fn pack_for_update(file: &mut File, header: &Header) -> io::Result<Option<String>> {
+    let mut at = header.body_at;
+    let mut list = None;
+    for (name, length) in &header.files {
+        if name == "drivers.list" && *length < 1 << 20 {
+            file.seek(SeekFrom::Start(at))?;
+            let mut text = String::new();
+            Read::take(&mut *file, *length).read_to_string(&mut text)?;
+            list = Some(text);
+        }
+        at += length;
+    }
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let carried = |pack: &str| {
+        let name = format!("drivers/{pack}.cpio.gz");
+        header.files.iter().any(|(file, _)| *file == name)
+    };
+    Ok(crate::drivers::pack_for(&list, &crate::drivers::chips(), carried))
 }
 
 /// An update's package index, `part`, made the folder's `index`: added
@@ -581,6 +676,32 @@ mod tests {
         (out, fs::read_to_string(public).unwrap())
     }
 
+    /// A laptop that started on Intel's pack, its NVIDIA chip with none,
+    /// given NVIDIA's (which has Intel's too) once an update brings it:
+    /// GRUB told, every entry, the options kept, the old pack gone.
+    #[test]
+    fn an_update_moves_a_machine_to_the_pack_its_chips_take() {
+        let work = folder("switch");
+        let (update, public) = made(&work, "2026.12.16");
+        let target = work.join("target");
+        fs::create_dir_all(target.join("drivers")).unwrap();
+        fs::create_dir_all(target.join("grub")).unwrap();
+        fs::write(target.join("drivers/intel.cpio.gz"), b"old intel").unwrap();
+        let config = crate::grub::config("quiet", &["/drivers/intel.cpio.gz".into()]);
+        fs::write(target.join("grub/grub.cfg"), &config).unwrap();
+
+        let mut file = File::open(&update).unwrap();
+        let header = check(&mut file, &public).unwrap();
+        // gen3 stands in for NVIDIA's: the pack the chips take.
+        write_into(&mut file, &header, &target, "2026.12.15", &target.join("incoming"), Some("gen3"))
+            .unwrap();
+        assert_eq!(fs::read(target.join("drivers/gen3.cpio.gz")).unwrap(), b"new gen3");
+        assert!(!target.join("drivers/intel.cpio.gz").exists());
+        let now = fs::read_to_string(target.join("grub/grub.cfg")).unwrap();
+        assert_eq!(now, crate::grub::config("quiet", &["/drivers/gen3.cpio.gz".into()]));
+        assert_eq!(now.matches("initrd /initramfs.cpio.gz /drivers/gen3.cpio.gz\n").count(), 3);
+    }
+
     /// The report key a stick carries (`make usb-image`), as a marker.
     const REPORT_KEY: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nthe stick's alone\n";
 
@@ -623,7 +744,7 @@ mod tests {
 
         let mut file = File::open(&out).unwrap();
         let header = check(&mut file, &public).unwrap();
-        write_into(&mut file, &header, &target, "2026.12.08", &incoming).unwrap();
+        write_into(&mut file, &header, &target, "2026.12.08", &incoming, None).unwrap();
 
         assert_eq!(fs::read(incoming.join("saule-webkit_2.54.4-saule1_amd64.deb")).unwrap(), b"the engine");
         assert_eq!(
@@ -663,7 +784,7 @@ mod tests {
         let header = check(&mut file, &public).unwrap();
         assert_eq!(header.version, "2026.11.25");
         assert_eq!(header.files.len(), 5);
-        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming")).unwrap();
+        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming"), None).unwrap();
 
         assert_eq!(fs::read(target.join("vmlinuz")).unwrap(), b"new kernel");
         assert_eq!(
@@ -727,7 +848,7 @@ mod tests {
 
         let mut file = File::open(&update).unwrap();
         let header = check(&mut file, &public).unwrap();
-        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming")).unwrap();
+        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming"), None).unwrap();
 
         // The initramfs is the stick's own, with nothing in front of it.
         assert_eq!(
@@ -754,7 +875,7 @@ mod tests {
         // The same update again, by the system it made: its apps are the
         // ones in use, and are left as they are.
         fs::write(apps.join("apps/editor"), b"in use").unwrap();
-        write_into(&mut file, &header, &target, "2026.12.01", &target.join("incoming")).unwrap();
+        write_into(&mut file, &header, &target, "2026.12.01", &target.join("incoming"), None).unwrap();
         assert_eq!(fs::read(apps.join("apps/editor")).unwrap(), b"in use");
         assert!(!target.join("disk/2026.11.01").exists());
         assert!(!target.join("disk/2026.12.01.new").exists());

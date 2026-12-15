@@ -1,0 +1,223 @@
+//! The graphics files a machine's chips take, fetched over the internet,
+//! and the driver chosen for NVIDIA's chips.
+//!
+//! A PC's AMD and NVIDIA chips need files beyond the system (the Radeons'
+//! firmware, NVIDIA's own driver), which each release carries apart from
+//! its update file (`../scripts/release.sh`): a machine downloads only
+//! those of its own chips, signed as an update is. Which those are is
+//! `saule-install graphics-wanted` (`../install/src/graphics.rs`), from
+//! what init found the chips use (`/run/saule/graphics`).
+//!
+//! They are fetched after an update is installed, for the new version;
+//! when the machine starts without them (a chip put in later, a system
+//! updated from before there were any), for the version running; and
+//! when NVIDIA's own driver is chosen and its files are not here yet.
+//! Either way the driver is used once the machine restarts.
+//!
+//! The choice (`graphics choose automatic|nvidia|open`) is kept in
+//! `/data/system/graphics`, which init reads as the machine starts. How
+//! it stands is in `graphics`:
+//!
+//!   choice automatic|nvidia|open
+//!   state idle | downloading | restart | failed WHY
+
+use std::fs;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::files;
+use crate::update;
+
+const TOOL: &str = "/sbin/saule-install";
+/// What init said of the chips as the machine started.
+const STATE: &str = "/run/saule/graphics";
+/// The choice, as init reads it.
+const CHOICE: &str = "/data/system/graphics";
+/// Where they are downloaded to, and let go of once installed.
+const DOWNLOADS: &str = "/data/system/var/cache/graphics";
+/// The machine has started and its network come up, roughly.
+const FIRST_LOOK: Duration = Duration::from_secs(75);
+const LOOK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// A release's graphics file, as its note says:
+/// `graphics NAME FILE SIZE SHA256`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphicsFile {
+    pub name: String,
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl GraphicsFile {
+    /// One from the words after `graphics`, if they make one.
+    pub fn parse(value: &str) -> Option<GraphicsFile> {
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let [name, file, size, sha256] = words.as_slice() else {
+            return None;
+        };
+        let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        let hex = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+        let size = size.parse().ok()?;
+        (plain(name) && plain(file) && file.ends_with(".graphics") && hex).then(|| GraphicsFile {
+            name: name.to_string(),
+            file: file.to_string(),
+            size,
+            sha256: sha256.to_lowercase(),
+        })
+    }
+}
+
+struct Status {
+    state: String,
+}
+
+#[derive(Clone)]
+pub struct Graphics(Arc<Mutex<Status>>);
+
+pub fn start() -> Graphics {
+    let graphics = Graphics(Arc::new(Mutex::new(Status {
+        state: "idle".to_string(),
+    })));
+    graphics.say();
+    if fs::read_to_string(STATE).is_ok_and(|state| state.lines().any(|line| line.starts_with("wanted "))) {
+        let this = graphics.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(FIRST_LOOK);
+            // Until they come: every few hours, as updates are looked for.
+            while !this.bring(&update::version(), None) {
+                std::thread::sleep(LOOK_EVERY);
+            }
+        });
+    }
+    graphics
+}
+
+fn choice() -> String {
+    let chosen = fs::read_to_string(CHOICE).unwrap_or_default();
+    match chosen.trim() {
+        "nvidia" | "open" => chosen.trim().to_string(),
+        _ => "automatic".to_string(),
+    }
+}
+
+impl Graphics {
+    fn say(&self) {
+        let state = self.0.lock().map(|s| s.state.clone()).unwrap_or_default();
+        files::say("graphics", &[format!("choice {}", choice()), format!("state {state}")]);
+    }
+
+    fn set(&self, state: &str) {
+        if let Ok(mut status) = self.0.lock() {
+            status.state = state.to_string();
+        }
+        self.say();
+    }
+
+    pub fn ask(&self, rest: &str) {
+        let Some(chosen) = rest.strip_prefix("choose ") else {
+            eprintln!("saule-system: unknown graphics request `{rest}`");
+            return;
+        };
+        let chosen = chosen.trim();
+        if !matches!(chosen, "automatic" | "nvidia" | "open") {
+            return;
+        }
+        if let Err(error) = fs::write(CHOICE, format!("{chosen}\n")) {
+            eprintln!("saule-system: could not keep the graphics choice: {error}");
+            return;
+        }
+        self.set("restart");
+        // NVIDIA's own driver chosen: its files, if they are not here.
+        if chosen != "open" {
+            let this = self.clone();
+            std::thread::spawn(move || {
+                this.bring(&update::version(), None);
+            });
+        }
+    }
+
+    /// Fetch and install the graphics files this machine's chips take in
+    /// `version` and does not have, from `offered` (the release's note,
+    /// asked for when not given). Whether nothing is left wanting.
+    pub fn bring(&self, version: &str, offered: Option<&[GraphicsFile]>) -> bool {
+        let wanted = match Command::new(TOOL).args(["graphics-wanted", version]).stdin(Stdio::null()).output() {
+            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<String>>(),
+            _ => return false,
+        };
+        if wanted.is_empty() {
+            return true;
+        }
+        let asked;
+        let offered = match offered {
+            Some(offered) => offered,
+            None => match update::release_of(version) {
+                Ok(release) => {
+                    asked = release.graphics;
+                    &asked[..]
+                }
+                Err(why) => {
+                    self.set(&format!("failed {why}"));
+                    return false;
+                }
+            },
+        };
+        self.set("downloading");
+        let _ = fs::create_dir_all(DOWNLOADS);
+        for name in &wanted {
+            let Some(file) = offered.iter().find(|file| &file.name == name) else {
+                self.set("failed The graphics driver for this computer is not available.");
+                return false;
+            };
+            let to = format!("{DOWNLOADS}/{}", file.file);
+            let url = format!("{}/v{version}/{}", update::FILES, file.file);
+            let got = update::download(&url, &to, |_, _| {});
+            if got.as_deref() != Ok(file.sha256.as_str()) {
+                let _ = fs::remove_file(&to);
+                self.set("failed The graphics driver could not be downloaded. Check the internet connection.");
+                return false;
+            }
+            let installed = Command::new(TOOL)
+                .args(["graphics", &to])
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|output| output.status.success());
+            let _ = fs::remove_file(&to);
+            if !installed {
+                self.set("failed The graphics driver could not be installed.");
+                return false;
+            }
+        }
+        self.set("restart");
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_names_its_graphics_files() {
+        let sha = "AB".repeat(32);
+        let file = GraphicsFile::parse(&format!("amd saule-linux-2026.12.16.1200-amd.graphics 46137344 {sha}"));
+        assert_eq!(
+            file,
+            Some(GraphicsFile {
+                name: "amd".into(),
+                file: "saule-linux-2026.12.16.1200-amd.graphics".into(),
+                size: 46137344,
+                sha256: "ab".repeat(32),
+            })
+        );
+        assert_eq!(GraphicsFile::parse(&format!("amd ../x.graphics 1 {sha}")), None);
+        assert_eq!(GraphicsFile::parse(&format!("amd x.update 1 {sha}")), None);
+        assert_eq!(GraphicsFile::parse("amd x.graphics 1 abc"), None);
+        assert_eq!(GraphicsFile::parse("amd x.graphics"), None);
+    }
+}

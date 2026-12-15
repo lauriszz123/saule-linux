@@ -14,6 +14,11 @@ touched, documents and settings included.
   never typed by hand.
 - **`saule-linux-VERSION.update`:** the signed update file, the same one
   a USB drive carries (`make update`).
+- **`saule-linux-VERSION-NAME.graphics`:** the drivers of a graphics
+  chip maker, one file each (`amd`: Radeon firmware; `nvidia-580`,
+  `nvidia-620`: NVIDIA's own driver, by branch), signed the same way.
+  The update leaves them out: a machine downloads only those its chips
+  use (below). A USB drive carries all of them.
 - **`release.txt`:** what the machines read. GitHub serves the latest
   release's copy at a fixed address:
   `https://github.com/lauriszz123/saule-linux/releases/latest/download/release.txt`
@@ -24,6 +29,8 @@ touched, documents and settings included.
   file saule-linux-2026.12.15.0130.update
   size 151439804
   sha256 41dd7c…
+  graphics amd saule-linux-2026.12.15.0130-amd.graphics 45871104 9c04e1…
+  graphics nvidia-580 saule-linux-2026.12.15.0130-nvidia-580.graphics 113246208 77a0b2…
   notes
   # Saule Linux 2026.12.15.0130
 
@@ -53,7 +60,18 @@ saule-system:
    Ed25519 signature against the key built into the system. An update
    that is unsigned, signed by another key or older than the one running
    is refused. It then writes the new system beside the old one.
-5. **Restart Now** starts the new system.
+5. **Graphics files.** Once the update is written, `saule-install
+   graphics-wanted VERSION` names the graphics files the new version
+   needs on this machine: those of its chips, from what init found as
+   it started (`/run/saule/graphics`). NVIDIA's are wanted only where
+   NVIDIA's driver is the one used (chosen in Settings → Displays, or
+   by Automatic). Each is downloaded and checked as the update is, then
+   `saule-install graphics FILE` checks its signature and unpacks it
+   beside the new version (`disk/VERSION/graphics/NAME/`). A machine
+   that started without files it uses (a missed download, or NVIDIA's
+   driver just chosen) fetches them in the background
+   (`system/src/graphics.rs`).
+6. **Restart Now** starts the new system.
 
 A machine without internet, or without a data disk, still takes update
 files from a USB drive or Downloads, as before.

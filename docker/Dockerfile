@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential flex bison bc libelf-dev libssl-dev cpio \
         busybox-static \
-        git curl ca-certificates xz-utils python3 libncurses-dev \
+        git curl ca-certificates xz-utils zstd kmod python3 libncurses-dev \
         pkg-config libasound2-dev fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 

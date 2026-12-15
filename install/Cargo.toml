@@ -10,6 +10,7 @@ publish = false
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "digest"] }
 libc = "0.2"
 saule-password = { path = "../password" }
+ruzstd = "0.7"
 sha2 = "0.10"
 
 [profile.release]

@@ -52,6 +52,7 @@ mod image;
 mod layout;
 mod sys;
 mod target;
+mod graphics;
 mod update;
 
 use std::io::Read;
@@ -79,6 +80,16 @@ fn main() -> ExitCode {
         ["bundle", out, root, "--key", key, "--version", version, "--packages", packages] => {
             update::bundle(Path::new(out), Path::new(root), Path::new(key), version, Some(Path::new(packages)))
         }
+        ["graphics", file] => graphics::apply(Path::new(file)),
+        ["graphics-wanted", version] => {
+            for name in graphics::wanted(version) {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        ["graphics-bundle", out, folder, "--name", name, "--key", key, "--version", version] => {
+            graphics::bundle(Path::new(out), Path::new(folder), name, Path::new(key), version)
+        }
         ["keygen", private, public] => update::keygen(Path::new(private), Path::new(public)),
         ["live-drivers"] => target::live_drivers(),
         ["config", options, overlays @ ..] => {
@@ -103,6 +114,9 @@ fn main() -> ExitCode {
             eprintln!("       saule-install image OUT ROOT --efi IMAGE [--megabytes N]");
             eprintln!("       saule-install update FILE");
             eprintln!("       saule-install bundle OUT ROOT --key KEY --version VERSION");
+            eprintln!("       saule-install graphics FILE");
+            eprintln!("       saule-install graphics-wanted VERSION");
+            eprintln!("       saule-install graphics-bundle OUT FOLDER --name NAME --key KEY --version VERSION");
             eprintln!("       saule-install keygen PRIVATE PUBLIC");
             eprintln!("       saule-install live-drivers");
             eprintln!("       saule-install config OPTIONS [OVERLAY...]");

@@ -38,6 +38,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -45,6 +46,8 @@ use std::time::Duration;
 use crate::files;
 
 const STATE: &str = "/sys/power/state";
+/// Where NVIDIA's own driver is told of sleep, when it is loaded.
+const NVIDIA_SLEEP: &str = "/proc/driver/nvidia/suspend";
 
 /// How long the session has to see `sleeps` go up and draw its lock
 /// screen before the machine stops.
@@ -363,8 +366,22 @@ pub fn sleep() {
 
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
+    // NVIDIA's own driver keeps its chip's memory only when told the
+    // machine is going to sleep, and told again once it is back
+    // (`../init/src/graphics/nvidia.rs`); nouveau's needs nothing.
+    let nvidia = Path::new(NVIDIA_SLEEP).exists();
+    if nvidia {
+        if let Err(error) = fs::write(NVIDIA_SLEEP, "suspend") {
+            eprintln!("saule-system: NVIDIA's driver would not get ready to sleep: {error}");
+        }
+    }
     if let Err(error) = fs::write(STATE, "mem") {
         eprintln!("saule-system: could not sleep: {error}");
+    }
+    if nvidia {
+        if let Err(error) = fs::write(NVIDIA_SLEEP, "resume") {
+            eprintln!("saule-system: NVIDIA's driver did not wake: {error}");
+        }
     }
 }
 

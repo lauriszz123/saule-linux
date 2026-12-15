@@ -122,7 +122,18 @@ add_drivers() {
         done
     fi
 
-    find "$STAGE/$GL_DIR" -maxdepth 2 -type f \( -name 'libgallium*' -o -name 'libEGL*' \
+    # A pack that goes through libglvnd (amd, nvidia): Mesa's EGL named to
+    # it by a vendor file of the folder's own, by its whole path, where
+    # Shine points libglvnd (__EGL_VENDOR_LIBRARY_DIRS). NVIDIA's own
+    # joins it there where init loads that driver
+    # (init/src/graphics/nvidia.rs).
+    if [ -f "$pack/usr/share/glvnd/egl_vendor.d/50_mesa.json" ]; then
+        mkdir -p "$STAGE/$GL_DIR/egl_vendor.d"
+        sed "s|\"libEGL_mesa.so.0\"|\"/$GL_DIR/libEGL_mesa.so.0\"|" \
+            "$pack/usr/share/glvnd/egl_vendor.d/50_mesa.json" >"$STAGE/$GL_DIR/egl_vendor.d/50_mesa.json"
+    fi
+
+    find "$STAGE/$GL_DIR" -maxdepth 2 -type f \( -name 'libgallium*' -o -name 'libEGL*' -o -name 'libGLdispatch*' \
         -o -name 'libGLESv2*' -o -name 'libgbm*' -o -name 'libdrm*' -o -name 'dri_gbm*' \
         -o -name '*_dri.so' -o -name 'libglapi*' -o -name 'libpciaccess*' \) \
         -exec strip --strip-unneeded {} +

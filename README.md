@@ -73,7 +73,7 @@ cd saule-linux && make && make run-gui
 Host packages (Ubuntu):
 
 ```sh
-sudo apt install build-essential flex bison bc libelf-dev libssl-dev cpio \
+sudo apt install build-essential flex bison bc libelf-dev libssl-dev cpio zstd kmod \
                  qemu-system-x86 busybox-static
 rustup target add x86_64-unknown-linux-musl
 sudo usermod -aG kvm $USER     # optional: KVM makes QEMU fast (log in again)

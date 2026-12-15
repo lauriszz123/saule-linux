@@ -1,0 +1,293 @@
+//! A PC's AMD and NVIDIA graphics chips, given their drivers as the
+//! machine starts.
+//!
+//! Intel's driver is in the kernel and has its chip before init runs.
+//! AMD's and NVIDIA's are modules, kept on the disk with their firmware
+//! (`scripts/build-graphics.sh`) and loaded only on a machine with such a
+//! chip, so that no other pays for them in memory:
+//!
+//!   disk/<version>/modules/<release>/   the kernel's modules: amdgpu,
+//!                                       radeon, nouveau and what they
+//!                                       need
+//!   disk/<version>/firmware/            nouveau's firmware
+//!   disk/<version>/graphics.list        which graphics files a chip takes
+//!   disk/<version>/graphics/<name>/     the graphics files: `amd` (the
+//!                                       Radeons' firmware), `nvidia-580`
+//!                                       and `nvidia-620` (NVIDIA's own)
+//!
+//! A stick has all the graphics files; an installed system those of its
+//! own chips, which the system downloads when they are missing (a chip
+//! put in later, a system updated from before them): see `wanted` in
+//! [`STATE`].
+//!
+//! An AMD chip is given the module its ids name (radeon to the R9 290,
+//! amdgpu after), with the `amd` firmware. An NVIDIA chip is given
+//! nouveau or NVIDIA's own, as chosen in Settings ([`CHOICE`]):
+//! automatically NVIDIA's own, but on a laptop whose screen is on another
+//! chip and which NVIDIA's driver cannot power off (anything before
+//! Turing), nouveau, which can. Such a chip only draws for an app that
+//! asks it to, and is off the rest of the time.
+//!
+//! This runs before the session, which draws on the first chip that has
+//! a screen: a desktop's AMD or NVIDIA card takes the screen over from
+//! the firmware's framebuffer, and is waited for.
+//!
+//! What was done is in [`STATE`], for Settings, About and a report:
+//!
+//!   choice automatic|nvidia|open
+//!   chip <address> <vendor:device> <driver> [nvidia=<graphics>]
+//!        [graphics=<graphics>] [screen] [laptop]
+//!   wanted <graphics>
+//!
+//! `<driver>` the module (`amdgpu`, `radeon`, `nouveau`), `nvidia` for
+//! NVIDIA's own, `kernel` for one in the kernel, `none`. `nvidia=` the
+//! files of NVIDIA's own driver for the chip, which Settings offers;
+//! `graphics=` the files it uses, or will once they are here, which an
+//! installer and an update take along; `wanted` those not here yet.
+
+pub(crate) mod load;
+mod nvidia;
+mod plan;
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::{disk, log, storage};
+use plan::{Choice, Driver};
+
+/// What was done, as above.
+pub const STATE: &str = "/run/saule/graphics";
+/// The driver chosen for NVIDIA's chips: `automatic`, `nvidia`, `open`.
+pub const CHOICE: &str = "/data/system/graphics";
+const FIRMWARE: &str = "/lib/firmware";
+const BUS: &str = "/sys/bus/pci/devices";
+const RELEASE: &str = "/etc/saule-release";
+/// How long the screen's chip is waited for once its driver is loaded.
+const SCREEN_COMES: Duration = Duration::from_secs(15);
+
+/// Give each chip its driver. Never fails: a chip without one stays on
+/// the firmware's framebuffer, or off.
+pub fn start() {
+    let tree = tree();
+    let chips = plan::chips(Path::new(BUS));
+    let choice = Choice::parse(&fs::read_to_string(CHOICE).unwrap_or_default());
+    let mut state = format!("choice {}\n", choice.word());
+    if !chips
+        .iter()
+        .any(|chip| matches!(chip.vendor, plan::AMD | plan::NVIDIA))
+    {
+        write_state(&state, &chips, &[]);
+        return;
+    }
+
+    let modules = load::Modules::read(&tree.join("modules").join(release()));
+    if modules.is_empty() {
+        log::warn(&format!(
+            "graphics: no kernel modules in {}",
+            tree.display()
+        ));
+    }
+    let list = fs::read_to_string(tree.join("graphics.list")).unwrap_or_default();
+    let graphics = tree.join("graphics");
+    let there = |name: &str| graphics.join(name).join("version").is_file();
+    let saved = sleep_folder();
+    let mut done = load::loaded();
+    let mut given = Vec::new();
+    let mut wanted: Vec<String> = Vec::new();
+
+    // The screen's chip first: its driver, loaded first, takes the first
+    // DRM numbers (card0, renderD128), which programs that take the first
+    // chip there is (Web's engine, Linux apps) draw on, and which a
+    // laptop's second chip, off until needed, should not be.
+    let mut chips = chips;
+    chips.sort_by_key(|chip| !chip.screen);
+    for chip in &chips {
+        let laptop = !chip.screen
+            && chips
+                .iter()
+                .any(|other| other.screen && other.address != chip.address);
+        let listed = plan::listed(&list, chip);
+        let module = modules.for_device(&chip.modalias);
+        let planned = plan::plan(chip, module, listed.as_ref(), there, choice, laptop);
+        // The graphics files it uses, or would once they are here.
+        let uses = match &planned.driver {
+            Driver::Kernel {
+                firmware: Some(name),
+                ..
+            }
+            | Driver::Nvidia { graphics: name } => Some(name.clone()),
+            _ => planned.wanted.clone(),
+        };
+        if let Some(name) = planned.wanted.clone() {
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
+        }
+        let started = Instant::now();
+        let result = match &planned.driver {
+            Driver::Nothing => Ok(()),
+            Driver::Kernel { module, firmware } => {
+                match firmware {
+                    Some(name) => link_firmware(&graphics.join(name).join("firmware")),
+                    None => link_firmware(&tree.join("firmware")),
+                }
+                modules.load(module, "", &mut done)
+            }
+            Driver::Nvidia { graphics: name } => {
+                let off = laptop && listed.as_ref().is_some_and(|l| l.runtime_pm);
+                nvidia::start(&graphics.join(name), &modules, &mut done, off, &saved)
+            }
+        };
+        let driver = match (&planned.driver, &result) {
+            (_, Err(error)) => {
+                log::warn(&format!(
+                    "graphics: {} ({}): {error}",
+                    chip.address,
+                    chip.id()
+                ));
+                "none".to_string()
+            }
+            (Driver::Nothing, _) if chip.driven => "kernel".to_string(),
+            (Driver::Nothing, _) => "none".to_string(),
+            (Driver::Kernel { module, .. }, _) => module.clone(),
+            (Driver::Nvidia { .. }, _) => "nvidia".to_string(),
+        };
+        if result.is_ok() && !matches!(planned.driver, Driver::Nothing) {
+            if laptop {
+                power_off_when_idle(&chip.address);
+            }
+            if chip.screen {
+                wait_for_screen(&chip.address);
+            }
+            log::info(&format!(
+                "graphics: {} ({}) given {driver} in {} ms",
+                chip.address,
+                chip.id(),
+                started.elapsed().as_millis()
+            ));
+        }
+        let mut line = format!("chip {} {} {driver}", chip.address, chip.id());
+        if let Some(listed) = listed.as_ref().filter(|_| chip.vendor == plan::NVIDIA) {
+            line.push_str(&format!(" nvidia={}", listed.graphics));
+        }
+        if let Some(name) = &uses {
+            line.push_str(&format!(" graphics={name}"));
+        }
+        if chip.screen {
+            line.push_str(" screen");
+        }
+        if laptop {
+            line.push_str(" laptop");
+        }
+        given.push(line);
+    }
+    for name in &wanted {
+        log::info(&format!(
+            "graphics: {name} is wanted for this machine's chips, and not on the disk"
+        ));
+    }
+    state.push_str(&given.join("\n"));
+    write_state(&state, &[], &wanted);
+}
+
+fn write_state(head: &str, chips: &[plan::Chip], wanted: &[String]) {
+    let mut text = head.trim_end().to_string();
+    for chip in chips {
+        let driver = if chip.driven { "kernel" } else { "none" };
+        let screen = if chip.screen { " screen" } else { "" };
+        text.push_str(&format!(
+            "\nchip {} {} {driver}{screen}",
+            chip.address,
+            chip.id()
+        ));
+    }
+    for name in wanted {
+        text.push_str(&format!("\nwanted {name}"));
+    }
+    text.push('\n');
+    let _ = fs::create_dir_all("/run/saule");
+    let _ = fs::write(STATE, text);
+}
+
+/// The kernel's release (`6.18.64-saule`): the modules' folder's name.
+/// The running version's folder on the disk the machine started from,
+/// where its modules are (`modules/<release>/`).
+pub(crate) fn tree() -> PathBuf {
+    let version = fs::read_to_string(RELEASE).unwrap_or_default();
+    Path::new(disk::MOUNT)
+        .join("disk")
+        .join(version.lines().next().unwrap_or("").trim())
+}
+
+pub(crate) fn release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Each folder in `firmware` linked into /lib/firmware, where the kernel
+/// looks: the files stay on the disk.
+pub(crate) fn link_firmware(firmware: &Path) {
+    for entry in fs::read_dir(firmware).into_iter().flatten().flatten() {
+        let at = Path::new(FIRMWARE).join(entry.file_name());
+        if fs::symlink_metadata(&at).is_ok() {
+            continue;
+        }
+        let _ = fs::create_dir_all(FIRMWARE);
+        if let Err(error) = symlink(entry.path(), &at) {
+            log::warn(&format!(
+                "graphics: could not link {}: {error}",
+                at.display()
+            ));
+        }
+    }
+}
+
+/// Where NVIDIA's driver keeps the chip's memory while the machine
+/// sleeps: on the data disk, else in memory.
+fn sleep_folder() -> PathBuf {
+    if storage::mounted() {
+        let folder = PathBuf::from("/data/system/var/tmp");
+        if fs::create_dir_all(&folder).is_ok() {
+            return folder;
+        }
+    }
+    PathBuf::from("/tmp")
+}
+
+/// A laptop's second chip, and the other parts of it (its sound for
+/// HDMI), let the PCI bus power them off when nothing uses them.
+fn power_off_when_idle(address: &str) {
+    let slot = address.rsplit_once('.').map_or(address, |(slot, _)| slot);
+    for entry in fs::read_dir(BUS).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(slot) {
+            let _ = fs::write(entry.path().join("power/control"), "auto");
+        }
+    }
+}
+
+/// Wait until the chip with the screen has a DRM device (its driver has
+/// taken it over from the firmware's framebuffer), for the session to
+/// draw on.
+fn wait_for_screen(address: &str) {
+    let drm = Path::new(BUS).join(address).join("drm");
+    let deadline = Instant::now() + SCREEN_COMES;
+    while Instant::now() < deadline {
+        let has_card = fs::read_dir(&drm)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("card"));
+        if has_card {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    log::warn(&format!(
+        "graphics: {address} has no screen after {} s",
+        SCREEN_COMES.as_secs()
+    ));
+}

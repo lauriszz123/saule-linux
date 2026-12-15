@@ -47,8 +47,14 @@ pub fn begins(start: &[u8]) -> bool {
 /// files, named from `folder` down, all root's. Programs keep that they
 /// are programs.
 pub fn pack(folder: &Path) -> io::Result<Vec<u8>> {
+    pack_except(folder, &[])
+}
+
+/// The same, without the folders `left` (paths from `folder`).
+pub fn pack_except(folder: &Path, left: &[&Path]) -> io::Result<Vec<u8>> {
     let mut paths = Vec::new();
     collect(folder, Path::new(""), &mut paths)?;
+    paths.retain(|path| !left.iter().any(|left| path.starts_with(left)));
     paths.sort();
 
     let mut out = Vec::new();
@@ -71,7 +77,9 @@ pub fn pack(folder: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Every folder and file under `folder`, as paths from it. A folder
-/// sorts before what is in it, so it is made before they are.
+/// sorts before what is in it, so it is made before they are. A link to
+/// a file is that file (a library's other name, firmware's for another
+/// chip): it is packed as a copy of it.
 fn collect(folder: &Path, under: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for found in fs::read_dir(folder.join(under))? {
         let found = found?;
@@ -80,7 +88,7 @@ fn collect(folder: &Path, under: &Path, out: &mut Vec<PathBuf>) -> io::Result<()
         if kind.is_dir() {
             out.push(relative.clone());
             collect(folder, &relative, out)?;
-        } else if kind.is_file() {
+        } else if kind.is_file() || (kind.is_symlink() && found.path().is_file()) {
             out.push(relative);
         }
     }

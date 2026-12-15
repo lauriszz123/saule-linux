@@ -71,6 +71,7 @@ mod clock;
 mod disks;
 mod files;
 mod form;
+mod graphics;
 mod login;
 mod network;
 mod packages;
@@ -106,7 +107,8 @@ fn main() {
     let disks = disks::start(person.or(owner));
     let clock = clock::start();
     let bluetooth = bluetooth::start(sound.clone());
-    let update = update::start();
+    let graphics = graphics::start();
+    let update = update::start(graphics.clone());
     let packages = packages::start();
     let apps = apps::start();
     // The command-line tools the system comes with, where some are missing.
@@ -134,6 +136,7 @@ fn main() {
             "clock" => clock.ask(rest),
             "bluetooth" => bluetooth.ask(rest),
             "update" => update.ask(rest),
+            "graphics" => graphics.ask(rest),
             "packages" => packages.ask(rest),
             // A package from a file can put anything anywhere, as root:
             // the person's password first, as a Mac asks for it.

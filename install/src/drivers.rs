@@ -57,15 +57,32 @@ fn hex(text: &str) -> Option<u16> {
     u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
 }
 
-/// The pack to use: for the first of `chips` that `list` names one for
-/// which there is (`there`: whether a pack of that name is on the
-/// stick). A chip whose pack was never built is passed over for the next
-/// chip, not taken as "no pack at all".
+/// The packs that carry other chips' drivers beside their own, and
+/// which: a laptop's GeForce beside an Intel chip (nvidia has Intel's
+/// drivers, from the same Mesa), or beside a Ryzen's graphics (amd has
+/// nouveau). Intel's and AMD's together come from two Mesas no pack
+/// joins: such a machine takes its screen's chip's pack.
+const CARRIES: &[(&str, &[&str])] = &[
+    ("nvidia", &["nvidia", "intel"]),
+    ("amd", &["amd", "nvidia"]),
+];
+
+/// The pack to use: one that carries every pack the machine's chips take
+/// where one does, else the first of `chips` (the screen's chip comes
+/// first) that `list` names one for which there is (`there`: whether a
+/// pack of that name is on the stick). A chip whose pack was never built
+/// is passed over for the next chip, not taken as "no pack at all".
 pub fn pack_for(list: &str, chips: &[Chip], there: impl Fn(&str) -> bool) -> Option<String> {
-    chips
+    let packs: Vec<String> = chips
         .iter()
         .filter_map(|chip| pack_for_chip(list, *chip))
-        .find(|pack| there(pack))
+        .filter(|pack| there(pack))
+        .collect();
+    let all = CARRIES.iter().find(|(pack, carried)| {
+        packs.iter().any(|p| p == pack) && packs.iter().all(|p| carried.contains(&p.as_str()))
+    });
+    all.map(|(pack, _)| pack.to_string())
+        .or_else(|| packs.into_iter().next())
 }
 
 fn pack_for_chip(list: &str, chip: Chip) -> Option<String> {
@@ -145,6 +162,34 @@ mod tests {
             Some("intel")
         );
         assert_eq!(pack_for(BOTH, &nvidia_first, |_| false), None);
+    }
+
+    /// The same laptop with the NVIDIA pack built: it is taken, Intel's
+    /// screen drawn by it too.
+    #[test]
+    fn a_second_chips_pack_carries_the_first() {
+        const ALL: &str = "8086:*   intel\n1002:*   amd\n10de:*   nvidia\n";
+        let intel_first = [chip(0x8086, 0x191b), chip(0x10de, 0x139b)];
+        assert_eq!(
+            pack_for(ALL, &intel_first, |_| true).as_deref(),
+            Some("nvidia")
+        );
+        let geforce_desktop = [chip(0x10de, 0x1c82)];
+        assert_eq!(
+            pack_for(ALL, &geforce_desktop, |_| true).as_deref(),
+            Some("nvidia")
+        );
+        let ryzen_geforce = [chip(0x1002, 0x1638), chip(0x10de, 0x2520)];
+        assert_eq!(
+            pack_for(ALL, &ryzen_geforce, |_| true).as_deref(),
+            Some("amd")
+        );
+        // Intel's screen and a Radeon: no pack has both; the screen's.
+        let amd_laptop = [chip(0x8086, 0x191b), chip(0x1002, 0x7340)];
+        assert_eq!(
+            pack_for(ALL, &amd_laptop, |_| true).as_deref(),
+            Some("intel")
+        );
     }
 
     #[test]
