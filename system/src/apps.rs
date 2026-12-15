@@ -149,18 +149,23 @@ impl Apps {
                 Some(app) if app.prefer == "flatpak" => {
                     self.run(format!("flatpak:{}", app.id), waiting, move |apps, job| {
                         apps.install_flatpak(job, &app.flatpak, &app.name)
+                            .map_err(|why| couldnt(&app.name, "installed", &why))
                     });
                 }
                 Some(app) if is_name(&app.deb) => {
                     let package = app.deb.clone();
                     self.run(format!("deb:{package}"), waiting, move |apps, job| {
                         apps.install_package(job, &package)
+                            .map_err(|why| couldnt(&app.name, "installed", &why))
                     });
                 }
                 _ => self.set("failed This app is not in the App Store."),
             },
             "install" if is_name(&given) => {
-                self.run(format!("deb:{given}"), waiting, move |apps, job| apps.install_package(job, &given));
+                self.run(format!("deb:{given}"), waiting, move |apps, job| {
+                    apps.install_package(job, &given)
+                        .map_err(|why| couldnt(&given, "installed", &why))
+                });
             }
             "file" => match file_kind(&given) {
                 Some(Kind::Deb) => {
@@ -174,9 +179,15 @@ impl Apps {
                 None => self.set("failed This file can't be installed."),
             },
             "remove" => {
-                let known = self.0.lock().is_ok_and(|s| s.apps.iter().any(|a| a.id == given));
-                if known {
-                    self.run(given.clone(), Phase::Removing, move |apps, _| apps.remove(&given).map(|()| Vec::new()));
+                let name = self.0.lock().ok().and_then(|s| {
+                    s.apps.iter().find(|a| a.id == given).map(|a| a.name.clone())
+                });
+                if let Some(name) = name {
+                    self.run(given.clone(), Phase::Removing, move |apps, _| {
+                        apps.remove(&given)
+                            .map(|()| Vec::new())
+                            .map_err(|why| couldnt(&name, "removed", &why))
+                    });
                 }
             }
             _ => {}
@@ -253,6 +264,19 @@ impl Apps {
         Ok(())
     }
 }
+/// What went wrong with app `name`, as said: "“GIMP” couldn't be
+/// installed. WHY". With several apps installed at once the name says
+/// which; `why`'s own "The app couldn't be …" is not said twice.
+fn couldnt(name: &str, done: &str, why: &str) -> String {
+    let plain = format!("The app couldn't be {done}.");
+    let rest = why.strip_prefix(plain.as_str()).unwrap_or(why).trim();
+    if rest.is_empty() {
+        format!("“{name}” couldn't be {done}.")
+    } else {
+        format!("“{name}” couldn't be {done}. {rest}")
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Kind {
     Deb,
@@ -379,6 +403,23 @@ fn keep(apps: &[App]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_names_its_app() {
+        assert_eq!(
+            couldnt("GIMP", "installed", "The app couldn't be installed. Unable to reach Flathub."),
+            "“GIMP” couldn't be installed. Unable to reach Flathub."
+        );
+        assert_eq!(
+            couldnt("GIMP", "installed", "The app couldn't be installed."),
+            "“GIMP” couldn't be installed."
+        );
+        assert_eq!(
+            couldnt("VLC", "installed", "This package has no app to open."),
+            "“VLC” couldn't be installed. This package has no app to open."
+        );
+        assert_eq!(couldnt("VLC", "removed", ""), "“VLC” couldn't be removed.");
+    }
 
     #[test]
     fn a_package_is_named_as_ubuntu_names_them() {
