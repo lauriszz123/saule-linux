@@ -603,6 +603,9 @@ web/                     webengine (Rust, a native package): the web
   src/video.c            GStreamer made ready for its video, on a
                          thread of its own (tests/video_test.c,
                          `scripts/build-wpe.sh test`)
+  src/memory.c           how much memory a page has before it gives
+                         some back, and before it is ended
+                         (tests/memory_test.c)
 pdf/                     saule-pdf (Rust): a page of a PDF as a picture,
                          for Preview (hayro draws it)
 system/                  saule-system (Rust): what the session asks the

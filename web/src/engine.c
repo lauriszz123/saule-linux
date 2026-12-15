@@ -33,6 +33,7 @@
 
 #define _GNU_SOURCE
 #include "engine.h"
+#include "memory.h"
 #include "video.h"
 
 #include <errno.h>
@@ -1251,32 +1252,18 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     g_signal_connect(the_session, "download-started", G_CALLBACK(download_started), NULL);
     downloads_dir = g_strdup(downloads && *downloads ? downloads : g_get_home_dir());
 
-    /* On a small computer a page gives its caches back from 45% of 60%
-     * of memory (270 MB of 1 GB), and as much as it can, collecting all
-     * its garbage, from 70% of that (410 MB), looked at every 10 s: by
-     * default from a third and half of all of it, every 30 s, and a page
-     * of 850 MB on 1 GB had the computer swapping. */
-    /* Under 1.5 GB (a tablet of 900 MB, where the window manager and an
-     * app already hold half of it) a page has 45% of memory (400 MB):
-     * caches given back from a third of that, all it can from half, looked
-     * at every 5 s, and the page ended beyond it, as Safari on an iPad
-     * does: the app says it was reloaded for using too much memory. Above
-     * 400 MB on 900 MB the computer swapped half a gigabyte and stalled. */
+    /* How much memory a page has (memory.c). */
     WebKitMemoryPressureSettings *pressure = NULL;
     unsigned mb = memory_mb();
-    if (small && mb > 0 && mb < 1536) {
+    struct web_memory plan = web_memory_plan(mb, small);
+    if (plan.set) {
         pressure = webkit_memory_pressure_settings_new();
-        webkit_memory_pressure_settings_set_memory_limit(pressure, MAX(mb * 45 / 100, 256));
-        webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.33);
-        webkit_memory_pressure_settings_set_strict_threshold(pressure, 0.5);
-        webkit_memory_pressure_settings_set_kill_threshold(pressure, 1.0);
-        webkit_memory_pressure_settings_set_poll_interval(pressure, 5.0);
-    } else if (small && mb > 0) {
-        pressure = webkit_memory_pressure_settings_new();
-        webkit_memory_pressure_settings_set_memory_limit(pressure, MAX(mb * 6 / 10, 256));
-        webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.45);
-        webkit_memory_pressure_settings_set_strict_threshold(pressure, 0.7);
-        webkit_memory_pressure_settings_set_poll_interval(pressure, 10.0);
+        webkit_memory_pressure_settings_set_memory_limit(pressure, plan.limit_mb);
+        webkit_memory_pressure_settings_set_conservative_threshold(pressure, plan.conservative);
+        webkit_memory_pressure_settings_set_strict_threshold(pressure, plan.strict);
+        if (plan.kill > 0.0)
+            webkit_memory_pressure_settings_set_kill_threshold(pressure, plan.kill);
+        webkit_memory_pressure_settings_set_poll_interval(pressure, plan.poll);
     }
     the_context = WEBKIT_WEB_CONTEXT(g_object_new(WEBKIT_TYPE_WEB_CONTEXT,
         "memory-pressure-settings", pressure,
