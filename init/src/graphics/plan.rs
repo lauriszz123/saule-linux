@@ -373,6 +373,51 @@ mod tests {
         );
     }
 
+    /// The Inspiron 7559's bus: the Intel chip the screen is on, driven
+    /// by the kernel, the GeForce beside it (a 3D controller, no screen),
+    /// and its sound, which is no display controller.
+    #[test]
+    fn chips_are_read_from_the_bus() {
+        let bus = std::env::temp_dir().join(format!("saule-bus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bus);
+        let device =
+            |address: &str, class: &str, vendor: &str, device: &str, vga: &str, driven: bool| {
+                let folder = bus.join(address);
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("class"), format!("{class}\n")).unwrap();
+                fs::write(folder.join("vendor"), format!("0x{vendor}\n")).unwrap();
+                fs::write(folder.join("device"), format!("0x{device}\n")).unwrap();
+                fs::write(folder.join("boot_vga"), format!("{vga}\n")).unwrap();
+                let alias = format!(
+                    "pci:v0000{}d0000{}sv00001028sd000006E4bc{}sc{}i00\n",
+                    vendor.to_uppercase(),
+                    device.to_uppercase(),
+                    &class[2..4],
+                    &class[4..6]
+                );
+                fs::write(folder.join("modalias"), alias).unwrap();
+                if driven {
+                    fs::create_dir_all(folder.join("driver")).unwrap();
+                }
+            };
+        device("0000:01:00.0", "0x030200", "10de", "139b", "0", false);
+        device("0000:00:02.0", "0x030000", "8086", "191b", "1", true);
+        device("0000:00:1f.3", "0x040300", "8086", "a170", "0", true);
+        let found = chips(&bus);
+        let _ = fs::remove_dir_all(&bus);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].address, "0000:00:02.0");
+        assert!(found[0].screen && found[0].driven);
+        assert_eq!(found[1].id(), "10de:139b");
+        assert!(!found[1].screen && !found[1].driven);
+        assert_eq!(
+            found[1].modalias,
+            "pci:v000010DEd0000139Bsv00001028sd000006E4bc03sc02i00"
+        );
+        // No bus to read: no chips, not a failure.
+        assert!(chips(Path::new("/nowhere/at/all")).is_empty());
+    }
+
     #[test]
     fn a_chip_with_a_driver_is_left_alone() {
         let mut intel = chip(0x8086, 0x191B, true);

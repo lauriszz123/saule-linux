@@ -291,3 +291,158 @@ fn wait_for_screen(address: &str) {
         SCREEN_COMES.as_secs()
     ));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::load::Modules;
+    use super::plan::{self, Chip, Choice, Driver};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// The modules and list as built (`make usb-image`), if they are.
+    fn built() -> Option<(Modules, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+        let list = fs::read_to_string(root.join("graphics/base/graphics.list")).ok()?;
+        let disk = fs::read_dir(root.join("usb/root/disk")).ok()?;
+        let mut versions: Vec<PathBuf> = disk.flatten().map(|entry| entry.path()).collect();
+        versions.sort();
+        let modules = fs::read_dir(versions.last()?.join("modules")).ok()?;
+        let release = modules.flatten().next()?.path();
+        Some((Modules::read(&release), list))
+    }
+
+    /// Real chips, by the ids they carry, through the modules and list
+    /// the build made: each gets the driver it is meant to.
+    #[test]
+    fn real_chips_get_their_drivers() {
+        let Some((modules, list)) = built() else {
+            eprintln!("not built: make usb-image first");
+            return;
+        };
+        let check = |vendor: u16,
+                     device: u16,
+                     class: &str,
+                     laptop: bool,
+                     module: &str,
+                     driver: Driver| {
+            let chip = Chip {
+                address: "0000:01:00.0".into(),
+                vendor,
+                device,
+                modalias: format!(
+                    "pci:v0000{vendor:04X}d0000{device:04X}sv00001028sd000006E4bc03sc{class}i00"
+                ),
+                screen: !laptop,
+                driven: false,
+            };
+            let named = modules.for_device(&chip.modalias);
+            assert_eq!(named.as_deref(), Some(module), "{}", chip.id());
+            let listed = plan::listed(&list, &chip);
+            let planned = plan::plan(
+                &chip,
+                named,
+                listed.as_ref(),
+                |_| true,
+                Choice::Automatic,
+                laptop,
+            );
+            assert_eq!(planned.driver, driver, "{}", chip.id());
+        };
+        let kernel = |module: &str, firmware: Option<&str>| Driver::Kernel {
+            module: module.into(),
+            firmware: firmware.map(String::from),
+        };
+        let own = |graphics: &str| Driver::Nvidia {
+            graphics: graphics.into(),
+        };
+        // AMD, 2007 on: the HD 2900 and HD 4850 on radeon, the HD 7970
+        // and R9 290 on radeon too (amdgpu leaves those), the RX 580,
+        // RX 6800 and a Ryzen laptop's chip on amdgpu.
+        for (device, module) in [
+            (0x9400, "radeon"),
+            (0x9442, "radeon"),
+            (0x6798, "radeon"),
+            (0x67B1, "radeon"),
+            (0x67DF, "amdgpu"),
+            (0x73BF, "amdgpu"),
+            (0x15D8, "amdgpu"),
+        ] {
+            check(
+                plan::AMD,
+                device,
+                "00",
+                false,
+                module,
+                kernel(module, Some("amd")),
+            );
+        }
+        // NVIDIA: the Inspiron's GTX 960M on nouveau, off until needed;
+        // the same chip in a desktop, a GTX 1060 and a GTX 970 on the 580
+        // branch; Turing and after on the newest, laptops too; a GTX 680
+        // (Kepler), which NVIDIA's drivers have let go, on nouveau.
+        check(
+            plan::NVIDIA,
+            0x139B,
+            "02",
+            true,
+            "nouveau",
+            kernel("nouveau", None),
+        );
+        check(
+            plan::NVIDIA,
+            0x139B,
+            "00",
+            false,
+            "nouveau",
+            own("nvidia-580"),
+        );
+        check(
+            plan::NVIDIA,
+            0x1C03,
+            "00",
+            false,
+            "nouveau",
+            own("nvidia-580"),
+        );
+        check(
+            plan::NVIDIA,
+            0x13C2,
+            "00",
+            false,
+            "nouveau",
+            own("nvidia-580"),
+        );
+        check(
+            plan::NVIDIA,
+            0x1F11,
+            "02",
+            true,
+            "nouveau",
+            own("nvidia-620"),
+        );
+        check(
+            plan::NVIDIA,
+            0x2503,
+            "00",
+            false,
+            "nouveau",
+            own("nvidia-620"),
+        );
+        check(
+            plan::NVIDIA,
+            0x2684,
+            "00",
+            false,
+            "nouveau",
+            own("nvidia-620"),
+        );
+        check(
+            plan::NVIDIA,
+            0x1180,
+            "00",
+            false,
+            "nouveau",
+            kernel("nouveau", None),
+        );
+    }
+}
