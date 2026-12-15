@@ -67,7 +67,9 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
     }
     let _ = std::fs::remove_file(&socket);
     // Its settings, of our own: the system has the system bus's only.
-    // Anything the person runs may talk to anything else they run.
+    // Anything the person runs may talk to anything else they run, and
+    // a service installed with an app (Flatpak's portals) is started
+    // when it is first asked for.
     let config = std::path::Path::new(&runtime).join("saule-bus.conf");
     let written = std::fs::write(
         &config,
@@ -75,6 +77,7 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
             "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
              \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
              <busconfig>\n  <type>session</type>\n  <listen>{address}</listen>\n\
+             \x20 <standard_session_servicedirs/>\n\
              \x20 <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n\
              \x20   <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
              \x20   <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n"

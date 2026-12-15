@@ -24,6 +24,8 @@
 //!   --root ROOT                 work in ROOT (its usr, etc and var), not the
 //!                               running system
 //!   -y                          don't ask before going on
+//!   --progress                  with install and upgrade: how it goes, as
+//!                               `progress …` lines (`Progress`)
 //!
 //! What is checked: the archive's lists against the hashes in its Release
 //! file, fetched over HTTPS from archive.ubuntu.com; each package against
@@ -403,15 +405,25 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     }
     let asked: HashSet<&String> = wanted.iter().collect();
     let mut libraries = false;
+    // With `--progress`, each package's download and its unpacking said
+    // as `Progress` lines (the App Store's ring), the whole by bytes.
+    let mut told = Progress::new(options.progress);
+    let count = plan.order.len();
+    let mut before: u64 = 0;
     for (i, name) in plan.order.iter().enumerate() {
         let Some(p) = index.get(name) else {
             continue;
         };
-        println!("({}/{}) {} {}", i + 1, plan.order.len(), p.name, p.version);
+        println!("({}/{}) {} {}", i + 1, count, p.name, p.version);
         let file = match files.get(name) {
             Some(file) => file.clone(),
-            None => source.file(layout, p)?,
+            None => {
+                told.say("downloading", i + 1, count, &p.name, 0, percent(before as f64, download as f64));
+                source.file(layout, p)?
+            }
         };
+        before += p.size;
+        told.say("installing", i + 1, count, &p.name, 0, percent(before as f64, download as f64));
         let made = put(layout, &file)?;
         if !files.contains_key(name) {
             source.forget(layout, p);
