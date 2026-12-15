@@ -704,6 +704,35 @@ fn nice_of(stat: &str) -> String {
 /// The memory each program holds (resident, and swapped out), the
 /// biggest first, a megabyte or more; then how full swap is, and the
 /// compressed swap in memory: what it holds and what that takes.
+/// The window manager's memory group (init's `groups.rs`): what it holds
+/// and has in swap, what is kept of it, who is in it, and how often the
+/// kernel took from it all the same (`low`, `min` in `memory.events`).
+fn window_managers_group(group: &Path) -> String {
+    if !group.join("cgroup.procs").exists() {
+        return "window manager's memory group: none\n".to_string();
+    }
+    let get = |name: &str| read(&group.join(name).to_string_lossy()).trim().to_string();
+    let mb = |name: &str| match get(name).parse::<f64>() {
+        Ok(n) => format!("{:.0} MB", n / 1048576.0),
+        Err(_) => get(name),
+    };
+    let events: Vec<String> = get("memory.events")
+        .lines()
+        .filter(|l| l.starts_with("low ") || l.starts_with("min ") || l.starts_with("oom "))
+        .map(|l| l.to_string())
+        .collect();
+    let procs: Vec<String> = get("cgroup.procs").lines().map(|l| l.to_string()).collect();
+    format!(
+        "window manager's memory group: holds {}, swapped {}, never taken {}, kept {}; taken from anyway: {}; processes {}\n",
+        mb("memory.current"),
+        mb("memory.swap.current"),
+        mb("memory.min"),
+        mb("memory.low"),
+        events.join(", "),
+        procs.join(" ")
+    )
+}
+
 fn memory_by_program(proc: &Path) -> String {
     let kb = |status: &str, field: &str| -> f64 {
         status
@@ -753,6 +782,7 @@ fn memory_by_program(proc: &Path) -> String {
         let _ = writeln!(text, "{resident:7.0} MB {swapped:5.0} MB  {who}");
     }
     text.push_str(&read(&proc.join("swaps").to_string_lossy()));
+    text.push_str(&window_managers_group(Path::new("/sys/fs/cgroup/window-manager")));
     // zram's mm_stat: what was put in, what that came to, and the memory
     // it takes, in bytes.
     let stat: Vec<f64> = read("/sys/block/zram0/mm_stat")
@@ -1181,6 +1211,25 @@ fn end_of(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_window_managers_group_is_said_with_how_often_it_was_taken_from() {
+        let group = std::env::temp_dir().join(format!("saule-report-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&group);
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.procs"), "127\n").unwrap();
+        fs::write(group.join("memory.current"), (80u64 * 1048576).to_string()).unwrap();
+        fs::write(group.join("memory.swap.current"), "0").unwrap();
+        fs::write(group.join("memory.min"), (112u64 * 1048576).to_string()).unwrap();
+        fs::write(group.join("memory.low"), (256u64 * 1048576).to_string()).unwrap();
+        fs::write(group.join("memory.events"), "low 3\nhigh 0\nmax 0\noom 0\noom_kill 0\nmin 0\n").unwrap();
+        let said = window_managers_group(&group);
+        assert!(said.contains("holds 80 MB, swapped 0 MB, never taken 112 MB, kept 256 MB"), "{said}");
+        assert!(said.contains("low 3, oom 0, min 0"), "{said}");
+        assert!(said.contains("processes 127"), "{said}");
+        let _ = fs::remove_dir_all(&group);
+        assert_eq!(window_managers_group(&group), "window manager's memory group: none\n");
+    }
+
     #[test]
     fn a_boot_entry_is_told() {
         let mut option = vec![1, 0, 0, 0];

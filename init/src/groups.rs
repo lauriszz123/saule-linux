@@ -11,8 +11,9 @@
 //! manager's in zram under a web page, and its frames waiting on it.
 //!
 //! So the window manager runs in a memory group ([`GROUP`]) whose memory
-//! up to [`KEPT`] the kernel takes only once nothing else can give any
-//! (`memory.low`). What is above it, it may take as from anyone. Apps are
+//! up to [`held`] the kernel never takes (`memory.min`), and up to
+//! [`KEPT`] only once nothing else can give any (`memory.low`). What is
+//! above it, it may take as from anyone. Apps are
 //! init's children (`launcher.rs`), not the window manager's: they are in
 //! no group, and give their memory first.
 //!
@@ -38,6 +39,34 @@ pub const JOIN: &CStr = c"/sys/fs/cgroup/window-manager/cgroup.procs";
 /// room to spare.
 pub const KEPT: u64 = 256 * 1024 * 1024;
 
+/// How much of it is never taken (`memory.min`), not even when nothing
+/// else can give any: `memory.low` alone is a preference, and a report
+/// from the tablet (900 MB) had 33 to 67 MB of the window manager's in
+/// zram with it set. An eighth of the computer's memory, at most
+/// [`HELD_MOST`]: 112 MB of the tablet's, what the window manager holds
+/// as it runs there.
+pub const HELD_MOST: u64 = 128 * 1024 * 1024;
+
+/// What is never taken of the window manager's memory on a computer of
+/// `total` bytes.
+pub fn held(total: u64) -> u64 {
+    (total / 8).min(HELD_MOST)
+}
+
+/// The computer's memory in bytes, from `/proc/meminfo`; 0 where unread.
+fn total_memory() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .map(|kb| kb * 1024)
+        .unwrap_or(0)
+}
+
 /// Mount the groups and make the window manager's. Before the session
 /// starts.
 pub fn start() {
@@ -57,7 +86,15 @@ fn make(root: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
     fs::write(group.join("memory.low"), KEPT.to_string())?;
-    log::info(&format!("memory groups: the window manager's first {} MB kept", KEPT / 1024 / 1024));
+    let held = held(total_memory());
+    if held > 0 {
+        fs::write(group.join("memory.min"), held.to_string())?;
+    }
+    log::info(&format!(
+        "memory groups: the window manager's first {} MB never taken, {} MB kept",
+        held / 1024 / 1024,
+        KEPT / 1024 / 1024
+    ));
     Ok(())
 }
 
@@ -118,6 +155,18 @@ mod tests {
         // Made again (init started anew in the same boot): as it was.
         make(&root).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_never_taken_is_an_eighth_of_memory_at_most_128_mb() {
+        let mb = 1024 * 1024;
+        // The tablet: 900 MB.
+        assert_eq!(held(900 * mb), 900 * mb / 8);
+        // A netbook of 2 GB, and a computer of 16: no more than 128 MB.
+        assert_eq!(held(2048 * mb), 128 * mb);
+        assert_eq!(held(16384 * mb), 128 * mb);
+        // Unread: nothing.
+        assert_eq!(held(0), 0);
     }
 
     #[test]
