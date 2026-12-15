@@ -56,6 +56,10 @@ const RELEASE: &str = "/etc/saule-release";
 /// Where the newest release's note is: GitHub sends the latest release's
 /// asset of that name. `SAULE_UPDATE_FEED` names another (a test's).
 const FEED: &str = "https://github.com/lauriszz123/saule-linux/releases/latest/download/release.txt";
+/// The newest release as GitHub's API says it: its tag is fresh at once,
+/// where `FEED`'s link was seen pointing at the release before for more
+/// than ten minutes after a new one went out.
+const LATEST: &str = "https://api.github.com/repos/lauriszz123/saule-linux/releases/latest";
 /// Where a release's files are, by its tag (`v` and its version).
 const FILES: &str = "https://github.com/lauriszz123/saule-linux/releases/download";
 /// Where an update is downloaded to: on the data disk, kept until the
@@ -128,6 +132,20 @@ fn acceptable(path: &str) -> bool {
 }
 
 /// A release's note (see the top of this file), or why it is not one.
+/// The tag (`v` and a version) in GitHub's answer about a release, if it
+/// is one: nothing but digits and dots after the `v`.
+pub fn newest_tag(json: &str) -> Option<String> {
+    let at = json.find("\"tag_name\"")?;
+    let rest = &json[at + "\"tag_name\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let tag = &rest[..rest.find('"')?];
+    let version = tag.strip_prefix('v')?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
 pub fn parse_release(text: &str) -> Result<Release, String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("SAULE-RELEASE 1") {
@@ -247,7 +265,14 @@ impl Update {
             return;
         }
         self.change(|s| s.online = "checking".to_string());
-        let feed = std::env::var("SAULE_UPDATE_FEED").unwrap_or_else(|_| FEED.to_string());
+        let feed = std::env::var("SAULE_UPDATE_FEED").unwrap_or_else(|_| {
+            // The newest release's note by its tag; the latest link only
+            // where the API cannot be asked (offline, or asked too often).
+            pkg(&["get", LATEST])
+                .ok()
+                .and_then(|json| newest_tag(&json))
+                .map_or_else(|| FEED.to_string(), |tag| format!("{FILES}/{tag}/release.txt"))
+        });
         let found = pkg(&["get", &feed])
             .map_err(|_| "Unable to check for updates. Check the internet connection.".to_string())
             .and_then(|text| parse_release(&text));
@@ -397,6 +422,22 @@ impl Update {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_newest_tag_is_read_from_githubs_answer() {
+        let json = r#"{"url":"x","id":1,"tag_name": "v2026.12.15.1802","name":"Saule Linux"}"#;
+        assert_eq!(super::newest_tag(json).as_deref(), Some("v2026.12.15.1802"));
+        assert_eq!(super::newest_tag(r#"{"tag_name":"v1.2"}"#).as_deref(), Some("v1.2"));
+    }
+
+    #[test]
+    fn anything_else_is_not_a_tag() {
+        assert_eq!(super::newest_tag(r#"{"message":"API rate limit exceeded"}"#), None);
+        assert_eq!(super::newest_tag(r#"{"tag_name":"v1/../../x"}"#), None);
+        assert_eq!(super::newest_tag(r#"{"tag_name":"1.2"}"#), None);
+        assert_eq!(super::newest_tag(r#"{"tag_name":"v"}"#), None);
+        assert_eq!(super::newest_tag(""), None);
+    }
+
     use super::*;
 
     #[test]
