@@ -406,6 +406,9 @@ fn gather(notes: &str) -> String {
     section(&mut text, "What Bluetooth said (bluetoothd, and each search)");
     text.push_str(&end_of(&crate::bluetooth::strip_colours(&read(crate::bluetooth::LOG))));
 
+    section(&mut text, "Why the last report was not sent (what git said)");
+    text.push_str(&end_of(&read(crate::send::FAILED)));
+
     section(&mut text, "What init said");
     text.push_str(&end_of(&read("/run/saule/init.log")));
 

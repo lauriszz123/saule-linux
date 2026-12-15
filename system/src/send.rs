@@ -24,6 +24,10 @@ use std::process::{Command, Stdio};
 const KEY: &str = "/data/system/report.key";
 const KNOWN: &str = "/data/system/report-known-hosts";
 const SENDING: &str = "/data/system/var/cache/report-send";
+/// What git said the last time a report could not be sent, for the next
+/// report to carry (`report.rs`): "check the internet connection" is all
+/// the screen says, and it is not always the reason.
+pub const FAILED: &str = "/data/system/var/cache/report-send-failed";
 const MEDIA: &str = "/run/media";
 /// The key's name on a drive.
 const ON_DRIVE: &str = "saule-report.key";
@@ -124,13 +128,18 @@ fn push(key: &Path, work: &Path, name: &str, moment: &str, text: &str) -> Result
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .map_err(|_| "The command-line tools are not installed.".to_string())?;
-        if status.success() {
+        if status.status.success() {
             Ok(())
         } else {
-            Err(format!("git {} failed.", args[0]))
+            Err(format!(
+                "git {} failed ({}): {}",
+                args[0],
+                status.status,
+                String::from_utf8_lossy(&status.stderr).trim()
+            ))
         }
     };
     run(&["init", "-q"])?;
@@ -147,8 +156,11 @@ fn push(key: &Path, work: &Path, name: &str, moment: &str, text: &str) -> Result
         name,
     ])
     .map_err(|_| "The report could not be prepared.".to_string())?;
-    run(&["push", "-q", REPOSITORY, &format!("HEAD:refs/heads/{branch}")])
-        .map_err(|_| "Unable to send. Check the internet connection.".to_string())?;
+    if let Err(said) = run(&["push", "-q", REPOSITORY, &format!("HEAD:refs/heads/{branch}")]) {
+        let _ = fs::write(FAILED, format!("{moment}: {said}\n"));
+        return Err("Unable to send. Check the internet connection.".to_string());
+    }
+    let _ = fs::remove_file(FAILED);
 
     // Sent: this machine's old reports go. Nothing said when that fails;
     // the next report tries again.
