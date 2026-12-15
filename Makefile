@@ -423,6 +423,7 @@ init:
 
 test:
 	scripts/common-chars.py $(WM) $(UIKIT) $(APPS_REPO)
+	scripts/named-icons.py $(INTER)/MaterialIcons-Regular.ttf $(WM) $(UIKIT) $(APPS_REPO)
 	cd init && cargo test
 	cd install && cargo test
 	cd system && cargo test
