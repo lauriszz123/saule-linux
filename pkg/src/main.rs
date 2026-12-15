@@ -99,6 +99,7 @@ fn main() {
         "list" => list(&layout),
         "files" => files_of(&layout, &options.words),
         "name" => name_of(&options.words),
+        "about" => about(&options.words),
         "install" => install(&layout, &options),
         "remove" => remove(&layout, &options.words, options.yes),
         "autoremove" => autoremove(&layout, options.yes),
@@ -121,7 +122,7 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: pkg update | search WORD… | show NAME | list | outdated\n       sudo pkg install NAME… | remove NAME… | autoremove | upgrade [NAME…]\n       pkg files NAME | name FILE.deb
+        "usage: pkg update | search WORD… | show NAME | list | outdated\n       sudo pkg install NAME… | remove NAME… | autoremove | upgrade [NAME…]\n       pkg files NAME | name FILE.deb | about FILE.deb
        sudo pkg install FILE.deb       (a downloaded package, and what it needs)
        pkg fetch DIR NAME… | install --from DIR [--all] [NAME…]\n       pkg get URL | download URL FILE\n       (--root ROOT to work in a folder, -y not to ask)"
     );
@@ -524,6 +525,22 @@ fn name_of(words: &[String]) -> io::Result<()> {
         println!("{}", p.name);
     }
     Ok(())
+}
+
+/// What a downloaded package says of itself (its control file: name,
+/// version, maker, size, description), for the App Store to show before
+/// it is installed. Needs no root: it only reads the file.
+fn about(words: &[String]) -> io::Result<()> {
+    for word in words {
+        print!("{}", about_text(Path::new(word)).ok_or_else(|| io::Error::other(format!("{word} is not a package.")))?);
+    }
+    Ok(())
+}
+
+fn about_text(path: &Path) -> Option<String> {
+    let control = deb::control_of(path).ok()?;
+    let text = deb::control_file(&control, "control")?;
+    Some(format!("{}\n", text.trim_end()))
 }
 
 /// What a package's own file says it is: its name, version and needs.
@@ -1018,6 +1035,46 @@ fn fetch(layout: &Layout, words: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package file of `control`, as dpkg-deb makes one (an ar of
+    /// debian-binary, control.tar.gz and data.tar).
+    fn package_file(control: &str) -> PathBuf {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(control.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "./control", control.as_bytes()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        let control_gz = gz.finish().unwrap();
+        let mut ar = b"!<arch>\n".to_vec();
+        for (name, body) in [("debian-binary", b"2.0\n".to_vec()), ("control.tar.gz", control_gz), ("data.tar", vec![0u8; 1024])] {
+            ar.extend(format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", name, 0, 0, 0, 100644, body.len()).bytes());
+            ar.extend_from_slice(&body);
+            if body.len() % 2 == 1 {
+                ar.push(b'\n');
+            }
+        }
+        let path = std::env::temp_dir().join(format!("pkg-about-{}.deb", std::process::id()));
+        fs::write(&path, ar).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_downloaded_package_says_what_it_is() {
+        let control = "Package: stremio\nVersion: 4.4.168-1\nMaintainer: Smart Code <a@b.c>\nInstalled-Size: 2048\nDescription: Watch videos\n Movies and series.\n";
+        let path = package_file(control);
+        assert_eq!(about_text(&path).as_deref(), Some(control));
+        assert_eq!(package_in(&path).map(|p| p.name).as_deref(), Some("stremio"));
+        fs::write(&path, b"not a package").unwrap();
+        assert_eq!(about_text(&path), None);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn a_list_s_hash_is_read_from_the_release() {
