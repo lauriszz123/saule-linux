@@ -194,6 +194,12 @@ test_engine() {
 # engine loads by name rather than by link (GStreamer's plugins, TLS).
 package() {
     local pack=$work/pack dir=$here/build/webkit
+    # `install` starts the tree afresh: without the engine built again
+    # after it, Web opens no page at all.
+    if [ ! -f "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so" ]; then
+        echo "package: no engine in $out: run $0 engine first" >&2
+        exit 1
+    fi
     # Newer with every package made (its time, UTC), so that pkg takes it
     # again where an older one is installed: a new engine, or new needs.
     local version=$WPE_VERSION-saule$(date -u +%Y%m%d%H%M)
