@@ -187,6 +187,10 @@ fi
 # The icon font, for apps that carry none (uikit's `IconFont`).
 if [ -n "${INTER:-}" ] && [ -f "$INTER/MaterialIcons-Regular.ttf" ]; then
     install -D -m 0644 "$INTER/MaterialIcons-Regular.ttf" "$STAGE/usr/share/fonts/truetype/material/MaterialIcons-Regular.ttf"
+    part="${FONTS_COMMON:-}/MaterialIcons-Regular.common.ttf"
+    if [ -n "${FONTS_COMMON:-}" ] && [ -f "$part" ]; then
+        install -D -m 0644 "$part" "$STAGE/usr/share/fonts/truetype/material/MaterialIcons-Regular.common.ttf"
+    fi
     install -D -m 0644 "$INTER/LICENSE-MaterialIcons" "$STAGE/usr/share/fonts/truetype/material/LICENSE"
 fi
 

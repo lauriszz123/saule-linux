@@ -267,6 +267,10 @@ INTER_FONTS  = $(if $(INTER),$(addprefix $(INTER)/,Inter-Regular.ttf Inter-Mediu
 # few hundred characters most text is made of, which is all a program
 # reads of a font as it starts.
 FONTS_COMMON ?= $(BUILD)/fonts
+# Where the icons the programs name are read from, for the icon font's
+# common part (scripts/common-icons.sh): uikit as the apps are built with
+# it, the window manager and the apps.
+UIKIT_SRC ?= $(firstword $(wildcard $(HOME)/.saule/packages/github.com/lauriszz123/saule-uikit/main/src) $(wildcard ../saule-uikit/src))
 
 # KVM when this user may use it (members of the `kvm` group may), plain
 # emulation otherwise.
@@ -450,6 +454,7 @@ image-apps:
 	$(SAULE) build agents/search -o $(SEARCH_AGENT) --shared=$(RUNTIME)
 
 initramfs: init session image-apps $(GEN_CPIO)
+	$(if $(INTER),scripts/common-icons.sh $(FONTS_COMMON) $(INTER)/MaterialIcons-Regular.ttf $(UIKIT_SRC) $(WM)/src $(WM)/api/src $(addsuffix /src,$(APPS)))
 	@test "$(DEBUG)" != 1 -o -n "$(BUSYBOX)" || { echo "DEBUG=1 needs busybox (apt install busybox-static) or BUSYBOX=/path"; exit 1; }
 	@test "$(TOOLS)" != 1 -o -n "$(BUSYBOX)" || { echo "TOOLS=1 needs busybox (apt install busybox-static) or BUSYBOX=/path; TOOLS=0 builds without"; exit 1; }
 	STAGE=$(BUILD)/rootfs GEN_INIT_CPIO=$(GEN_CPIO) INIT=$(INIT) SESSION=$(SESSION) \
