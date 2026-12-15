@@ -11,7 +11,9 @@
 #
 #   base/                    in every system's `disk/<version>/`
 #     modules/<release>/     the kernel's modules, compressed, with
-#                            modules.dep and modules.alias
+#                            modules.dep and modules.alias; and in
+#                            extra/, Broadcom's Wi-Fi driver
+#                            (scripts/build-wl.sh)
 #     firmware/nvidia/       what nouveau loads (Maxwell 2 on), compressed
 #     graphics.list          which graphics files a chip takes
 #   amd/                     the Radeons' firmware: radeon's and amdgpu's
@@ -81,6 +83,10 @@ release=$(cat "$kout/include/config/kernel.release")
 staged=$out/modules-stage
 rm -rf "$staged" "$out/base"
 make -s -C "$ksrc" O="$kout" INSTALL_MOD_PATH="$staged" INSTALL_MOD_STRIP=1 modules_install
+# Broadcom's own Wi-Fi driver beside them, and the module lists made again
+# with it in them.
+"$here/build-wl.sh" "$ksrc" "$kout" "$staged"
+depmod -b "$staged" "$release"
 mkdir -p "$out/base/modules"
 cp -a "$staged/lib/modules/$release" "$out/base/modules/"
 rm -f "$out/base/modules/$release/build" "$out/base/modules/$release/source"

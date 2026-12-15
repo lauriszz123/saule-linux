@@ -44,6 +44,7 @@ mod console;
 mod disk;
 mod failure;
 mod firmware;
+mod broadcom;
 mod graphics;
 mod groups;
 mod installer;
@@ -134,6 +135,9 @@ fn main() {
     // A PC's AMD and NVIDIA chips, their drivers read from the disk, before
     // the session draws on the screen (`graphics/`).
     graphics::start();
+    // Broadcom's own Wi-Fi driver, for the chips no open one runs (a Mac's
+    // BCM4331, BCM4360): from the same disk (`broadcom.rs`).
+    broadcom::start();
     // Then what was installed since: anything waiting installed, and its
     // commands linked in after the system's own.
     if !cmdline.installer && storage::mounted() {
