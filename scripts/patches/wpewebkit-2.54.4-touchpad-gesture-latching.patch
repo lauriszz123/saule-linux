@@ -1,0 +1,25 @@
+--- a/Source/WebKit/Shared/wpe/WebEventFactoryWPE.cpp
++++ b/Source/WebKit/Shared/wpe/WebEventFactoryWPE.cpp
+@@ -177,7 +177,21 @@
+ 
+ WebWheelEvent WebEventFactory::createWebWheelEvent(WPEEvent* event)
+ {
+-    auto phase = wpe_event_scroll_is_stop(event) ? WebWheelEvent::Phase::Ended : WebWheelEvent::Phase::Changed;
++    // Saule: a touchpad's scroll after a pause begins a gesture. The
++    // threaded scrolling tree latches a gesture to the box it began in
++    // only from its Began event: without one, scrolling a page's sidebar
++    // to its end went on to scroll the page.
++    static MonotonicTime lastTouchpadScroll;
++    auto phase = WebWheelEvent::Phase::Changed;
++    if (wpe_event_scroll_is_stop(event)) {
++        phase = WebWheelEvent::Phase::Ended;
++        lastTouchpadScroll = { };
++    } else if (wpe_event_scroll_has_precise_deltas(event) && wpe_event_get_input_source(event) == WPE_INPUT_SOURCE_TOUCHPAD) {
++        auto now = MonotonicTime::now();
++        if (now - lastTouchpadScroll > 150_ms)
++            phase = WebWheelEvent::Phase::Began;
++        lastTouchpadScroll = now;
++    }
+     return createWebWheelEvent(event, phase);
+ }
+ 
