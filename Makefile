@@ -155,7 +155,7 @@ BOOT_OPTIONS ?= quiet loglevel=3
 #
 # And each Saule program keeps a profile of where its time goes, which a
 # report collects (`saule.env.SAULE_PROFILE`, a file each in /tmp).
-STICK_OPTIONS ?= saule.env.SHINE_TRACE_FRAMES=1 saule.env.SHINE_TRACE_PRESENT=1 \
+STICK_OPTIONS ?= saule.env.SHINE_TRACE_FRAMES=1 saule.env.SHINE_TRACE_PRESENT=1 saule.env.SHINE_TRACE_SLOW=50 \
 	saule.env.SAULE_PROFILE=/tmp/saule-profile-%p.txt \
 	intel_idle.max_cstate=2 processor.max_cstate=2
 # The graphics driver packs the stick carries: every one that is built

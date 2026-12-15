@@ -43,9 +43,13 @@ pub const USER: &str = "display";
 /// removed by hand (`sudo touch /data/system/diagnose`), read at the start.
 pub const DIAGNOSE: &str = "/data/system/diagnose";
 
-/// What [`DIAGNOSE`] switches on.
+/// What [`DIAGNOSE`] switches on. A frame of 50 ms or more is written out
+/// on its own, with the calls it spent its time in: at Shine's own 100 ms,
+/// the 50–90 ms frames of a tablet's app switcher (as the window manager's
+/// flight recorder counts slow) were only in the averages.
 const DIAGNOSTICS: &[(&str, &str)] = &[
     ("SHINE_TRACE_FRAMES", "1"),
+    ("SHINE_TRACE_SLOW", "50"),
     ("SAULE_PROFILE", "/tmp/saule-profile-%p.txt"),
 ];
 
@@ -144,6 +148,7 @@ mod tests {
             cmdline.env,
             vec![
                 ("SHINE_TRACE_FRAMES".to_string(), "/tmp/frames".to_string()),
+                ("SHINE_TRACE_SLOW".to_string(), "50".to_string()),
                 ("SAULE_PROFILE".to_string(), "/tmp/saule-profile-%p.txt".to_string()),
             ]
         );
