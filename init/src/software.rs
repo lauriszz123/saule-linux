@@ -541,6 +541,31 @@ fn bind(from: &Path, at: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `/var/tmp`, which /var, in memory, has none of: where programs keep
+/// what is too big for /tmp or has to outlast a start (Flatpak downloads
+/// into it, and fails without it). On the data disk where there is one
+/// (`data`), linked from /var/tmp; in memory otherwise. Open to every
+/// account, each keeping to its own files, as /tmp is.
+pub fn place_var_tmp(data: Option<&Path>, var: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let at = var.join("tmp");
+    let folder = match data {
+        Some(data) => data.join("var/tmp"),
+        None => at.clone(),
+    };
+    if let Err(error) = fs::create_dir_all(&folder) {
+        log::warn(&format!("software: could not make {}: {error}", folder.display()));
+        return;
+    }
+    let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o1777));
+    if folder != at && fs::symlink_metadata(&at).is_err() {
+        let _ = fs::create_dir_all(var);
+        if let Err(error) = symlink(&folder, &at) {
+            log::warn(&format!("software: could not link {}: {error}", at.display()));
+        }
+    }
+}
+
 pub fn link_missing(from: &Path, into: &Path) {
     let Ok(entries) = fs::read_dir(from) else {
         return;
@@ -557,6 +582,27 @@ pub fn link_missing(from: &Path, into: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn var_tmp_is_on_the_data_disk_or_else_in_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("saule-var-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let var = base.join("var");
+        place_var_tmp(Some(&data), &var);
+        let linked = fs::read_link(var.join("tmp")).unwrap();
+        assert_eq!(linked, data.join("var/tmp"));
+        let mode = fs::metadata(&linked).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o1777);
+
+        let memory = base.join("memory");
+        place_var_tmp(None, &memory);
+        let made = fs::symlink_metadata(memory.join("tmp")).unwrap();
+        assert!(made.is_dir());
+        assert_eq!(made.permissions().mode() & 0o7777, 0o1777);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn only_what_the_installed_programs_have_too_is_let_go_of() {

@@ -121,6 +121,12 @@ fn main() {
         if storage::mounted() {
             software::attach();
         }
+    }
+    // /var/tmp, for Flatpak and the rest, before anything starts that
+    // could want it.
+    let data = (!cmdline.installer && storage::mounted()).then(|| std::path::Path::new(software::ROOT));
+    software::place_var_tmp(data, std::path::Path::new("/var"));
+    if !cmdline.installer {
         system::start();
     }
     // Room beyond the memory there is: in memory compressed, and on the
