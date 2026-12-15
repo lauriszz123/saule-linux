@@ -48,6 +48,7 @@
 pub(crate) mod load;
 mod nvidia;
 mod plan;
+mod wake;
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -156,7 +157,16 @@ pub fn start() {
         };
         if result.is_ok() && !matches!(planned.driver, Driver::Nothing) {
             if laptop {
-                power_off_when_idle(&chip.address);
+                let awake = fs::read_to_string(wake::AWAKE).unwrap_or_default();
+                if wake::kept_on(&awake, &chip.id()) {
+                    // It did not wake from sleep once: never let sleep.
+                    let control = Path::new(BUS).join(&chip.address).join("power/control");
+                    let _ = fs::write(control, "on");
+                } else {
+                    wake::keep_port_powered(Path::new(BUS), &chip.address);
+                    power_off_when_idle(&chip.address);
+                    wake::watch(Path::new(BUS), &chip.address, &chip.id());
+                }
             }
             if chip.screen {
                 wait_for_screen(&chip.address);
