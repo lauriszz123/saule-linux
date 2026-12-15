@@ -13,7 +13,8 @@
 # outlines, widths and kerning are copied, not remade.
 #
 # Kept: Latin with its accented letters, punctuation, currency, the signs
-# and arrows keys and menus are labelled with, box drawing and shapes:
+# and arrows keys and menus are labelled with, box drawing and shapes, and
+# every other character the system's programs draw:
 # some seven hundred outlines of the six thousand. Greek, Cyrillic,
 # mathematics and the rest stay in the whole file.
 #
@@ -34,6 +35,9 @@ RANGES="$RANGES,U+21B5,U+21E5,U+21E7,U+21EA,U+2212,U+221E,U+2248,U+2260"
 RANGES="$RANGES,U+2264,U+2265,U+2303,U+2318,U+2325,U+2326,U+232B,U+238B"
 RANGES="$RANGES,U+23CE,U+23CF,U+2500-259F,U+25A0-25FF,U+2605,U+2606"
 RANGES="$RANGES,U+2713-2717,U+FFFD"
+# Drawn by the system's own programs: the keyboard's hide key (⌨),
+# Preview's check boxes (☐ ☑), the touch layout editor's pad (✛).
+RANGES="$RANGES,U+2328,U+2610,U+2611,U+271B"
 # Other characters for these fonts, where asked (scripts/common-icons.sh).
 RANGES=${COMMON_RANGES:-$RANGES}
 

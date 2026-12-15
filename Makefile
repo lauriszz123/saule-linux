@@ -66,6 +66,8 @@ APP     ?= $(if $(wildcard $(WM)/saule.config),$(WM),session)
 # launcher opens. By default every app in ../saule-linux-apps, the ones that
 # ship with the system (one project per folder); APPS="…" for others.
 APPS_REPO ?= ../saule-linux-apps
+# uikit's sources, for the characters its views draw (scripts/common-chars.py).
+UIKIT   ?= ../saule-uikit
 APPS    ?= $(patsubst %/saule.config,%,$(wildcard $(APPS_REPO)/*/saule.config))
 
 # Where cargo leaves a crate's build: the crate's own target/, or
@@ -407,8 +409,10 @@ init:
 	scripts/fetch-sound-firmware.sh $(SOUND_FIRMWARE)
 	$(if $(INTER),scripts/fetch-fonts.sh $(INTER))
 	$(if $(FONTS),scripts/common-fonts.sh $(FONTS_COMMON) $(FONTS) $(INTER_FONTS))
+	scripts/common-chars.py $(WM) $(UIKIT) $(APPS_REPO)
 
 test:
+	scripts/common-chars.py $(WM) $(UIKIT) $(APPS_REPO)
 	cd init && cargo test
 	cd install && cargo test
 	cd system && cargo test
