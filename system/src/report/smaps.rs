@@ -73,33 +73,74 @@ fn kind_of<'a>(kinds: &'a mut Kinds, name: &str) -> &'a mut u64 {
     }
 }
 
+/// A mapping with no file: what of it is resident and what it reserves
+/// (its own size and the unusable reserve right after it, as a thread's
+/// heap keeps), in kilobytes. A thread's stack reserves hundreds of
+/// megabytes; a heap a multiple of 64; a picture just itself.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Block {
+    pub resident: u64,
+    pub reserved: u64,
+    /// Where it ends, for the reserve after it.
+    end: u64,
+}
+
 /// `smaps` summed by kind, and the largest single mappings with no file
-/// (a picture kept, an atlas), biggest first.
-pub(crate) fn kinds(smaps: &str) -> (Kinds, Vec<u64>) {
+/// (a thread's heap, a picture kept), biggest first.
+pub(crate) fn kinds(smaps: &str) -> (Kinds, Vec<Block>) {
     let mut kinds = Kinds::default();
-    let mut largest: Vec<u64> = Vec::new();
+    let mut largest: Vec<Block> = Vec::new();
+    // The mapping being read: its name, where it ends, whether it can be
+    // used at all (a reserve cannot), and its size.
     let mut name = String::new();
+    let (mut end, mut usable, mut size) = (0u64, true, 0u64);
     for line in smaps.lines() {
         let mut words = line.split_whitespace();
         let Some(first) = words.next() else { continue };
         // A mapping's first line: "start-end perms offset dev inode [name]".
         if first.contains('-') && !first.ends_with(':') {
+            let before = end;
+            let (from, to) = first.split_once('-').unwrap_or(("0", "0"));
+            let from = u64::from_str_radix(from, 16).unwrap_or(0);
+            end = u64::from_str_radix(to, 16).unwrap_or(0);
+            usable = !words.next().unwrap_or("").starts_with("---");
             name = line
                 .split_whitespace()
                 .skip(5)
                 .collect::<Vec<_>>()
                 .join(" ");
+            // A reserve right after a block with no file is that block's.
+            if !usable && name.is_empty() && from == before && from > 0 {
+                if let Some(block) = largest.last_mut().filter(|b| b.end == from) {
+                    block.reserved += (end - from) / 1024;
+                }
+            }
             continue;
         }
-        if first == "Rss:" {
-            let kb: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            if name.is_empty() && kb > 0 {
-                largest.push(kb);
+        let kb = || -> u64 {
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        match first {
+            "Size:" => size = kb(),
+            "Rss:" if usable => {
+                let rss = kb();
+                if name.is_empty() {
+                    largest.push(Block {
+                        resident: rss,
+                        reserved: size,
+                        end,
+                    });
+                }
+                *kind_of(&mut kinds, &name) += rss;
             }
-            *kind_of(&mut kinds, &name) += kb;
+            _ => {}
         }
     }
-    largest.sort_unstable_by(|a, b| b.cmp(a));
+    largest.retain(|b| b.resident > 0);
+    largest.sort_unstable_by_key(|b| std::cmp::Reverse(b.resident));
     largest.truncate(4);
     (kinds, largest)
 }
@@ -126,7 +167,12 @@ pub(crate) fn saule_programs(proc: &Path) -> String {
             continue;
         }
         let mb = |kb: u64| kb as f64 / 1024.0;
-        let largest: Vec<String> = largest.iter().map(|kb| format!("{:.1}", mb(*kb))).collect();
+        // Each as resident/reserved: 23.0/64.0 is a thread's heap, 0.1/451
+        // a stack, 9.4/9.4 a picture.
+        let largest: Vec<String> = largest
+            .iter()
+            .map(|b| format!("{:.1}/{:.0}", mb(b.resident), mb(b.reserved)))
+            .collect();
         let name: String = command
             .rsplit('/')
             .next()
@@ -175,7 +221,11 @@ Rss:                1500 kB
 7f0000000000-7f0000400000 rw-p 00000000 00:00 0
 Size:               4096 kB
 Rss:                4096 kB
-7f0000400000-7f0000500000 rw-p 00000000 00:00 0
+7f0000400000-7f0004000000 ---p 00000000 00:00 0
+Size:              61440 kB
+Rss:                   0 kB
+7f0005000000-7f0005100000 rw-p 00000000 00:00 0
+Size:               1024 kB
 Rss:                 300 kB
 7f0001000000-7f0001100000 rw-s 00000000 00:06 12                         /dev/dri/renderD128
 Rss:                 800 kB
@@ -206,7 +256,10 @@ Rss:                  40 kB
                 other: 900,
             }
         );
-        assert_eq!(largest, vec![4096, 300]);
+        // The heap with the reserve after it, 64 MB in all; the other block
+        // just itself.
+        let blocks: Vec<(u64, u64)> = largest.iter().map(|b| (b.resident, b.reserved)).collect();
+        assert_eq!(blocks, vec![(4096, 65536), (300, 1024)]);
     }
 
     #[test]
@@ -214,7 +267,9 @@ Rss:                  40 kB
         assert!(is_saule("/bin/saule run /bin/session"));
         assert!(is_saule("saule run settings"));
         assert!(!is_saule("/usr/bin/alsaloop -C hw:7,1,0 -P saule_card"));
-        assert!(!is_saule("/usr/bin/dbus-daemon --config-file=/run/user/1000/saule-bus.conf"));
+        assert!(!is_saule(
+            "/usr/bin/dbus-daemon --config-file=/run/user/1000/saule-bus.conf"
+        ));
         assert!(!is_saule("/sbin/saule-system display lrc"));
         assert!(!is_saule("/bin/saule-wayland"));
     }
