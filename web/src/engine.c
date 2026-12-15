@@ -1298,9 +1298,22 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
      * its garbage, from 70% of that (410 MB), looked at every 10 s: by
      * default from a third and half of all of it, every 30 s, and a page
      * of 850 MB on 1 GB had the computer swapping. */
+    /* Under 1.5 GB (a tablet of 900 MB, where the window manager and an
+     * app already hold half of it) a page has 45% of memory (400 MB):
+     * caches given back from a third of that, all it can from half, looked
+     * at every 5 s, and the page ended beyond it, as Safari on an iPad
+     * does: the app says it was reloaded for using too much memory. Above
+     * 400 MB on 900 MB the computer swapped half a gigabyte and stalled. */
     WebKitMemoryPressureSettings *pressure = NULL;
     unsigned mb = memory_mb();
-    if (small && mb > 0) {
+    if (small && mb > 0 && mb < 1536) {
+        pressure = webkit_memory_pressure_settings_new();
+        webkit_memory_pressure_settings_set_memory_limit(pressure, MAX(mb * 45 / 100, 256));
+        webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.33);
+        webkit_memory_pressure_settings_set_strict_threshold(pressure, 0.5);
+        webkit_memory_pressure_settings_set_kill_threshold(pressure, 1.0);
+        webkit_memory_pressure_settings_set_poll_interval(pressure, 5.0);
+    } else if (small && mb > 0) {
         pressure = webkit_memory_pressure_settings_new();
         webkit_memory_pressure_settings_set_memory_limit(pressure, MAX(mb * 6 / 10, 256));
         webkit_memory_pressure_settings_set_conservative_threshold(pressure, 0.45);
@@ -1312,7 +1325,10 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
         NULL));
     if (pressure)
         webkit_memory_pressure_settings_free(pressure);
-    webkit_web_context_set_cache_model(the_context, WEBKIT_CACHE_MODEL_WEB_BROWSER);
+    /* Under 1.5 GB, no pages kept whole for Back and a small memory cache:
+     * a page kept for Back is a whole page's memory more. */
+    webkit_web_context_set_cache_model(the_context,
+        small && mb > 0 && mb < 1536 ? WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER : WEBKIT_CACHE_MODEL_WEB_BROWSER);
     return 1;
 }
 
