@@ -115,10 +115,7 @@ pub(crate) fn saule_programs(proc: &Path) -> String {
         let command = fs::read(entry.path().join("cmdline")).unwrap_or_default();
         let command = String::from_utf8_lossy(&command).replace('\0', " ");
         let command = command.trim();
-        if !command.contains("saule")
-            || command.contains("saule-system")
-            || command.contains("saule-wayland")
-        {
+        if !is_saule(command) {
             continue;
         }
         let Ok(smaps) = fs::read_to_string(entry.path().join("smaps")) else {
@@ -158,6 +155,13 @@ pub(crate) fn saule_programs(proc: &Path) -> String {
         let _ = writeln!(text, "{row}");
     }
     text
+}
+
+/// Whether `command` (a process's command line) runs on `saule`: its
+/// program is `saule` itself, not one with "saule" in its arguments.
+fn is_saule(command: &str) -> bool {
+    let program = command.split(' ').next().unwrap_or_default();
+    program == "saule" || program.ends_with("/saule")
 }
 
 #[cfg(test)]
@@ -203,6 +207,16 @@ Rss:                  40 kB
             }
         );
         assert_eq!(largest, vec![4096, 300]);
+    }
+
+    #[test]
+    fn only_programs_run_by_saule_are_saule_programs() {
+        assert!(is_saule("/bin/saule run /bin/session"));
+        assert!(is_saule("saule run settings"));
+        assert!(!is_saule("/usr/bin/alsaloop -C hw:7,1,0 -P saule_card"));
+        assert!(!is_saule("/usr/bin/dbus-daemon --config-file=/run/user/1000/saule-bus.conf"));
+        assert!(!is_saule("/sbin/saule-system display lrc"));
+        assert!(!is_saule("/bin/saule-wayland"));
     }
 
     #[test]
