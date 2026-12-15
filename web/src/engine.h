@@ -24,6 +24,7 @@ typedef struct SwPage SwPage;
 #define SW_MOVE 2
 #define SW_CANCEL 3
 
+int sw_prepare(const char *cache_dir, const char *render_node);
 int sw_start(const char *data_dir, const char *cache_dir, const char *downloads, const char *render_node);
 int sw_gpu(void);
 int sw_buffers_linear(void);

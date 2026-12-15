@@ -28,7 +28,7 @@
 # with the Ubuntu libraries it needs, as the stick's other packages are.
 # The Saule package opens it when an app starts the engine.
 #
-# Usage: build-wpe.sh [deps|configure|build|install|engine|package|all]
+# Usage: build-wpe.sh [deps|configure|build|install|engine|test|package|all]
 #        (default: all)
 #   JOBS=n   parallel compiles (default 6: WebKit's unified sources take
 #            about 1.5 GB each)
@@ -164,11 +164,25 @@ engine() {
             -I/out/usr/include/wpe-webkit-2.0 -I/out/usr/include/wpe-webkit-2.0/wpe-platform \
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             -I/usr/include/libsoup-3.0 -I/usr/include/libdrm -I/usr/include/gstreamer-1.0 \
-            /web/engine.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
+            /web/engine.c /web/video.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
             -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
             -Wl,-z,defs -Wl,--as-needed
     strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
     echo "engine: $out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
+}
+
+# web/tests/video_test.c, against the tree the engine is built in.
+test_engine() {
+    local web=$here/web
+    bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
+        --bind "$root" / --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$web" /web \
+        --setenv PATH /usr/bin:/usr/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+        --chdir /tmp \
+        sh -c 'gcc -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -I/usr/include/gstreamer-1.0 \
+            /web/tests/video_test.c /web/src/video.c -o /tmp/video_test \
+            -lgstreamer-1.0 -lgobject-2.0 -lglib-2.0 && /tmp/video_test'
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with
@@ -222,7 +236,8 @@ case $what in
     build) compile ;;
     install) install ;;
     engine) engine ;;
+    test) test_engine ;;
     package) package ;;
     all) fetch; deps; configure; compile; install; engine; package ;;
-    *) echo "usage: $0 [deps|configure|build|install|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [deps|configure|build|install|engine|test|package|all]" >&2; exit 2 ;;
 esac

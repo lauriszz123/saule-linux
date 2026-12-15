@@ -600,6 +600,9 @@ web/                     webengine (Rust, a native package): the web
                          engine for the Web app (see "Web")
   src/engine.c           the engine library: WPE WebKit's platform
                          "saule", in the saule-webkit package
+  src/video.c            GStreamer made ready for its video, on a
+                         thread of its own (tests/video_test.c,
+                         `scripts/build-wpe.sh test`)
 pdf/                     saule-pdf (Rust): a page of a PDF as a picture,
                          for Preview (hayro draws it)
 system/                  saule-system (Rust): what the session asks the

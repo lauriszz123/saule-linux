@@ -33,6 +33,7 @@
 
 #define _GNU_SOURCE
 #include "engine.h"
+#include "video.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -47,7 +48,6 @@
 #include <epoxy/egl.h>
 #include <gbm.h>
 #include <glib/gstdio.h>
-#include <gst/gst.h>
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 
@@ -324,56 +324,6 @@ static WebKitUserContentManager *page_content(void)
         webkit_user_script_unref(script);
     }
     return content;
-}
-
-/* GStreamer's list of what it has, kept in the app's cache under a name
- * of when the system's plugins and graphics drivers last changed, and
- * made here, in the app's own process, which sees the graphics chip: a
- * list made where VA-API found no chip, or before its driver was
- * installed, was kept and read by every page after, which then decoded
- * all video on the processor. Which of VA-API's decoders there are is
- * said where a report finds it. */
-static void prepare_video(const char *cache_dir)
-{
-    if (!g_getenv("GST_REGISTRY") && cache_dir && *cache_dir) {
-        GStatBuf plugins = { 0 }, drivers = { 0 };
-        g_stat("/usr/lib/x86_64-linux-gnu/gstreamer-1.0", &plugins);
-        g_stat("/usr/lib/x86_64-linux-gnu/dri", &drivers);
-        char *dir = g_build_filename(cache_dir, "gstreamer", NULL);
-        g_mkdir_with_parents(dir, 0700);
-        char *name = g_strdup_printf("registry-%ld-%ld.bin", (long)plugins.st_mtime, (long)drivers.st_mtime);
-        /* Older lists go. */
-        GDir *folder = g_dir_open(dir, 0, NULL);
-        if (folder) {
-            const char *entry;
-            while ((entry = g_dir_read_name(folder))) {
-                if (g_str_has_prefix(entry, "registry-") && strcmp(entry, name) != 0) {
-                    char *old = g_build_filename(dir, entry, NULL);
-                    g_unlink(old);
-                    g_free(old);
-                }
-            }
-            g_dir_close(folder);
-        }
-        char *path = g_build_filename(dir, name, NULL);
-        g_setenv("GST_REGISTRY", path, TRUE);
-        g_free(path);
-        g_free(name);
-        g_free(dir);
-    }
-    gst_init(NULL, NULL);
-    static const char *decoders[] = { "vah264dec", "vah265dec", "vavp8dec", "vavp9dec", "vaav1dec" };
-    GString *found = g_string_new(NULL);
-    for (unsigned i = 0; i < G_N_ELEMENTS(decoders); i++) {
-        GstElementFactory *factory = gst_element_factory_find(decoders[i]);
-        if (factory) {
-            g_string_append_printf(found, "%s%s", found->len ? " " : "", decoders[i]);
-            gst_object_unref(factory);
-        }
-    }
-    g_printerr("web: video decoded on the graphics chip: %s\n",
-        found->len ? found->str : "none (no VA-API decoder: the processor decodes)");
-    g_string_free(found, TRUE);
 }
 
 /* A setting of WebKit's that is not in its API, by name, turned off. */
@@ -1223,6 +1173,17 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
 /* The API                                                                  */
 /* ---------------------------------------------------------------------- */
 
+/* What sw_start needs that takes long, begun on a thread of its own so
+ * that the app's window goes on meanwhile: GStreamer's list of what it
+ * has, made again after an update (video.c). Asked again until it says
+ * 1; then sw_start goes on at once. */
+int sw_prepare(const char *cache_dir, const char *render_node)
+{
+    if (the_display || !(render_node && *render_node) || !paints_on_gpu())
+        return 1;
+    return video_prepare(cache_dir);
+}
+
 int sw_start(const char *data_dir, const char *cache_dir, const char *downloads, const char *render_node)
 {
     if (the_display)
@@ -1241,13 +1202,10 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     /* What the page processes start with, read as they start: set before
      * the first. Not where they are set already, to try another. */
     small = small_computer();
-    /* A video decoded on the chip where it can be: VA-API's decoders
-     * before the processor's (an absent one is passed over). */
-    if (gpu_paints) {
-        g_setenv("GST_PLUGIN_FEATURE_RANK",
-            "vah264dec:MAX,vah265dec:MAX,vavp8dec:MAX,vavp9dec:MAX,vaav1dec:MAX,vampeg2dec:MAX", FALSE);
-        prepare_video(cache_dir);
-    }
+    /* GStreamer ready for video on the chip (video.c): made already by
+     * sw_prepare, or now, before the pages that read its list. */
+    if (gpu_paints)
+        video_wait(cache_dir);
     if (small) {
         g_setenv("JSC_useFTLJIT", "false", FALSE);
         /* A video's data kept ahead and behind: WebKit's own is 300 MB,

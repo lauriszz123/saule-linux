@@ -282,6 +282,27 @@ fn start(data: String, cache: String, downloads: String, render_node: String) ->
     ok
 }
 
+/// What starting the engine takes long, begun on a thread of the engine's
+/// own, with its cache and render node as `start` is given them: GStreamer
+/// looking at every plugin again after an update (6 s on a tablet's Atom).
+/// Asked again until true; then `start` goes on at once. True too where
+/// there is nothing to begin: no engine (`start` says why), or one from
+/// before this.
+#[saule_export(class = "Web")]
+fn prepare(cache: String, render_node: String) -> bool {
+    if started() || load().is_err() {
+        return true;
+    }
+    let Some(at) = optional(c"sw_prepare") else {
+        return true;
+    };
+    let (cache, node) = (c_text(&cache), c_text(&render_node));
+    // SAFETY: the engine's `int sw_prepare(const char *, const char *)`;
+    // the strings live through the call.
+    let prepare = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *const c_char) -> c_int>(at) };
+    unsafe { prepare(cache.as_ptr(), node.as_ptr()) != 0 }
+}
+
 /// A function of the engine's that one from before it does not have:
 /// found the first time it is asked for, or none.
 fn optional(name: &'static std::ffi::CStr) -> Option<*mut c_void> {
