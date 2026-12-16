@@ -1,0 +1,5 @@
+[Default Applications]
+x-scheme-handler/http=saule-web.desktop
+x-scheme-handler/https=saule-web.desktop
+text/html=saule-web.desktop
+application/xhtml+xml=saule-web.desktop

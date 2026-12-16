@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Web
+Comment=Browse the web
+Exec=/bin/wmctl launch web %u
+Icon=web-browser
+Terminal=false
+NoDisplay=true
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;

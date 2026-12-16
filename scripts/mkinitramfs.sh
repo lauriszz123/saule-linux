@@ -254,6 +254,13 @@ if [ -n "${SYSTEM:-}" ]; then
     # Which fonts Linux apps' generic families are: saule-system puts it
     # among fontconfig's rules (system/src/tools.rs).
     install -D -m 0644 "$(dirname "$0")/../config/fonts.conf" "$STAGE/usr/share/saule/fonts.conf"
+    # Web as the system's browser, for Linux apps: a link an app opens
+    # (Epic Games' sign-in page) goes through the desktop portal, which
+    # opens it in the default browser, and with none showed a chooser
+    # of apps that could not open it.
+    for entry in "$(dirname "$0")"/../config/applications/*; do
+        install -D -m 0644 "$entry" "$STAGE/usr/share/applications/$(basename "$entry")"
+    done
     # Accounts of their own, kept on the data disk (system/accounts.sh).
     install -D -m 0755 "$(dirname "$0")/../system/accounts.sh" "$STAGE/sbin/adduser"
     for name in useradd deluser userdel; do
