@@ -45,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <epoxy/egl.h>
@@ -524,6 +525,9 @@ struct SwPage {
     GQueue events;
     WebKitScriptDialog *dialog;
     WebKitOptionMenu *options;
+    /* A file field clicked: the request, answered with
+       sw_page_choose_files. */
+    WebKitFileChooserRequest *files;
     gboolean fullscreen;
     /* A box on the page has the keyboard (what the app was told last). */
     gboolean editing;
@@ -1014,6 +1018,145 @@ static gboolean show_option_menu(WebKitWebView *web, WebKitOptionMenu *menu, Web
     return TRUE;
 }
 
+/* A page's file field clicked (an <input type=file>): the app asks which
+ * files, as "files MULTIPLE TYPES" (1 for more than one; the field's MIME
+ * types, commas between), and gives them with sw_page_choose_files. With
+ * nothing handling it WPE cancels it, and the click did nothing. */
+static gboolean run_file_chooser(WebKitWebView *web, WebKitFileChooserRequest *request, gpointer data)
+{
+    (void)web;
+    SwPage *page = data;
+    if (page->files) {
+        webkit_file_chooser_request_cancel(page->files);
+        g_object_unref(page->files);
+    }
+    page->files = g_object_ref(request);
+    const gchar *const *types = webkit_file_chooser_request_get_mime_types(request);
+    char *joined = types ? g_strjoinv(",", (gchar **)types) : g_strdup("");
+    page_event(page, "files\t%d\t%s", webkit_file_chooser_request_get_select_multiple(request) ? 1 : 0, joined);
+    g_free(joined);
+    return TRUE;
+}
+
+/* The files chosen for the field asked about, a path a line; "" for none
+ * (cancelled). */
+void sw_page_choose_files(SwPage *page, const char *paths)
+{
+    if (!page->files)
+        return;
+    if (!paths || !*paths) {
+        webkit_file_chooser_request_cancel(page->files);
+    } else {
+        gchar **list = g_strsplit(paths, "\n", -1);
+        webkit_file_chooser_request_select_files(page->files, (const gchar *const *)list);
+        g_strfreev(list);
+    }
+    g_clear_object(&page->files);
+}
+
+/* The most of a file dropped that is handed to the page: it goes over in
+ * the page's own script, as text. */
+#define MAX_DROPPED (64 * 1024 * 1024)
+
+/* What the page is given for files dropped on it, at (x, y) in its CSS
+ * pixels: as a browser gives files dragged from the desktop, a drag over
+ * what is there and a drop, with the files. A file field there has them
+ * chosen instead, as dropping on one does. */
+static const char DROP_SCRIPT[] =
+    "const dt = new DataTransfer();\n"
+    "const named = names.split('\\n'), typed = types.split('\\n'), held = contents.split('\\n');\n"
+    "for (let n = 0; n < count; n++) {\n"
+    "  const raw = atob(held[n]);\n"
+    "  const bytes = new Uint8Array(raw.length);\n"
+    "  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);\n"
+    "  dt.items.add(new File([bytes], named[n], {type: typed[n]}));\n"
+    "}\n"
+    "const at = document.elementFromPoint(x, y) || document.body;\n"
+    "if (at instanceof HTMLInputElement && at.type === 'file' && !at.disabled) {\n"
+    "  at.files = dt.files;\n"
+    "  at.dispatchEvent(new Event('input', {bubbles: true}));\n"
+    "  at.dispatchEvent(new Event('change', {bubbles: true}));\n"
+    "  return 'field';\n"
+    "}\n"
+    "const said = {bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt};\n"
+    "at.dispatchEvent(new DragEvent('dragenter', said));\n"
+    "at.dispatchEvent(new DragEvent('dragover', said));\n"
+    "at.dispatchEvent(new DragEvent('drop', said));\n"
+    "return 'dropped';\n";
+
+/* A drop's script done: said on the engine's error output where the page
+ * refused it. */
+static void dropped(GObject *web, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+    GError *error = NULL;
+    JSCValue *value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(web), result, &error);
+    if (error) {
+        g_printerr("saule-web: a drop: %s\n", error->message);
+        g_error_free(error);
+    }
+    g_clear_object(&value);
+}
+
+/* Files dropped on the page at (x, y), in its points: a path a line. */
+void sw_page_drop_files(SwPage *page, double x, double y, const char *paths)
+{
+    if (!paths || !*paths)
+        return;
+    /* Each file's name, MIME type and contents (base64), a line each: a
+     * script is given strings, not lists. */
+    GString *names = g_string_new(NULL), *types = g_string_new(NULL), *contents = g_string_new(NULL);
+    int count = 0;
+    gchar **list = g_strsplit(paths, "\n", -1);
+    for (gchar **path = list; *path; path++) {
+        if (!**path)
+            continue;
+        gchar *bytes = NULL;
+        gsize length = 0;
+        struct stat info;
+        if (stat(*path, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size > MAX_DROPPED
+            || !g_file_get_contents(*path, &bytes, &length, NULL))
+            continue;
+        gchar *kind = g_content_type_guess(*path, (const guchar *)bytes, MIN(length, 4096), NULL);
+        gchar *type = g_content_type_get_mime_type(kind);
+        gchar *name = g_path_get_basename(*path);
+        /* A name has no line break in it that survives: one would split it. */
+        g_strdelimit(name, "\r\n", ' ');
+        gchar *data = g_base64_encode((const guchar *)bytes, length);
+        const char *between = count ? "\n" : "";
+        g_string_append_printf(names, "%s%s", between, name);
+        g_string_append_printf(types, "%s%s", between, type ? type : "");
+        g_string_append_printf(contents, "%s%s", between, data);
+        g_free(data);
+        count++;
+        g_free(bytes);
+        g_free(kind);
+        g_free(type);
+        g_free(name);
+    }
+    g_strfreev(list);
+    if (!count) {
+        g_string_free(names, TRUE);
+        g_string_free(types, TRUE);
+        g_string_free(contents, TRUE);
+        return;
+    }
+    /* The page's points, as CSS pixels: its zoom taken off. */
+    double zoom = webkit_web_view_get_zoom_level(page->web);
+    if (zoom <= 0.0)
+        zoom = 1.0;
+    GVariantBuilder arguments;
+    g_variant_builder_init(&arguments, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&arguments, "{sv}", "count", g_variant_new_int32(count));
+    g_variant_builder_add(&arguments, "{sv}", "names", g_variant_new_take_string(g_string_free(names, FALSE)));
+    g_variant_builder_add(&arguments, "{sv}", "types", g_variant_new_take_string(g_string_free(types, FALSE)));
+    g_variant_builder_add(&arguments, "{sv}", "contents", g_variant_new_take_string(g_string_free(contents, FALSE)));
+    g_variant_builder_add(&arguments, "{sv}", "x", g_variant_new_double(x / zoom));
+    g_variant_builder_add(&arguments, "{sv}", "y", g_variant_new_double(y / zoom));
+    webkit_web_view_call_async_javascript_function(page->web, DROP_SCRIPT, -1,
+        g_variant_builder_end(&arguments), NULL, NULL, NULL, dropped, NULL);
+}
+
 static gboolean permission_request(WebKitWebView *web, WebKitPermissionRequest *request, gpointer data)
 {
     (void)web;
@@ -1402,6 +1545,7 @@ SwPage *sw_page_new(int width, int height, double scale)
     g_signal_connect(page->web, "close", G_CALLBACK(close_requested), page);
     g_signal_connect(page->web, "script-dialog", G_CALLBACK(script_dialog), page);
     g_signal_connect(page->web, "show-option-menu", G_CALLBACK(show_option_menu), page);
+    g_signal_connect(page->web, "run-file-chooser", G_CALLBACK(run_file_chooser), page);
     g_signal_connect(page->web, "permission-request", G_CALLBACK(permission_request), page);
     g_signal_connect(page->web, "context-menu", G_CALLBACK(context_menu), page);
     g_signal_connect(page->web, "web-process-terminated", G_CALLBACK(process_terminated), page);
@@ -1454,6 +1598,10 @@ void sw_page_free(SwPage *page)
     if (page->options) {
         webkit_option_menu_close(page->options);
         g_object_unref(page->options);
+    }
+    if (page->files) {
+        webkit_file_chooser_request_cancel(page->files);
+        g_object_unref(page->files);
     }
     SAULE_VIEW(page->view)->page = NULL;
     SAULE_TOPLEVEL(wpe_view_get_toplevel(page->view))->page = NULL;

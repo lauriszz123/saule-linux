@@ -64,6 +64,8 @@ void sw_page_focus(SwPage *page, int on);
 char *sw_page_next_event(SwPage *page);
 void sw_page_answer_dialog(SwPage *page, int ok, const char *text);
 void sw_page_choose_option(SwPage *page, int index);
+void sw_page_choose_files(SwPage *page, const char *paths);
+void sw_page_drop_files(SwPage *page, double x, double y, const char *paths);
 void sw_page_find(SwPage *page, const char *text, int backwards);
 void sw_page_run(SwPage *page, const char *script);
 void sw_page_ask(SwPage *page, const char *tag, const char *script);

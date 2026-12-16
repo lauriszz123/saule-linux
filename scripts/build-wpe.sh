@@ -171,7 +171,9 @@ engine() {
     echo "engine: $out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
 }
 
-# web/tests/video_test.c and memory_test.c, against the tree the engine is built in.
+# web/tests/video_test.c and memory_test.c, against the tree the engine is
+# built in; then files_test.c, on the engine and WebKit as installed in
+# $out (WebKit's processes where the library looks for them).
 test_engine() {
     local web=$here/web
     bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
@@ -185,6 +187,19 @@ test_engine() {
             -lgstreamer-1.0 -lgobject-2.0 -lglib-2.0 && /tmp/video_test &&
             gcc -O2 -std=gnu11 -Wall -Wextra -Werror /web/tests/memory_test.c /web/src/memory.c -o /tmp/memory_test &&
             /tmp/memory_test'
+    bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
+        --bind "$root" / --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$web" /web --bind "$out" /out \
+        --ro-bind "$out/usr/lib/x86_64-linux-gnu/wpe-webkit-2.0" /usr/lib/x86_64-linux-gnu/wpe-webkit-2.0 \
+        --setenv PATH /usr/bin:/usr/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+        --setenv LD_LIBRARY_PATH /out/usr/lib/x86_64-linux-gnu \
+        --setenv WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS 1 \
+        --chdir /tmp \
+        sh -c 'gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+            /web/tests/files_test.c -o /tmp/files_test \
+            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
+            /tmp/files_test'
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with

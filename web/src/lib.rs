@@ -188,6 +188,8 @@ engine_api! {
     sw_page_next_event(page: *mut SwPage) -> *mut c_char;
     sw_page_answer_dialog(page: *mut SwPage, ok: c_int, text: *const c_char) -> ();
     sw_page_choose_option(page: *mut SwPage, index: c_int) -> ();
+    sw_page_choose_files(page: *mut SwPage, paths: *const c_char) -> ();
+    sw_page_drop_files(page: *mut SwPage, x: f64, y: f64, paths: *const c_char) -> ();
     sw_page_find(page: *mut SwPage, text: *const c_char, backwards: c_int) -> ();
     sw_page_run(page: *mut SwPage, script: *const c_char) -> ();
     sw_page_ask(page: *mut SwPage, tag: *const c_char, script: *const c_char) -> ();
@@ -823,6 +825,20 @@ impl WebPage {
     /// nothing chosen.
     pub fn choose(&self, index: i64) {
         unsafe { sw_page_choose_option(self.page, index as c_int - 1) };
+    }
+
+    /// The files chosen for the file field the page asked about (the
+    /// event "files"), a path a line; "" cancels.
+    pub fn choose_files(&self, paths: &str) {
+        let paths = c_text(paths);
+        unsafe { sw_page_choose_files(self.page, paths.as_ptr()) };
+    }
+
+    /// Files dropped on the page at (`x`, `y`) in its points, a path a
+    /// line: what is there has them dropped on it, a file field chosen.
+    pub fn drop_files(&self, x: f64, y: f64, paths: &str) {
+        let paths = c_text(paths);
+        unsafe { sw_page_drop_files(self.page, x, y, paths.as_ptr()) };
     }
 
     /// Find `text` in the page, the next match (or the one before); ""
