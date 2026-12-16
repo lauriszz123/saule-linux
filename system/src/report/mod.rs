@@ -22,6 +22,7 @@
 //!   making yes|no            whether one is being made now; asked for
 //!                            again meanwhile, none more is
 
+mod apps;
 mod hardware;
 mod memory;
 mod processes;
@@ -403,6 +404,11 @@ fn gather(notes: &str) -> String {
         &read("/run/saule/system/tools"),
     ));
     text.push_str(&web_loaded(Path::new("/proc")));
+
+    section(&mut text, "What each app draws with, and who may open each controller");
+    text.push_str(&apps::drawing_loaded(Path::new("/proc")));
+    text.push_str(&apps::flatpak_gl(Path::new(crate::apps::FLATPAK_DIR)));
+    text.push_str(&apps::controller_files(Path::new("/dev"), Path::new("/sys"), &read("/etc/group")));
 
     section(&mut text, "Memory by program");
     text.push_str(&memory_by_program(Path::new("/proc")));
