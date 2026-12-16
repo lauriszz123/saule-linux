@@ -9,7 +9,12 @@
 //! - `||ads.example.com^`, `|https://x/`, `/banner/*.gif`: what a page
 //!   loads from such an address, blocked;
 //! - `$third-party`, `$script`, `$image`, `$domain=a.com|~b.com`: on which
-//!   pages, and what kind of thing;
+//!   pages, and what kind of thing. A rule that names no kind blocks what
+//!   a page loads (frames in it among them), never the page opened nor a
+//!   window it opens: those only with `$popup` (a window). Blocked whole,
+//!   a page opened from an address an ad list names (a file host, a link
+//!   shortener) showed "content blocked" in its place, and a download
+//!   button opening such a window did nothing;
 //! - `@@…`: an exception, the rules before it not applied (all exceptions
 //!   come after every block, as WebKit reads its list in order);
 //! - `##.ad-box`, `example.com##.banner`: parts of a page hidden.
@@ -196,7 +201,7 @@ fn network(line: &str) -> Option<(String, bool)> {
             }
         }
     }
-    if !not_kinds.is_empty() && kinds.is_empty() {
+    if kinds.is_empty() && (!not_kinds.is_empty() || !exception) {
         kinds = ALL_TYPES.iter().copied().filter(|k| !not_kinds.contains(k)).collect();
     }
     if !kinds.is_empty() {
@@ -227,9 +232,22 @@ fn network(line: &str) -> Option<(String, bool)> {
     ))
 }
 
-/// WebKit's kinds of thing a page loads.
-const ALL_TYPES: [&str; 11] =
-    ["document", "fetch", "font", "image", "media", "other", "ping", "popup", "script", "style-sheet", "websocket"];
+/// WebKit's kinds of thing a page loads: what a rule that names none
+/// blocks. Not the page opened (`top-document`) nor a window it opens
+/// (`popup`).
+const ALL_TYPES: [&str; 11] = [
+    "child-document",
+    "fetch",
+    "font",
+    "image",
+    "media",
+    "other",
+    "ping",
+    "script",
+    "style-sheet",
+    "svg-document",
+    "websocket",
+];
 
 /// An option's kind of thing as WebKit names it; None for an option this
 /// does not know, and the rule is left out.
@@ -241,7 +259,7 @@ fn resource_type(option: &str) -> Option<&'static str> {
         "font" => "font",
         "media" => "media",
         "xmlhttprequest" | "xhr" => "fetch",
-        "subdocument" | "frame" => "document",
+        "subdocument" | "frame" => "child-document",
         "popup" => "popup",
         "ping" | "beacon" => "ping",
         "websocket" => "websocket",
@@ -337,8 +355,27 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(
             json,
-            "[{\"trigger\":{\"url-filter\":\"^[^:]+://+([^:/]+\\\\.)?ads\\\\.example\\\\.com[^a-zA-Z0-9_.%-]\"},\"action\":{\"type\":\"block\"}}]"
+            "[{\"trigger\":{\"url-filter\":\"^[^:]+://+([^:/]+\\\\.)?ads\\\\.example\\\\.com[^a-zA-Z0-9_.%-]\",\"resource-type\":[\"child-document\",\"fetch\",\"font\",\"image\",\"media\",\"other\",\"ping\",\"script\",\"style-sheet\",\"svg-document\",\"websocket\"]},\"action\":{\"type\":\"block\"}}]"
         );
+    }
+
+    #[test]
+    fn a_page_opened_or_a_window_it_opens_is_never_blocked_unless_the_rule_says_so() {
+        // A file host an ad list names: what pages load from it blocked,
+        // the page itself opened, and a window opened to it.
+        let (rule, _) = network("||filehost.example^").unwrap();
+        assert!(!rule.contains("\"top-document\""));
+        assert!(!rule.contains("\"document\""));
+        assert!(!rule.contains("\"popup\""));
+        assert!(rule.contains("\"child-document\""));
+        // Windows only where the rule says so; frames as frames.
+        let (rule, _) = network("||popunder.example^$popup").unwrap();
+        assert!(rule.contains("\"resource-type\":[\"popup\"]"));
+        let (rule, _) = network("||ads.example^$subdocument").unwrap();
+        assert!(rule.contains("\"resource-type\":[\"child-document\"]"));
+        // An exception that names no kind still lets everything through.
+        let (rule, _) = network("@@||good.example^").unwrap();
+        assert!(!rule.contains("resource-type"));
     }
 
     #[test]
@@ -351,7 +388,7 @@ mod tests {
         );
         // Every kind but scripts.
         let (rule, _) = network("||cdn.ads.net^$~script").unwrap();
-        assert!(rule.contains("\"resource-type\":[\"document\",\"fetch\",\"font\",\"image\",\"media\",\"other\",\"ping\",\"popup\",\"style-sheet\",\"websocket\"]"));
+        assert!(rule.contains("\"resource-type\":[\"child-document\",\"fetch\",\"font\",\"image\",\"media\",\"other\",\"ping\",\"style-sheet\",\"svg-document\",\"websocket\"]"));
         // What WebKit cannot do: left out.
         assert!(network("||ads.com^$redirect=noopjs").is_none());
         assert!(network("/ads[0-9]+\\.js/").is_none());

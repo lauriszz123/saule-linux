@@ -1,4 +1,5 @@
-"""A server for downloads_test.c: /file.bin, 3 MB whose every byte is its
+"""A server for downloads_test.c and blockers_test.c: /picture, a page
+showing /pic.png; /file.bin, 3 MB whose every byte is its
 offset's low byte, sent slowly (64 KB every 50 ms) so that a download is
 still going when the test pauses it, with Range answered (206) as a
 server that lets a download go on does. Prints its port, then serves."""
@@ -10,12 +11,33 @@ import time
 SIZE = 3 * 1024 * 1024
 BODY = bytes(i & 0xFF for i in range(SIZE))
 ETAG = '"saule-test-1"'
+# A picture of one pixel, for blockers_test.c's page.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+    "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082"
+)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path == "/pic.png":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(PNG)))
+            self.end_headers()
+            self.wfile.write(PNG)
+            return
+        if self.path == "/picture":
+            page = (b"<img id=i src='/pic.png' onload=\"window.pic='loaded'\" "
+                    b"onerror=\"window.pic='blocked'\">")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if self.path == "/":
             page = b"<a id=f href='/file.bin'>file</a>"
             self.send_response(200)
