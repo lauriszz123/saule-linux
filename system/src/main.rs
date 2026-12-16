@@ -40,6 +40,7 @@
 //!   mute 0|1
 //!   input 0..100             the microphone's level; `input-mute 0|1`
 //!   output ID                play through `card:N` or `bt:ADDRESS`
+//!   microphone mute ID 0|1   mute an app recording (`microphone.rs`)
 //!   brightness 0..100        the screen's backlight (`backlight.rs`)
 //!   dim 1..100               how much of it the light has for now
 //!   screen on|off            its light on or off (a tablet's power button)
@@ -87,6 +88,7 @@ mod store;
 mod tools;
 mod send;
 mod update;
+mod microphone;
 mod watch;
 mod wifi;
 
@@ -106,6 +108,7 @@ fn main() {
     }
 
     let sound = sound::start();
+    let microphone = microphone::start(sound.clone());
     let backlight = backlight::start();
     let disks = disks::start(person.or(owner));
     let clock = clock::start();
@@ -142,6 +145,7 @@ fn main() {
             "bluetooth" => bluetooth.ask(rest),
             "update" => update.ask(rest),
             "graphics" => graphics.ask(rest),
+            "microphone" => microphone.ask(rest),
             "packages" => packages.ask(rest),
             "store" => store.ask(rest),
             // A package from a file can put anything anywhere, as root:

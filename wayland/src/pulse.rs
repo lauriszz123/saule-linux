@@ -37,7 +37,10 @@ fn socket() -> Option<PathBuf> {
 }
 
 /// What the server is started with: no configuration of its own, the
-/// socket, and one output, the system's default ALSA device.
+/// socket, the system's default ALSA device to play into and to record
+/// from (the microphone), each let go of after a few seconds unused so
+/// that other programs may open the card; and going on where there is
+/// no microphone (`--fail=no`), rather than leaving apps silent.
 pub fn arguments() -> Vec<String> {
     vec![
         "--daemonize=no".into(),
@@ -51,7 +54,10 @@ pub fn arguments() -> Vec<String> {
         // Flatpak hands the sandbox the socket and not the server's
         // cookie; the socket's folder is the person's own (0700).
         "--load=module-native-protocol-unix auth-anonymous=1".into(),
+        "--fail=no".into(),
         "--load=module-alsa-sink device=default sink_name=saule tsched=0".into(),
+        "--load=module-alsa-source device=default source_name=saule_microphone tsched=0".into(),
+        "--load=module-suspend-on-idle timeout=3".into(),
     ]
 }
 
@@ -111,6 +117,10 @@ mod tests {
         let args = arguments();
         assert!(args.contains(&"-n".to_string()), "no configuration of its own");
         assert!(args.iter().any(|a| a.starts_with("--load=module-alsa-sink device=default")));
+        // The microphone too, for apps that record, let go of when unused.
+        assert!(args.iter().any(|a| a.starts_with("--load=module-alsa-source device=default")));
+        assert!(args.iter().any(|a| a.starts_with("--load=module-suspend-on-idle")));
+        assert!(args.contains(&"--fail=no".to_string()), "a computer without a microphone still plays");
         assert!(args.iter().any(|a| a.starts_with("--load=module-native-protocol-unix")));
         assert!(args.contains(&format!("--exit-idle-time={IDLE}")));
         assert!(args.contains(&"--daemonize=no".to_string()));
