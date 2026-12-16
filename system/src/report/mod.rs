@@ -410,6 +410,9 @@ fn gather(notes: &str) -> String {
     text.push_str(&apps::flatpak_gl(Path::new(crate::apps::FLATPAK_DIR)));
     text.push_str(&apps::controller_files(Path::new("/dev"), Path::new("/sys"), &read("/etc/group")));
 
+    section(&mut text, "What Linux apps wrote in their own logs lately (games through Proton among them)");
+    text.push_str(&apps::recent_logs(Path::new("/data/home"), std::time::SystemTime::now()));
+
     section(&mut text, "Memory by program");
     text.push_str(&memory_by_program(Path::new("/proc")));
 

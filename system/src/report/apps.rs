@@ -1,8 +1,10 @@
 //! What apps draw with and read controllers through, for the report: the
 //! graphics driver each program loaded (a game on `libvulkan_lvp`, the
 //! processor's, is slow), the Flatpak add-ons that give its apps their
-//! drivers (NVIDIA's own, `GL.nvidia-…`), and who may open each
-//! controller's device files.
+//! drivers (NVIDIA's own, `GL.nvidia-…`), who may open each
+//! controller's device files, and what Linux apps wrote in their own logs
+//! lately: a game a launcher starts through Proton prints nowhere the
+//! session sees, and one that quit at once left no other trace.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -154,6 +156,68 @@ pub(super) fn controller_files(dev: &Path, sys: &Path, groups: &str) -> String {
     text
 }
 
+/// The most log files shown, newest first, and the lines of each.
+const LOGS_MOST: usize = 8;
+const LOG_LINES: usize = 60;
+/// How recent a log must be to be shown.
+const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+
+/// The ends of the log files Linux apps wrote in the last hours, under
+/// each home in `homes`: Flatpak apps' own folders (`.var/app/ID/…`,
+/// Epic Games' launcher's `logs/`), and Proton's (`steam-ID.log` in the
+/// home, written with `PROTON_LOG=1`).
+pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for home in fs::read_dir(homes).into_iter().flatten().flatten() {
+        let home = home.path();
+        logs_in(&home, 0, 0, now, &mut found);
+        for app in fs::read_dir(home.join(".var/app")).into_iter().flatten().flatten() {
+            logs_in(&app.path(), 0, 6, now, &mut found);
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut text = String::new();
+    for (_, path) in found.into_iter().take(LOGS_MOST) {
+        let body = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+        let lines: Vec<&str> = body.lines().collect();
+        let _ = writeln!(text, "{} (last {} of {} lines)", path.display(), lines.len().min(LOG_LINES), lines.len());
+        for line in &lines[lines.len().saturating_sub(LOG_LINES)..] {
+            let line: String = line.chars().take(300).collect();
+            let _ = writeln!(text, "  {line}");
+        }
+    }
+    if text.is_empty() {
+        text.push_str("no app wrote a log lately\n");
+    }
+    text
+}
+
+fn logs_in(
+    folder: &Path,
+    depth: usize,
+    deepest: usize,
+    now: std::time::SystemTime,
+    found: &mut Vec<(std::time::SystemTime, std::path::PathBuf)>,
+) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let path = entry.path();
+        if kind.is_dir() {
+            // Not a game's own files, nor Wine's whole C: drive.
+            let name = entry.file_name();
+            if depth < deepest && name != "pfx" && name != "drive_c" && name != "cache" {
+                logs_in(&path, depth + 1, deepest, now, found);
+            }
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "log") {
+            let Ok(changed) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            let recent = now.duration_since(changed).map(|age| age <= LOG_WITHIN).unwrap_or(true);
+            if recent {
+                found.push((changed, path));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +273,28 @@ mod tests {
             "/dev/hidraw0 people 600 Wireless Controller\n/dev/input/event20 people 660 Wireless Controller\n"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_linux_apps_logged_lately_is_shown_and_older_logs_are_not() {
+        let base = std::env::temp_dir().join(format!("saule-report-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let logs = base.join("lrc/.var/app/com.epicgames.launcher/data/com.epicgames.eglv2/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let game: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        fs::write(logs.join("game.log"), game).unwrap();
+        fs::write(base.join("lrc/steam-818447.log"), "err: wine: could not load kernel32.dll\n").unwrap();
+        fs::create_dir_all(base.join("lrc/.var/app/x/pfx")).unwrap();
+        fs::write(base.join("lrc/.var/app/x/pfx/wine.log"), "inside the prefix\n").unwrap();
+        let now = std::time::SystemTime::now();
+        let text = recent_logs(&base, now);
+        assert!(text.contains("game.log (last 60 of 100 lines)"), "{text}");
+        assert!(text.contains("  line 100\n") && !text.contains("  line 40\n"));
+        assert!(text.contains("could not load kernel32.dll"));
+        assert!(!text.contains("inside the prefix"));
+        // A day later, none of them is recent.
+        let later = now + std::time::Duration::from_secs(24 * 3600);
+        assert_eq!(recent_logs(&base, later), "no app wrote a log lately\n");
+        let _ = fs::remove_dir_all(&base);
     }
 }
