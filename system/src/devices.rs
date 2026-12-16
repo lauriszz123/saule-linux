@@ -10,7 +10,8 @@
 //!   device   KIND  BATTERY  CHARGING 0|1  NAME
 //!
 //! KIND is `controller`, `keyboard`, `mouse`, `headphones`, `speaker`,
-//! `phone` or `bluetooth` (anything else Bluetooth connects). BATTERY is
+//! `phone`, `bluetooth` (anything else Bluetooth connects) or `usb`
+//! (anything else plugged in). BATTERY is
 //! how full it is, -1 where it says nothing.
 //!
 //! Where it comes from:
@@ -22,9 +23,17 @@
 //!                             (an Xbox pad on a cable)
 //!   bluetooth                 what `bluetooth.rs` says of each device
 //!                             connected: BlueZ's icon and battery
+//!   /sys/bus/usb/devices      what is plugged in by USB: keyboards and
+//!                             mice (and their receivers), headsets and
+//!                             speakers, phones, anything else that can be
+//!                             taken out (`usb`); not hubs, the Bluetooth
+//!                             radio, the computer's own camera or its
+//!                             built-in keyboard, nor drives (`disks.rs`)
 //!
 //! One device found more than one way (a DualSense over Bluetooth is all
-//! three) is one line: the same Bluetooth address, or the same device.
+//! three, a mouse's receiver is a USB device with the mouse's battery
+//! under it) is one line: the same Bluetooth address, or the same device
+//! or one within it.
 
 use std::fs;
 use std::io::Read;
@@ -38,6 +47,7 @@ use crate::files;
 const SUPPLIES: &str = "/sys/class/power_supply";
 const INPUTS: &str = "/sys/class/input";
 const DEVICES: &str = "/dev/input";
+const USB: &str = "/sys/bus/usb/devices";
 
 /// How often what is connected is looked at.
 const EVERY: Duration = Duration::from_secs(2);
@@ -65,7 +75,7 @@ pub fn start() {
     std::thread::spawn(move || loop {
         watch_controllers(Path::new(DEVICES), &used, &watched);
         let bluetooth = fs::read_to_string(Path::new(files::FOLDER).join("bluetooth")).unwrap_or_default();
-        let found = devices(Path::new(SUPPLIES), Path::new(INPUTS), &bluetooth);
+        let found = devices(Path::new(SUPPLIES), Path::new(INPUTS), Path::new(USB), &bluetooth);
         files::say("devices", &lines(used.load(Ordering::Relaxed), &found));
         std::thread::sleep(EVERY);
     });
@@ -85,11 +95,11 @@ pub fn lines(used: u64, devices: &[Device]) -> Vec<String> {
     lines
 }
 
-/// Everything connected, from the batteries, the controllers and what
-/// Bluetooth says, each device once.
-pub fn devices(supplies: &Path, inputs: &Path, bluetooth: &str) -> Vec<Device> {
+/// Everything connected, from the batteries, the controllers, what is
+/// plugged in by USB and what Bluetooth says, each device once.
+pub fn devices(supplies: &Path, inputs: &Path, usb: &Path, bluetooth: &str) -> Vec<Device> {
     let mut found: Vec<Device> = Vec::new();
-    for device in batteries(supplies).into_iter().chain(controllers(inputs)) {
+    for device in batteries(supplies).into_iter().chain(controllers(inputs)).chain(plugged(usb)) {
         add(&mut found, device);
     }
     for device in paired(bluetooth) {
@@ -101,8 +111,7 @@ pub fn devices(supplies: &Path, inputs: &Path, bluetooth: &str) -> Vec<Device> {
 /// `device` among `found`: as it is, or told to the one it is already.
 fn add(found: &mut Vec<Device>, device: Device) {
     let same = found.iter_mut().find(|known| {
-        (!device.address.is_empty() && known.address == device.address)
-            || (device.node.is_some() && known.node == device.node)
+        (!device.address.is_empty() && known.address == device.address) || within(&known.node, &device.node)
     });
     let Some(known) = same else {
         found.push(device);
@@ -124,6 +133,116 @@ fn add(found: &mut Vec<Device>, device: Device) {
     if known.address.is_empty() {
         known.address = device.address;
     }
+}
+
+/// Whether one of two devices is the other, or within it (a receiver's
+/// mouse, a pad's battery).
+fn within(a: &Option<PathBuf>, b: &Option<PathBuf>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
+        _ => false,
+    }
+}
+
+/// What is plugged in by USB (`/sys/bus/usb/devices`), as the bar shows
+/// it: see the list at the top.
+fn plugged(usb: &Path) -> Vec<Device> {
+    let mut found = Vec::new();
+    for (name, path) in folders(usb) {
+        // Its interfaces ("1-2:1.0") and the hubs inside the computer
+        // ("usb1") are not devices of their own.
+        if name.starts_with("usb") || name.contains(':') {
+            continue;
+        }
+        let Ok(node) = fs::canonicalize(&path) else { continue };
+        let removable = line(&node.join("removable"));
+        let product = line(&node.join("product"));
+        if removable == "fixed" || line(&node.join("bDeviceClass")) == "09" || product.contains("Internal") {
+            continue;
+        }
+        let Some(kind) = usb_kind(&node, &product, removable == "removable") else { continue };
+        let name = if product.is_empty() { line(&node.join("manufacturer")) } else { product };
+        found.push(Device { kind, battery: -1, charging: false, name, address: String::new(), node: Some(node) });
+    }
+    found
+}
+
+/// What the USB device at `node` is, by its interfaces; None for what is
+/// not shown. Anything not known is shown only where the port says it
+/// can be taken out, so a laptop's own fingerprint reader is not.
+fn usb_kind(node: &Path, product: &str, removable: bool) -> Option<String> {
+    // Each interface: class, subclass, protocol, what it says it is.
+    let interfaces: Vec<(String, String, String, String, PathBuf)> = folders(node)
+        .into_iter()
+        .filter(|(name, path)| name.contains(':') && path.join("bInterfaceClass").exists())
+        .map(|(_, path)| {
+            let get = |field: &str| line(&path.join(field));
+            (get("bInterfaceClass"), get("bInterfaceSubClass"), get("bInterfaceProtocol"), get("interface"), path)
+        })
+        .collect();
+    let has = |class: &str| interfaces.iter().any(|i| i.0 == class);
+    let lower = product.to_lowercase();
+    // The Bluetooth radio: its devices are said by Bluetooth.
+    if has("e0") || line(&node.join("bDeviceClass")) == "e0" {
+        return None;
+    }
+    // A phone: pictures (PTP, MTP), Android's debugging, an iPhone.
+    let android = interfaces.iter().any(|i| (i.0 == "ff" && i.1 == "42") || i.3.contains("MTP"));
+    if has("06") || android || lower.contains("iphone") || lower.contains("ipad") {
+        return Some("phone".into());
+    }
+    if has("03") {
+        // By the inputs the kernel made of it: a touchscreen is the
+        // computer's own; a pad a controller.
+        let mut kinds = Vec::new();
+        for interface in &interfaces {
+            for (hid, path) in folders(&interface.4) {
+                if !hid.starts_with("0003:") {
+                    continue;
+                }
+                let names = input_name(Some(&path)).to_lowercase();
+                if names.contains("touchscreen") || names.contains("touch screen") {
+                    return None;
+                }
+                kinds.push(kind_of(&path));
+            }
+        }
+        if kinds.iter().any(|k| k == "controller") {
+            return Some("controller".into());
+        }
+        if lower.contains("mouse") {
+            return Some("mouse".into());
+        }
+        if lower.contains("keyboard") {
+            return Some("keyboard".into());
+        }
+        // A keyboard's or a mouse's own way of saying so: its first, as a
+        // receiver and a gaming mouse both have the two.
+        let boot = interfaces.iter().find(|i| i.0 == "03" && i.1 == "01");
+        match boot.map(|i| i.2.as_str()) {
+            Some("01") => return Some("keyboard".into()),
+            Some("02") => return Some("mouse".into()),
+            _ => {}
+        }
+        // A headset's buttons are a keyboard to the kernel: it is a headset.
+        if !has("01") && kinds.iter().any(|k| k == "mouse") {
+            return Some("mouse".into());
+        }
+        if !has("01") && kinds.iter().any(|k| k == "keyboard") {
+            return Some("keyboard".into());
+        }
+    }
+    // A camera's microphone is not a headset.
+    if has("01") && !has("0e") {
+        let heard = ["head", "buds", "earphone", "airpods"];
+        let kind = if heard.iter().any(|word| lower.contains(word)) { "headphones" } else { "speaker" };
+        return Some(kind.into());
+    }
+    // A drive is in the bar as the drives (`disks.rs`).
+    if has("08") || !removable {
+        return None;
+    }
+    Some("usb".into())
 }
 
 /// The batteries of devices, not of the computer (`scope` "Device").
@@ -390,7 +509,7 @@ mod tests {
     #[test]
     fn each_device_once_with_its_battery_and_never_the_computer_s() {
         let (root, supplies, inputs) = machine("each");
-        let found = devices(&supplies, &inputs, BLUETOOTH);
+        let found = devices(&supplies, &inputs, &root.join("no-usb"), BLUETOOTH);
         let said: Vec<(&str, i32, &str)> =
             found.iter().map(|d| (d.kind.as_str(), d.battery, d.name.as_str())).collect();
         assert_eq!(
@@ -404,6 +523,85 @@ mod tests {
         assert_eq!(
             lines(3, &found)[..2],
             ["used\t3".to_string(), "device\tcontroller\t85\t0\tDualSense Wireless Controller".to_string()]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A USB device at `sys`/`path`, listed in `usb` as `name`, with its
+    /// interfaces: (folder, class, subclass, protocol).
+    fn usb_device(usb: &Path, sys: &Path, name: &str, fields: &[(&str, &str)], interfaces: &[(&str, &str, &str, &str)]) -> PathBuf {
+        let node = sys.join(name);
+        put(&node, fields);
+        for (folder, class, sub, protocol) in interfaces {
+            put(
+                &node.join(folder),
+                &[("bInterfaceClass", class), ("bInterfaceSubClass", sub), ("bInterfaceProtocol", protocol)],
+            );
+        }
+        fs::create_dir_all(usb).unwrap();
+        symlink(&node, usb.join(name)).unwrap();
+        node
+    }
+
+    #[test]
+    fn what_is_plugged_in_by_usb_is_shown_and_the_computer_s_own_is_not() {
+        let root = std::env::temp_dir().join(format!("saule-devices-usb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (supplies, inputs, usb, sys) = (root.join("supply"), root.join("input"), root.join("usb"), root.join("sys/usb1"));
+        let hid = |at: &Path, name: &str, handler: &str| {
+            let input = at.join(format!("input/input-{handler}"));
+            put(&input, &[("name", name)]);
+            fs::create_dir_all(input.join(handler)).unwrap();
+        };
+
+        // A mouse's receiver: a keyboard's and a mouse's ways, and the
+        // mouse itself under it with its battery.
+        let receiver = usb_device(&usb, &sys, "1-1", &[("product", "USB Receiver"), ("removable", "removable")],
+            &[("1-1:1.0", "03", "01", "01"), ("1-1:1.1", "03", "01", "02"), ("1-1:1.2", "03", "00", "00")]);
+        hid(&receiver.join("1-1:1.0/0003:046D:C52B.0001"), "Logitech USB Receiver", "event5");
+        hid(&receiver.join("1-1:1.1/0003:046D:C52B.0002"), "Logitech USB Receiver Mouse", "mouse0");
+        let mouse = receiver.join("1-1:1.2/0003:046D:C52B.0003/0003:046D:4082.0004");
+        hid(&mouse, "Logitech MX Master 3", "mouse1");
+        let battery = supplies.join("hidpp_battery_0");
+        put(&battery, &[("type", "Battery"), ("scope", "Device"), ("capacity", "55"), ("model_name", "MX Master 3")]);
+        symlink(&mouse, battery.join("device")).unwrap();
+
+        // A keyboard on a cable, a headset (its buttons a keyboard), a
+        // phone, a stick, an Arduino, a hub.
+        let keys = usb_device(&usb, &sys, "1-2", &[("product", "USB Keyboard"), ("removable", "unknown")], &[("1-2:1.0", "03", "01", "01")]);
+        hid(&keys.join("1-2:1.0/0003:04D9:0006.0005"), "USB Keyboard", "event6");
+        let headset = usb_device(&usb, &sys, "1-3", &[("product", "Jabra Evolve2 Headset"), ("removable", "removable")],
+            &[("1-3:1.0", "01", "01", "00"), ("1-3:1.1", "01", "02", "00"), ("1-3:1.3", "03", "00", "00")]);
+        hid(&headset.join("1-3:1.3/0003:0B0E:24C8.0006"), "Jabra Evolve2", "event7");
+        usb_device(&usb, &sys, "2-1", &[("product", "Pixel 7"), ("removable", "removable")], &[("2-1:1.0", "06", "01", "01")]);
+        usb_device(&usb, &sys, "2-2", &[("product", "Flash Disk"), ("removable", "removable")], &[("2-2:1.0", "08", "06", "50")]);
+        usb_device(&usb, &sys, "2-3", &[("product", "Arduino Uno"), ("removable", "removable")], &[("2-3:1.0", "02", "02", "01")]);
+        usb_device(&usb, &sys, "2-4", &[("product", "USB2.0 Hub"), ("bDeviceClass", "09"), ("removable", "removable")], &[]);
+
+        // The computer's own: the camera, the Bluetooth radio, a
+        // fingerprint reader, a touchscreen, a Mac's keyboard.
+        usb_device(&usb, &sys, "1-5", &[("product", "Integrated_Webcam_HD"), ("removable", "unknown")],
+            &[("1-5:1.0", "0e", "01", "00"), ("1-5:1.2", "01", "01", "00")]);
+        usb_device(&usb, &sys, "1-4", &[("bDeviceClass", "e0"), ("removable", "unknown")], &[("1-4:1.0", "e0", "01", "01")]);
+        usb_device(&usb, &sys, "1-7", &[("product", "Fingerprint"), ("removable", "unknown")], &[("1-7:1.0", "ff", "10", "ff")]);
+        let touch = usb_device(&usb, &sys, "1-8", &[("product", "ELAN"), ("removable", "unknown")], &[("1-8:1.0", "03", "00", "00")]);
+        hid(&touch.join("1-8:1.0/0003:04F3:2494.0008"), "ELAN Touchscreen", "event9");
+        usb_device(&usb, &sys, "1-9", &[("product", "Apple Internal Keyboard / Trackpad"), ("removable", "unknown")], &[("1-9:1.0", "03", "01", "01")]);
+        usb_device(&usb, &sys, "1-10", &[("product", "Webcam"), ("removable", "fixed")], &[("1-10:1.0", "03", "01", "02")]);
+        fs::create_dir_all(usb.join("usb1")).unwrap();
+        fs::create_dir_all(usb.join("1-1:1.0")).unwrap();
+
+        let found = devices(&supplies, &inputs, &usb, "");
+        let said: Vec<(&str, i32, &str)> = found.iter().map(|d| (d.kind.as_str(), d.battery, d.name.as_str())).collect();
+        assert_eq!(
+            said,
+            vec![
+                ("mouse", 55, "MX Master 3"),
+                ("keyboard", -1, "USB Keyboard"),
+                ("headphones", -1, "Jabra Evolve2 Headset"),
+                ("phone", -1, "Pixel 7"),
+                ("usb", -1, "Arduino Uno"),
+            ]
         );
         let _ = fs::remove_dir_all(&root);
     }
