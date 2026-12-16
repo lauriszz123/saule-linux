@@ -862,12 +862,13 @@ impl Sound {
             let had: Vec<u32> = stands.outputs.iter().map(|(index, _)| *index).collect();
             stands.outputs = outputs(&cards);
             // A USB headset or sound card plugged in plays from then, as
-            // on a Mac (not one there as the system starts).
-            let plugged = stands
-                .outputs
-                .iter()
-                .map(|(index, _)| *index)
-                .find(|index| !had.contains(index) && Path::new(&format!("/proc/asound/card{index}/usbid")).exists());
+            // on a Mac (not one there as the system starts), but not a
+            // game controller's socket (`controller_card`).
+            let plugged = stands.outputs.iter().map(|(index, _)| *index).find(|index| {
+                !had.contains(index)
+                    && Path::new(&format!("/proc/asound/card{index}/usbid")).exists()
+                    && !controller_card(Path::new("/sys/class/sound"), *index)
+            });
             let gone = stands.mixer.as_ref().is_some_and(|mixer| {
                 !stands
                     .outputs
@@ -906,6 +907,32 @@ impl Sound {
         }
         say(&stands);
     }
+}
+
+/// Whether USB sound card `index` is a game controller's (a DualShock 4's
+/// or a DualSense's headset socket): the USB device it is part of is also
+/// a joystick (`js*`, under /sys). Plugged in to play, not to listen
+/// through: the sound stays where it was, and the controller is listed
+/// for a headset plugged into it. `classes`: /sys/class/sound.
+fn controller_card(classes: &Path, index: u32) -> bool {
+    let Ok(interface) = fs::canonicalize(classes.join(format!("card{index}/device"))) else {
+        return false;
+    };
+    interface.parent().is_some_and(|usb| has_joystick(usb, 6))
+}
+
+/// A `jsN` within `depth` folders of `dir`, links not followed.
+fn has_joystick(dir: &Path, depth: u32) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let joystick = name.strip_prefix("js").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        joystick || (folder && depth > 0 && has_joystick(&entry.path(), depth - 1))
+    })
 }
 
 fn apply(stands: &Stands) {
@@ -1376,6 +1403,32 @@ fn parse_kept(text: &str) -> Option<(u8, bool)> {
 
 #[cfg(test)]
 mod tests {
+    /// A DualShock 4's sound card and joystick, as /sys has them: the
+    /// card's interface and the gamepad's beside it on one USB device; a
+    /// USB headset with no joystick.
+    #[test]
+    fn a_game_controllers_socket_is_told_from_a_headset() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("saule-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dualshock = root.join("devices/usb1/1-1");
+        std::fs::create_dir_all(dualshock.join("1-1:1.0/sound/card1")).unwrap();
+        std::fs::create_dir_all(dualshock.join("1-1:1.3/0003:054C:09CC.0002/input/input16/js0")).unwrap();
+        let headset = root.join("devices/usb1/1-2");
+        std::fs::create_dir_all(headset.join("1-2:1.0/sound/card2")).unwrap();
+        std::fs::create_dir_all(headset.join("1-2:1.3/0003:046D:0A44.0003/input/input17/event5")).unwrap();
+        let classes = root.join("class/sound");
+        std::fs::create_dir_all(&classes).unwrap();
+        for (card, interface) in [(1, dualshock.join("1-1:1.0")), (2, headset.join("1-2:1.0"))] {
+            std::fs::create_dir_all(classes.join(format!("card{card}"))).unwrap();
+            symlink(&interface, classes.join(format!("card{card}/device"))).unwrap();
+        }
+        assert!(super::controller_card(&classes, 1));
+        assert!(!super::controller_card(&classes, 2));
+        assert!(!super::controller_card(&classes, 3));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn every_program_shares_the_card_mixed_at_48_khz() {
         let text = super::library_text(1);

@@ -8,11 +8,12 @@
 //!   /dev/dri/renderD*             → `render` (drawing with the graphics
 //!                                   chip, to nowhere anybody sees)
 //!   /dev/input/event*, mice, …    → `input`  (keyboard, mouse, touchpad)
+//!   a game controller's event*, js* → `gamepad` (read by games)
 //!   /dev/snd/*                    → `audio`  (playing sound)
 //!
 //! and the accounts in those groups can open them: the session's,
 //! `display`, in all of them, and the person's, whose apps draw and play,
-//! in `render` and `audio`. Devices that
+//! in `render`, `audio` and `gamepad`. Devices that
 //! appear later — a USB mouse plugged in — are fixed as the kernel announces
 //! them (a uevent), by a thread that does nothing else.
 
@@ -41,6 +42,11 @@ const RULES: &[Rule] = &[
     Rule {
         prefix: "fb",
         group: "video",
+    },
+    // Joysticks as the old interface has them, which some games read.
+    Rule {
+        prefix: "input/js",
+        group: "gamepad",
     },
     Rule {
         prefix: "input/",
@@ -95,7 +101,13 @@ fn fix(relative: &str) {
     let Some(rule) = RULES.iter().find(|rule| relative.starts_with(rule.prefix)) else {
         return;
     };
-    let Some(gid) = group_id(rule.group) else {
+    // A game controller is the games' to read; a keyboard, a mouse or a
+    // screen only the display server's, so no app reads what is typed.
+    let group = match relative.strip_prefix("input/") {
+        Some(event) if event.starts_with("event") && is_controller(event) => "gamepad",
+        _ => rule.group,
+    };
+    let Some(gid) = group_id(group) else {
         return;
     };
 
@@ -104,9 +116,38 @@ fn fix(relative: &str) {
         log::warn(&format!(
             "could not hand {} to {}: {error}",
             path.display(),
-            rule.group
+            group
         ));
     }
+}
+
+/// Whether input device `event` (`event7`) is a game controller, as the
+/// kernel describes it in /sys: see [`controller`].
+fn is_controller(event: &str) -> bool {
+    let read = |what: &str| std::fs::read_to_string(format!("/sys/class/input/{event}/device/{what}")).unwrap_or_default();
+    controller(&read("capabilities/key"), &read("properties"))
+}
+
+/// A game controller (PlayStation's, Xbox's), by its buttons as the kernel
+/// lists them (`capabilities/key`: hex words, the highest first): a
+/// joystick's or a gamepad's, with no mouse button, touch or letter keys;
+/// or its motion sensors (`properties`: an accelerometer).
+fn controller(keys: &str, properties: &str) -> bool {
+    let has = |bits: &str, bit: usize| {
+        let words: Vec<u64> = bits.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect();
+        let at = bit / 64;
+        at < words.len() && (words[words.len() - 1 - at] >> (bit % 64)) & 1 == 1
+    };
+    const ACCELEROMETER: usize = 0x06;
+    const BTN_LEFT: usize = 0x110;
+    const BTN_TOUCH: usize = 0x14a;
+    const KEY_A: usize = 30;
+    const KEY_Z: usize = 44;
+    // From a joystick's first button to just before a pen's.
+    let buttons = (0x120..0x140).any(|bit| has(keys, bit));
+    let points = has(keys, BTN_LEFT) || has(keys, BTN_TOUCH);
+    let types = has(keys, KEY_A) && has(keys, KEY_Z);
+    has(properties, ACCELEROMETER) || (buttons && !points && !types)
 }
 
 /// Listen to the kernel's device announcements, and fix each new device.
@@ -241,7 +282,28 @@ mod tests {
         assert_eq!(group("dri/card0"), Some("video"));
         assert_eq!(group("fb0"), Some("video"));
         assert_eq!(group("input/event2"), Some("input"));
+        assert_eq!(group("input/js0"), Some("gamepad"));
         assert_eq!(group("snd/pcmC0D0p"), Some("audio"));
         assert_eq!(group("tty1"), None);
+    }
+
+    /// As the kernel lists them for a DualShock 4 on hid-playstation, its
+    /// motion sensors, an Xbox controller on xpad, a mouse, a keyboard and
+    /// a touchpad.
+    #[test]
+    fn game_controllers_are_told_apart() {
+        let dualshock = "3fff000000000000 0 0 0 0";
+        let sensors_props = "40";
+        let xbox = "7cdb000000000000 0 0 0 0";
+        let mouse = "1f0000 0 0 0 0";
+        let keyboard = "fffffffffffffffe";
+        let touchpad = "e520 10000 0 0 0 0";
+        assert!(controller(dualshock, "0"));
+        assert!(controller("0", sensors_props));
+        assert!(controller(xbox, "0"));
+        assert!(!controller(mouse, "0"));
+        assert!(!controller(keyboard, "0"));
+        assert!(!controller(touchpad, "5"));
+        assert!(!controller("", ""));
     }
 }
