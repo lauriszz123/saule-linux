@@ -78,9 +78,33 @@ pub fn attach() {
         let _ = fs::create_dir_all(root.join(kept));
         link_missing(&root.join(kept), &Path::new("/").join(kept));
     }
+    setuid_over(Path::new(SETUID), Path::new("/usr/bin"));
     restore_accounts(&root.join("etc/accounts"), Path::new("/etc/passwd"));
     restore_accounts(&root.join("etc/accounts.group"), Path::new("/etc/group"));
     log::info("software: the installed programs are over /usr");
+}
+
+/// The system's own setuid programs (scripts/mkinitramfs.sh): the data
+/// disk is mounted without setuid, so the tools' copies of them in /usr/bin
+/// cannot do what they are for (fusermount3: "mount failed: Operation not
+/// permitted", and Flatpak apps have no document portal).
+const SETUID: &str = "/bin";
+const SETUID_PROGRAMS: &[&str] = &["fusermount3"];
+
+/// Each of `SETUID_PROGRAMS` in `own` put over the installed copy in `bin`
+/// (a bind mount, which keeps the root's setuid), where programs look for
+/// it first. Where nothing is installed under that name, the system's own
+/// is found through PATH.
+fn setuid_over(own: &Path, bin: &Path) {
+    for name in SETUID_PROGRAMS {
+        let (from, at) = (own.join(name), bin.join(name));
+        if !from.is_file() || !at.is_file() {
+            continue;
+        }
+        if let Err(error) = bind(&from, &at) {
+            log::warn(&format!("software: could not put {} over {}: {error}", from.display(), at.display()));
+        }
+    }
 }
 
 /// Where the system's own /usr is seen while the installed programs are

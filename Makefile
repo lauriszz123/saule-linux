@@ -222,6 +222,9 @@ WAYLAND := $(call cargo_out,wayland)/release/saule-wayland
 # first start installs them on the data disk.
 PACKAGES_LIST  := config/packages.list
 PACKAGES       := $(BUILD)/packages
+# fuse3 among them, for fusermount3 setuid in the image
+# (scripts/mkinitramfs.sh).
+FUSE3          := $(lastword $(sort $(wildcard $(PACKAGES)/fuse3_*.deb)))
 # The Web app's engine, WPE WebKit, as a package of the system's own
 # (scripts/build-wpe.sh, hours to build, so not part of `make`): put
 # with the packages above when it has been built, so the stick installs
@@ -482,7 +485,7 @@ initramfs: init session image-apps $(GEN_CPIO)
 	APPS_DIR=$(if $(filter 1,$(ON_DISK)),,$(IMAGE_APPS)) SAULE_RUNTIME="$(SAULE)" \
 	NATIVE_LIBS="$(NATIVE_LIBS)" FONTS="$(FONTS)" FONTS_COMMON="$(FONTS_COMMON)" INTER="$(INTER)" DRIVERS_DIR="$(DRIVERS_DIR)" \
 	FS_TOOLS="$(FS_TOOLS)" ZONEINFO="$(ZONEINFO)" \
-	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" COMMANDS="$(if $(filter 1,$(ON_DISK)),,$(WMCTL) $(wildcard commands/bin/*))" SUDO="$(SUDO)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
+	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" COMMANDS="$(if $(filter 1,$(ON_DISK)),,$(WMCTL) $(wildcard commands/bin/*))" SUDO="$(SUDO)" FUSE3="$(FUSE3)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
 	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" SOUND_FIRMWARE="$(SOUND_FIRMWARE)" SOUND_ROUTES="$(SOUND_ROUTES)" PCI_IDS="$(PCI_IDS)" \
 	BLUETOOTH="$(BLUETOOTH_DIR)" INSTALL_TOOL="$(INSTALL_TOOL)" VERSION="$(SYSTEM_VERSION)" \
 	WALLPAPERS="$(wildcard $(WM)/wallpapers)" scripts/mkinitramfs.sh $(INITRAMFS)

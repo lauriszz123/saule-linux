@@ -235,6 +235,18 @@ if [ -n "${SYSTEM:-}" ]; then
         add_program "$SUDO" /bin/sudo
         chmod 4755 "$STAGE/bin/sudo"
     fi
+    # And fusermount3, setuid root for the same reason: how a person's
+    # programs mount a FUSE file system (Flatpak's document portal, an
+    # AppImage), from fuse3 among the tools' packages. Init puts it over
+    # the tools' own copy in /usr/bin, which the disk keeps from being
+    # setuid (init/src/software.rs).
+    if [ -n "${FUSE3:-}" ] && [ -f "$FUSE3" ]; then
+        fuse3=$(mktemp -d)
+        dpkg-deb -x "$FUSE3" "$fuse3"
+        add_program "$fuse3/usr/bin/fusermount3" /bin/fusermount3
+        chmod 4755 "$STAGE/bin/fusermount3"
+        rm -rf "$fuse3"
+    fi
     install -D -m 0755 "$(dirname "$0")/../system/dhcp" "$STAGE/usr/share/saule/dhcp"
     # The command-line tools the system comes with: what saule-system gets
     # from the archive where some are missing (system/src/tools.rs).

@@ -145,6 +145,7 @@ fn retire() {
 /// messages are in, made when it is not (`localedef`, which init would do
 /// at the next start), and the index of their manuals.
 fn settled() {
+    setuid_programs();
     certificates();
     font_rules();
     let localedef = Path::new("/usr/bin/localedef");
@@ -159,6 +160,32 @@ fn settled() {
             .status();
     }
     index_manuals();
+}
+
+/// The system's own setuid programs put over the tools' copies, as init
+/// does at every start (init/src/software.rs `setuid_over`): the tools
+/// fetched at a first start come after it, and the data disk keeps their
+/// fusermount3 from mounting anything (Flatpak's document portal).
+const SETUID_PROGRAMS: &[&str] = &["fusermount3"];
+fn setuid_programs() {
+    use std::os::unix::fs::MetadataExt;
+    for name in SETUID_PROGRAMS {
+        let (own, at) = (format!("/bin/{name}"), format!("/usr/bin/{name}"));
+        let (Ok(mine), Ok(theirs)) = (fs::metadata(&own), fs::metadata(&at)) else {
+            continue;
+        };
+        // Already the system's: the same file, on the same file system.
+        if mine.dev() == theirs.dev() && mine.ino() == theirs.ino() {
+            continue;
+        }
+        let (Ok(source), Ok(target)) = (std::ffi::CString::new(own), std::ffi::CString::new(at)) else {
+            continue;
+        };
+        // SAFETY: NUL-terminated paths that outlive the call.
+        unsafe {
+            libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null());
+        }
+    }
 }
 
 /// Which fonts Linux apps' generic families are (sans-serif, serif,
