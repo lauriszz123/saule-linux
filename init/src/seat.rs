@@ -96,8 +96,20 @@ fn fix_all(dir: &Path, relative: &str) {
     }
 }
 
+/// Devices anyone may open, as on any Linux: FUSE, through which a
+/// Flatpak app's document portal mounts the files it is given (Dolphin's
+/// said "failed to open /dev/fuse: Permission denied").
+const OPEN_TO_ALL: &[&str] = &["fuse"];
+
 /// Give `/dev/<relative>` to its group, if a rule names one.
 fn fix(relative: &str) {
+    if OPEN_TO_ALL.contains(&relative) {
+        let path = Path::new("/dev").join(relative);
+        if let Err(error) = account::chmod(&path, 0o666) {
+            log::warn(&format!("could not open {} to all: {error}", path.display()));
+        }
+        return;
+    }
     let Some(rule) = RULES.iter().find(|rule| relative.starts_with(rule.prefix)) else {
         return;
     };
@@ -285,6 +297,7 @@ mod tests {
         assert_eq!(group("input/js0"), Some("gamepad"));
         assert_eq!(group("snd/pcmC0D0p"), Some("audio"));
         assert_eq!(group("tty1"), None);
+        assert!(OPEN_TO_ALL.contains(&"fuse"));
     }
 
     /// As the kernel lists them for a DualShock 4 on hid-playstation, its
