@@ -1224,10 +1224,16 @@ impl XdgShellHandler for State {
         let Some(key) = self.windows.iter().find(|w| w.toplevel == surface).map(|w| w.key) else {
             return;
         };
+        let mut pid = None;
         if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == surface) {
             window.terminal = keys::is_terminal(&app_id);
+            pid = window.pid;
         }
-        match crate::apps::of_window(&app_id) {
+        // An app_id that names no app: the Flathub app it runs in, if it
+        // is one (`apps::flatpak_of`).
+        let app = crate::apps::of_window(&app_id)
+            .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
+        match app {
             Some(app) => self.display.set_app(key, &app.id, &app.name),
             None if !app_id.is_empty() => self.display.set_app(key, &app_id, &app_id),
             None => {}

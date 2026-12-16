@@ -32,6 +32,37 @@ pub fn of_window(app_id: &str) -> Option<App> {
     })
 }
 
+/// The Flathub app a process runs in, by the id Flatpak gives it
+/// (`org.srb2.SRB2`): its sandbox's `/.flatpak-info`, as Flatpak's own
+/// portals tell its apps apart. For a window whose `app_id` names no app:
+/// SDL's games say their program's name (`lsdlsrb2`), which showed in the
+/// Dock as a letter with an empty menu (saule-linux#117).
+pub fn flatpak_of(pid: i32) -> Option<String> {
+    let info = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    flatpak_id(&info)
+}
+
+/// The `name` in `.flatpak-info`'s `[Application]` section.
+fn flatpak_id(info: &str) -> Option<String> {
+    let mut section = "";
+    for line in info.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        if section != "[Application]" {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("name=") {
+            let name = name.trim();
+            let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            return plain.then(|| name.to_string());
+        }
+    }
+    None
+}
+
 fn folders() -> Vec<PathBuf> {
     let mut out = vec![
         PathBuf::from("/usr/share/applications"),
@@ -275,6 +306,18 @@ pub fn open(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flatpak_is_known_by_its_sandbox() {
+        let info = "[Application]\nname=org.srb2.SRB2\nruntime=runtime/org.freedesktop.Platform/x86_64/24.08\n\n[Instance]\ninstance-id=1\nname=other\n";
+        assert_eq!(flatpak_id(info).as_deref(), Some("org.srb2.SRB2"));
+        // Only the app's own section names it.
+        assert_eq!(flatpak_id("[Instance]\nname=org.srb2.SRB2\n"), None);
+        assert_eq!(flatpak_id("[Application]\nname=../x y\n"), None);
+        assert_eq!(flatpak_id(""), None);
+        // A process that is not in a sandbox.
+        assert_eq!(flatpak_of(std::process::id() as i32), None);
+    }
 
     #[test]
     fn an_app_with_a_window_is_read_and_others_are_not() {
