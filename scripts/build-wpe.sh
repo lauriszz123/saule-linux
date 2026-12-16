@@ -177,6 +177,9 @@ engine() {
 # for them).
 test_engine() {
     local web=$here/web
+    # LISTS: a folder of ad lists' rules (filters.rs's), compiled too.
+    local lists=()
+    [ -n "${LISTS:-}" ] && lists=(--ro-bind "$LISTS" /lists)
     bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
         --bind "$root" / --dev /dev --proc /proc --tmpfs /tmp \
         --ro-bind "$web" /web \
@@ -191,6 +194,7 @@ test_engine() {
     bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
         --bind "$root" / --dev /dev --proc /proc --tmpfs /tmp \
         --ro-bind "$web" /web --bind "$out" /out \
+        "${lists[@]}" \
         --ro-bind "$out/usr/lib/x86_64-linux-gnu/wpe-webkit-2.0" /usr/lib/x86_64-linux-gnu/wpe-webkit-2.0 \
         --setenv PATH /usr/bin:/usr/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
         --setenv LD_LIBRARY_PATH /out/usr/lib/x86_64-linux-gnu \

@@ -17,12 +17,18 @@
 //!   button opening such a window did nothing;
 //! - `@@…`: an exception, the rules before it not applied (all exceptions
 //!   come after every block, as WebKit reads its list in order);
-//! - `##.ad-box`, `example.com##.banner`: parts of a page hidden.
+//! - `##.ad-box`, `example.com##.banner`: parts of a page hidden;
+//! - `example.com#@#.ad-box`: a part hidden everywhere left alone there
+//!   (sites look for such a part, hidden, to tell an ad blocker is on);
+//! - `@@||example.com^$generichide`: none of what is hidden everywhere
+//!   hidden there, only what names the site (`$elemhide`: nothing
+//!   hidden there). EasyList lets a site alone so where hiding what other
+//!   sites show breaks it (a file host's download button).
 //!
 //! Left out: regular expressions (`/…/`), rules that rewrite or redirect
 //! (`$redirect`, `$csp`, `$removeparam`), scriptlets and the extended
 //! selectors of uBlock Origin and AdGuard (`#?#`, `#$#`, `##+js`,
-//! `:has-text`), and element-hiding exceptions (`#@#`).
+//! `:has-text`), and an exception to what one site hides.
 
 /// Selectors of the same pages hidden together, as one rule: one rule a
 /// selector was tens of thousands of rules, each WebKit checks.
@@ -42,9 +48,31 @@ pub fn convert(list: &str) -> (String, usize) {
     // Selectors hidden on every page, and on some only (by their domains).
     let mut everywhere: Vec<String> = Vec::new();
     let mut somewhere: Vec<(String, Vec<String>)> = Vec::new();
+    // Parts hidden everywhere but left alone on some sites, by selector;
+    // none of what is hidden everywhere hidden on some (`generic`), and
+    // nothing hidden on some (`all`).
+    let mut left_alone: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut nowhere: Vec<String> = Vec::new();
+    let mut generic: Vec<String> = Vec::new();
+    let mut all: Vec<String> = Vec::new();
     for line in list.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((domains, selector)) = unhiding(line) {
+            match domains {
+                Some(domains) => left_alone.entry(selector).or_default().extend(domains),
+                None => nowhere.push(selector),
+            }
+            continue;
+        }
+        if let Some((domain, whole)) = hiding_off(line) {
+            if whole {
+                all.push(domain);
+            } else {
+                generic.push(domain);
+            }
             continue;
         }
         if let Some((domains, selector)) = hiding(line) {
@@ -64,12 +92,32 @@ pub fn convert(list: &str) -> (String, usize) {
             None => {}
         }
     }
-    let mut rules = blocks;
-    for group in everywhere.chunks(SELECTORS_A_RULE) {
+    // What is hidden first, and the sites that let it alone after it;
+    // what is blocked after all that, so letting hiding alone never lets
+    // a block go.
+    let mut rules = Vec::new();
+    let (plain, kept_off): (Vec<String>, Vec<String>) = everywhere
+        .into_iter()
+        .filter(|selector| !nowhere.contains(selector))
+        .partition(|selector| !left_alone.contains_key(selector));
+    for group in plain.chunks(SELECTORS_A_RULE) {
         rules.push(format!(
             "{{\"trigger\":{{\"url-filter\":\".*\"}},\"action\":{{\"type\":\"css-display-none\",\"selector\":{}}}}}",
             quoted(&group.join(", "))
         ));
+    }
+    for selector in kept_off {
+        let mut off = left_alone[&selector].clone();
+        off.sort();
+        off.dedup();
+        rules.push(format!(
+            "{{\"trigger\":{{\"url-filter\":\".*\",\"unless-domain\":{}}},\"action\":{{\"type\":\"css-display-none\",\"selector\":{}}}}}",
+            list_of(&off),
+            quoted(&selector)
+        ));
+    }
+    if let Some(rule) = let_alone(&generic) {
+        rules.push(rule);
     }
     // Those of the same sites together, in the order their sites came.
     let mut by_sites: Vec<(Vec<String>, Vec<String>)> = Vec::new();
@@ -92,9 +140,65 @@ pub fn convert(list: &str) -> (String, usize) {
             ));
         }
     }
+    if let Some(rule) = let_alone(&all) {
+        rules.push(rule);
+    }
+    rules.extend(blocks);
     rules.extend(exceptions);
     let count = rules.len();
     (format!("[{}]", rules.join(",\n")), count)
+}
+
+/// What came before not applied on `sites`' pages: None for no sites.
+fn let_alone(sites: &[String]) -> Option<String> {
+    if sites.is_empty() {
+        return None;
+    }
+    let mut sites = sites.to_vec();
+    sites.sort();
+    sites.dedup();
+    Some(format!(
+        "{{\"trigger\":{{\"url-filter\":\".*\",\"if-domain\":{}}},\"action\":{{\"type\":\"ignore-previous-rules\"}}}}",
+        list_of(&sites)
+    ))
+}
+
+/// An exception to hiding (`domains#@#selector`): the sites it is for,
+/// as WebKit names them (None: every site), and its selector.
+fn unhiding(line: &str) -> Option<(Option<Vec<String>>, String)> {
+    let (domains, selector) = line.split_once("#@#")?;
+    if selector.is_empty() {
+        return None;
+    }
+    let mut on = Vec::new();
+    for domain in domains.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        if !domain.starts_with('~') {
+            on.push(domain_name(domain)?);
+        }
+    }
+    if on.is_empty() {
+        return (domains.trim().is_empty()).then(|| (None, selector.to_string()));
+    }
+    Some((Some(on), selector.to_string()))
+}
+
+/// A site hiding is let alone on (`@@||example.com^$generichide`): the
+/// site, as WebKit names it, and whether nothing at all is hidden there
+/// (`$elemhide`) or only what is hidden everywhere is not.
+fn hiding_off(line: &str) -> Option<(String, bool)> {
+    let rest = line.strip_prefix("@@")?;
+    let (pattern, options) = rest.rsplit_once('$')?;
+    let mut whole = None;
+    for option in options.split(',').map(str::trim) {
+        match option {
+            "generichide" | "ghide" => whole = whole.or(Some(false)),
+            "elemhide" | "ehide" => whole = Some(true),
+            _ => {}
+        }
+    }
+    let whole = whole?;
+    let host = pattern.strip_prefix("||")?.trim_end_matches('^').trim_end_matches('/');
+    Some((domain_name(host)?, whole))
 }
 
 /// An element-hiding rule (`domains##selector`): its domains, as WebKit
@@ -410,9 +514,11 @@ mod tests {
     fn parts_of_pages_are_hidden() {
         let list = "##.ad-box\n###sponsored\nnews.com,~m.news.com##.banner\n~only.com##.skip\nsite.com##div:has-text(Ad)\nexample.org#@#.ad-box\nnews.com##.promo\n";
         let (json, count) = convert(list);
-        // The two hidden everywhere together, the two on news.com together.
-        assert_eq!(count, 2);
-        assert!(json.contains("\"selector\":\".ad-box, #sponsored\""));
+        // What is hidden everywhere together, but what example.org needs
+        // apart; the two on news.com together.
+        assert_eq!(count, 3);
+        assert!(json.contains("\"selector\":\"#sponsored\""));
+        assert!(json.contains("\"unless-domain\":[\"*example.org\"]},\"action\":{\"type\":\"css-display-none\",\"selector\":\".ad-box\""));
         assert!(json.contains("\"if-domain\":[\"*news.com\"]},\"action\":{\"type\":\"css-display-none\",\"selector\":\".banner, .promo\"}"));
         assert!(!json.contains("has-text"));
         assert!(!json.contains(".skip"));
@@ -428,5 +534,33 @@ mod tests {
     fn a_selector_with_quotes_is_kept_whole() {
         let (json, _) = convert("##a[href^=\"https://ad.\"]\n");
         assert!(json.contains("\"selector\":\"a[href^=\\\"https://ad.\\\"]\""));
+    }
+
+    #[test]
+    fn a_site_easylist_lets_alone_has_nothing_hidden_that_other_sites_have() {
+        let list = "##.download-box\n@@||megaup.net^$generichide\ndownload.megaup.net##.promo\n||ads.com^\n";
+        let (json, _) = convert(list);
+        let hide = json.find(".download-box").unwrap();
+        let alone = json.find("\"if-domain\":[\"*megaup.net\"]},\"action\":{\"type\":\"ignore-previous-rules\"").unwrap();
+        let own = json.find(".promo").unwrap();
+        let block = json.find("ads\\\\.com").unwrap();
+        assert!(hide < alone && alone < own && alone < block, "{json}");
+    }
+
+    #[test]
+    fn a_site_with_hiding_off_has_nothing_hidden_and_still_has_ads_blocked() {
+        let (json, _) = convert("site.org##.ad\n@@||site.org^$elemhide\n||ads.com^\n");
+        let own = json.find(".ad\"").unwrap();
+        let alone = json.find("\"if-domain\":[\"*site.org\"]},\"action\":{\"type\":\"ignore-previous-rules\"").unwrap();
+        let block = json.find("\"block\"").unwrap();
+        assert!(own < alone && alone < block, "{json}");
+    }
+
+    #[test]
+    fn a_part_hidden_everywhere_is_left_alone_where_a_site_needs_it() {
+        let (json, _) = convert("##.ad-top\n##.banner\ntechy.com,dawn.com#@#.ad-top\n##.gone\n#@#.gone\n");
+        assert!(json.contains("{\"trigger\":{\"url-filter\":\".*\",\"unless-domain\":[\"*dawn.com\",\"*techy.com\"]},\"action\":{\"type\":\"css-display-none\",\"selector\":\".ad-top\"}}"), "{json}");
+        assert!(json.contains("\"selector\":\".banner\""), "{json}");
+        assert!(!json.contains(".gone"), "{json}");
     }
 }

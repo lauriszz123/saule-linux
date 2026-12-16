@@ -3,13 +3,18 @@
  * a whole domain, as ad lists have them for file hosts and link
  * shorteners, blocks what a page loads from there, never the page
  * opened. Rules in the form made before blocked the page itself ("content
- * blocked" in its place). Run by scripts/build-wpe.sh test, on WPE WebKit
- * itself, against slow_server.py on this computer.
+ * blocked" in its place). And a site a list lets alone
+ * (`@@||site^$generichide`) has nothing hidden that is hidden on every
+ * other site: a file host's download button was hidden with the rest.
+ * Run by scripts/build-wpe.sh test, on WPE WebKit itself, against
+ * slow_server.py on this computer; with LISTS=folder, each list's rules
+ * made by filters.rs (*.json in it) compiled and a page opened with them.
  */
 
 #include "../src/engine.h"
 
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +70,18 @@ static char *outcome(SwPage *page)
     return g_strdup("(nothing)");
 }
 
+/* What the page said before, let go of: a load's outcome is its own. */
+static void drain(SwPage *page)
+{
+    for (int i = 0; i < 20; i++) {
+        sw_pump();
+        char *event;
+        while ((event = sw_page_next_event(page)))
+            sw_free(event);
+        g_usleep(5000);
+    }
+}
+
 static char *ask(SwPage *page, const char *script)
 {
     sw_page_ask(page, "t", script);
@@ -79,7 +96,7 @@ static char *ask(SwPage *page, const char *script)
 static void rules_on(const char *id, const char *json)
 {
     sw_rules_save(id, json);
-    for (int tries = 0; tries < 2000; tries++) {
+    for (int tries = 0; tries < 12000; tries++) {
         sw_pump();
         char *state = sw_rules_state(id);
         int on = state && strcmp(state, "on") == 0;
@@ -113,6 +130,7 @@ int main(void)
     rules_on("now", "[{\"trigger\":{" DOMAIN ",\"resource-type\":[\"child-document\",\"fetch\",\"font\",\"image\","
         "\"media\",\"other\",\"ping\",\"script\",\"style-sheet\",\"svg-document\",\"websocket\"]},"
         "\"action\":{\"type\":\"block\"}}]");
+    drain(page);
     sw_page_load(page, address);
     char *said = outcome(page);
     check(g_str_has_prefix(said, "loaded"), "the page opened from a domain a list names opens");
@@ -124,10 +142,60 @@ int main(void)
 
     /* As it made it before: the page itself blocked. */
     rules_on("before", "[{\"trigger\":{" DOMAIN "},\"action\":{\"type\":\"block\"}}]");
+    drain(page);
     sw_page_load(page, address);
     said = outcome(page);
     check(g_str_has_prefix(said, "failed"), "the rules of before blocked the page itself");
     sw_free(said);
+    sw_rules_remove("before");
+
+    /* Hidden everywhere, then let alone on this site. */
+    const char *made = "(function(){var d=document.createElement('div');d.className='dl';"
+        "d.textContent='Download';document.body.appendChild(d);return getComputedStyle(d).display})()";
+    rules_on("hidden", "[{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":\".dl\"}}]");
+    drain(page);
+    sw_page_load(page, address);
+    sw_free(outcome(page));
+    char *shown = ask(page, made);
+    check(strcmp(shown, "none") == 0, "a part hidden everywhere is hidden");
+    g_free(shown);
+    sw_rules_remove("hidden");
+    rules_on("alone", "[{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":\".dl\"}},"
+        "{\"trigger\":{\"url-filter\":\".*\",\"if-domain\":[\"*127.0.0.1\"]},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+        "{\"trigger\":{" DOMAIN ",\"resource-type\":[\"image\"]},\"action\":{\"type\":\"block\"}}]");
+    drain(page);
+    sw_page_load(page, address);
+    sw_free(outcome(page));
+    shown = ask(page, made);
+    check(strcmp(shown, "none") != 0, "a site let alone has it shown");
+    g_free(shown);
+    picture = ask(page, "String(window.pic)");
+    check(strcmp(picture, "blocked") == 0, "and what it loads is still blocked");
+    g_free(picture);
+    sw_rules_remove("alone");
+
+    /* The real lists, as filters.rs makes them. */
+    GDir *lists = g_dir_open("/lists", 0, NULL);
+    const char *name;
+    while (lists && (name = g_dir_read_name(lists))) {
+        if (!g_str_has_suffix(name, ".json"))
+            continue;
+        char *path = g_build_filename("/lists", name, NULL), *json = NULL;
+        if (g_file_get_contents(path, &json, NULL, NULL)) {
+            rules_on(name, json);
+            drain(page);
+    sw_page_load(page, address);
+            said = outcome(page);
+            check(g_str_has_prefix(said, "loaded"), name);
+            printf("blockers_test: %s compiles, a page opens with it\n", name);
+            sw_free(said);
+            sw_rules_remove(name);
+        }
+        g_free(json);
+        g_free(path);
+    }
+    if (lists)
+        g_dir_close(lists);
 
     g_free(address);
     sw_page_free(page);
