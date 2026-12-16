@@ -365,8 +365,7 @@ pub fn apply(path: &Path) -> io::Result<()> {
     println!("step verify");
     let mut file = File::open(path)?;
     let header = check(&mut file, PUBLIC)?;
-    let running = fs::read_to_string(RELEASE).unwrap_or_default();
-    let running = running.lines().next().unwrap_or("").trim().to_string();
+    let running = running_version();
     if older(&header.version, &running) {
         return refuse(format!(
             "Version {} is older than the version installed ({running}).",
@@ -393,9 +392,81 @@ pub fn apply(path: &Path) -> io::Result<()> {
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
     target.unmount()?;
-    written?;
+    written.map_err(said)?;
     println!("done {}", header.version);
     Ok(())
+}
+
+/// The version of the system running, as its release file says.
+pub(crate) fn running_version() -> String {
+    let release = fs::read_to_string(RELEASE).unwrap_or_default();
+    release.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Whether `error` is the disk having no room left.
+pub(crate) fn full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
+/// `error` as it is said: the partition having no room left in words.
+pub(crate) fn said(error: io::Error) -> io::Error {
+    if full(&error) {
+        io::Error::new(
+            io::ErrorKind::StorageFull,
+            "There isn't enough space on the system disk.",
+        )
+    } else {
+        error
+    }
+}
+
+/// Room on the system partition, `target`, before anything is written to
+/// it. The apps of two versions are needed there and no more: the one
+/// running, and the one the partition starts next (`version`), each with
+/// the graphics files of its own. An older version's, and whatever a
+/// write cut short left behind (`….new`), are of no use to either. They
+/// were left until an update was whole: an older version with NVIDIA's
+/// driver (184 MB) beside the running one with its own filled the 512 MiB
+/// partition, and no update could be written to it after (#120).
+///
+/// A version folder is only let go of when both versions are known: the
+/// running one, from its release file, and the next, from the partition.
+pub(crate) fn make_room(target: &Path, running: &str) {
+    let next = fs::read_to_string(target.join("version")).unwrap_or_default();
+    let next = next.trim();
+    let known = !running.is_empty() && !next.is_empty();
+    let half_written = |entry: &fs::DirEntry| entry.file_name().to_string_lossy().ends_with(".new");
+    let remove = |path: &Path| {
+        let _ = if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+    };
+    for entry in fs::read_dir(target.join(DISK))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if half_written(&entry) || (known && name != running && name != next) {
+            remove(&entry.path());
+            continue;
+        }
+        let graphics = entry.path().join("graphics");
+        for each in fs::read_dir(graphics).into_iter().flatten().flatten() {
+            if half_written(&each) {
+                remove(&each.path());
+            }
+        }
+    }
+    for folder in [target.to_path_buf(), target.join("drivers")] {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            if half_written(&entry) {
+                remove(&entry.path());
+            }
+        }
+    }
 }
 
 /// The installed system's partition.
@@ -460,55 +531,74 @@ fn write_into(
     let apps = target.join(DISK).join(&header.version);
     let apps_part = target.join(DISK).join(format!("{}.new", header.version));
     let mut brought_apps = false;
+    make_room(target, running);
 
     let mut made: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut at = header.body_at;
     let mut buffer = vec![0u8; 1 << 20];
-    for (name, length) in &header.files {
-        let wanted = !name.starts_with("drivers/") || has_pack(name);
-        if wanted {
-            let place = match name.strip_prefix(PACKAGES) {
-                Some(file) => incoming.join(file),
-                None => target.join(name),
-            };
-            let part = place.with_file_name(format!(
-                "{}.new",
-                place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            ));
-            if let Some(folder) = part.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            file.seek(SeekFrom::Start(at))?;
-            let mut left = *length;
-
-            // The apps, off the front of the initramfs.
-            if name == INITRAMFS && named {
-                let mut start = [0u8; 6];
-                let peeked = file.read(&mut start)?;
-                file.seek(SeekFrom::Start(at))?;
-                if cpio::begins(&start[..peeked]) {
-                    let _ = fs::remove_dir_all(&apps_part);
-                    let mut reader = BufReader::new(&mut *file);
-                    let read = cpio::unpack(&mut reader, left, &apps_part)
-                        .or_else(|_| refuse("The update file is damaged."))?;
-                    drop(reader);
-                    file.seek(SeekFrom::Start(at + read))?;
-                    left -= read;
-                    brought_apps = true;
+    // Each file beside its old self. One cut short (the disk full, the
+    // update file short) takes all of them with it: none of them is used
+    // until all are renamed, and the room is the next try's.
+    let mut write_all = || -> io::Result<()> {
+        for (name, length) in &header.files {
+            let wanted = !name.starts_with("drivers/") || has_pack(name);
+            if wanted {
+                let place = match name.strip_prefix(PACKAGES) {
+                    Some(file) => incoming.join(file),
+                    None => target.join(name),
+                };
+                let part = place.with_file_name(format!(
+                    "{}.new",
+                    place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                ));
+                if let Some(folder) = part.parent() {
+                    fs::create_dir_all(folder)?;
                 }
-            }
+                made.push((part.clone(), place));
+                file.seek(SeekFrom::Start(at))?;
+                let mut left = *length;
 
-            let mut out = File::create(&part)?;
-            while left > 0 {
-                let want = left.min(buffer.len() as u64) as usize;
-                file.read_exact(&mut buffer[..want])?;
-                out.write_all(&buffer[..want])?;
-                left -= want as u64;
+                // The apps, off the front of the initramfs.
+                if name == INITRAMFS && named {
+                    let mut start = [0u8; 6];
+                    let peeked = file.read(&mut start)?;
+                    file.seek(SeekFrom::Start(at))?;
+                    if cpio::begins(&start[..peeked]) {
+                        let _ = fs::remove_dir_all(&apps_part);
+                        let mut reader = BufReader::new(&mut *file);
+                        let read = cpio::unpack(&mut reader, left, &apps_part).or_else(|error| {
+                            if full(&error) {
+                                Err(error)
+                            } else {
+                                refuse("The update file is damaged.")
+                            }
+                        })?;
+                        drop(reader);
+                        file.seek(SeekFrom::Start(at + read))?;
+                        left -= read;
+                        brought_apps = true;
+                    }
+                }
+
+                let mut out = File::create(&part)?;
+                while left > 0 {
+                    let want = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..want])?;
+                    out.write_all(&buffer[..want])?;
+                    left -= want as u64;
+                }
+                out.sync_all()?;
             }
-            out.sync_all()?;
-            made.push((part, place));
+            at += length;
         }
-        at += length;
+        Ok(())
+    };
+    if let Err(error) = write_all() {
+        for (part, _) in &made {
+            let _ = fs::remove_file(part);
+        }
+        let _ = fs::remove_dir_all(&apps_part);
+        return Err(error);
     }
 
     // The apps first: an initramfs is never there before its own are. The
@@ -700,6 +790,112 @@ mod tests {
         let now = fs::read_to_string(target.join("grub/grub.cfg")).unwrap();
         assert_eq!(now, crate::grub::config("quiet", &["/drivers/gen3.cpio.gz".into()]));
         assert_eq!(now.matches("initrd /initramfs.cpio.gz /drivers/gen3.cpio.gz\n").count(), 3);
+    }
+
+    /// An older version's apps and what a write cut short left are let go
+    /// of before an update is written; the running version's and the next
+    /// one's are kept (#120).
+    #[test]
+    fn room_is_made_on_the_system_partition_first() {
+        let work = folder("room");
+        let target = work.join("target");
+        for version in ["2026.12.15.2306", "2026.12.15.2328", "2026.12.16.1127"] {
+            fs::create_dir_all(target.join(DISK).join(version).join("graphics/nvidia-580"))
+                .unwrap();
+        }
+        fs::create_dir_all(target.join("disk/2026.12.16.1127/graphics/nvidia-580.new/lib"))
+            .unwrap();
+        fs::create_dir_all(target.join("disk/2026.12.17.0900.new/bin")).unwrap();
+        fs::create_dir_all(target.join("drivers")).unwrap();
+        fs::write(target.join("initramfs.cpio.gz.new"), b"half").unwrap();
+        fs::write(target.join("drivers/nvidia.cpio.gz.new"), b"half").unwrap();
+        fs::write(target.join("drivers/nvidia.cpio.gz"), b"whole").unwrap();
+
+        // Which version starts next unknown: only what was cut short goes.
+        make_room(&target, "2026.12.15.2328");
+        assert!(target.join("disk/2026.12.15.2306").is_dir());
+        assert!(!target.join("disk/2026.12.17.0900.new").exists());
+        assert!(!target
+            .join("disk/2026.12.16.1127/graphics/nvidia-580.new")
+            .exists());
+        assert!(!target.join("initramfs.cpio.gz.new").exists());
+        assert!(!target.join("drivers/nvidia.cpio.gz.new").exists());
+        assert!(target.join("drivers/nvidia.cpio.gz").is_file());
+
+        // Running 2328, starting 1127 next: 2306 is neither.
+        fs::write(target.join("version"), "2026.12.16.1127\n").unwrap();
+        make_room(&target, "2026.12.15.2328");
+        assert!(!target.join("disk/2026.12.15.2306").exists());
+        assert!(target
+            .join("disk/2026.12.15.2328/graphics/nvidia-580")
+            .is_dir());
+        assert!(target
+            .join("disk/2026.12.16.1127/graphics/nvidia-580")
+            .is_dir());
+
+        // The running version unknown: no version's folder goes.
+        make_room(&target, "");
+        assert!(target.join("disk/2026.12.15.2328").is_dir());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// An update cut short leaves none of its files behind, and the old
+    /// system as it was (#120).
+    #[test]
+    fn an_update_cut_short_leaves_nothing_of_itself() {
+        let work = folder("cut-short");
+        let (update, public) = made(&work, "2026.12.16");
+        let target = work.join("target");
+        fs::create_dir_all(target.join("drivers")).unwrap();
+        fs::write(target.join("vmlinuz"), b"old kernel").unwrap();
+        fs::write(target.join("drivers/intel.cpio.gz"), b"old intel").unwrap();
+
+        let header = check(&mut File::open(&update).unwrap(), &public).unwrap();
+        // The file ends partway into the initramfs.
+        let bytes = fs::read(&update).unwrap();
+        let short = work.join("short.update");
+        fs::write(&short, &bytes[..header.body_at as usize + 1_000_000]).unwrap();
+        let mut file = File::open(&short).unwrap();
+        let written = write_into(
+            &mut file,
+            &header,
+            &target,
+            "2026.12.15",
+            &work.join("incoming"),
+            None,
+        );
+        assert!(written.is_err());
+
+        let mut left = Vec::new();
+        let mut folders = vec![target.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    folders.push(entry.path());
+                }
+                if entry.file_name().to_string_lossy().ends_with(".new") {
+                    left.push(entry.path());
+                }
+            }
+        }
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert_eq!(fs::read(target.join("vmlinuz")).unwrap(), b"old kernel");
+        assert_eq!(
+            fs::read(target.join("drivers/intel.cpio.gz")).unwrap(),
+            b"old intel"
+        );
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_full_disk_is_said_as_such() {
+        let error = said(io::Error::from_raw_os_error(libc::ENOSPC));
+        assert_eq!(
+            error.to_string(),
+            "There isn't enough space on the system disk."
+        );
+        let other = said(io::Error::other("The update file is damaged."));
+        assert_eq!(other.to_string(), "The update file is damaged.");
     }
 
     /// The report key a stick carries (`make usb-image`), as a marker.

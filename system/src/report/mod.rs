@@ -384,6 +384,7 @@ fn gather(notes: &str) -> String {
             let _ = writeln!(text, "state {name}: {said}");
         }
     }
+    text.push_str(&system_disk(Path::new(SYSTEM_DISK)));
 
     section(&mut text, "Programs");
     text.push_str(&end_of(&run(&["ps"])));
@@ -439,6 +440,85 @@ fn gather(notes: &str) -> String {
 /// The window manager's flight recorder (its `Flight`): written to the
 /// session's own folder, `/run/user/ID` (else `/tmp`) as it asks for the
 /// report.
+/// Where init keeps the system partition mounted (`../../init/src/disk.rs`).
+const SYSTEM_DISK: &str = "/run/saule/disk";
+
+/// The system partition `at`: the room left on it, and what takes it,
+/// each version's apps and graphics files apart. A full one keeps any
+/// update from being installed (saule-linux#120).
+fn system_disk(at: &Path) -> String {
+    let mut text = String::new();
+    let Ok(path) = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()) else {
+        return text;
+    };
+    // SAFETY: statvfs fills the struct it is given.
+    let info = unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return text;
+        }
+        info
+    };
+    let mb = |blocks: u64| blocks.saturating_mul(info.f_frsize) / 1_000_000;
+    let _ = writeln!(
+        text,
+        "system disk: {} MB free of {} MB",
+        mb(info.f_bavail),
+        mb(info.f_blocks)
+    );
+    let mut versions: Vec<_> = fs::read_dir(at.join("disk"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    versions.sort_by_key(|entry| entry.file_name());
+    for version in versions {
+        let name = version.file_name().to_string_lossy().into_owned();
+        let graphics = version.path().join("graphics");
+        let all = taken(&version.path());
+        let drivers = taken(&graphics);
+        let _ = writeln!(
+            text,
+            "system disk: disk/{name} {} MB, apps {} MB",
+            all / 1_000_000,
+            (all - drivers) / 1_000_000
+        );
+        let mut packs: Vec<_> = fs::read_dir(&graphics)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        packs.sort_by_key(|entry| entry.file_name());
+        for pack in packs {
+            let _ = writeln!(
+                text,
+                "system disk: disk/{name}/graphics/{} {} MB",
+                pack.file_name().to_string_lossy(),
+                taken(&pack.path()) / 1_000_000
+            );
+        }
+    }
+    text
+}
+
+/// The bytes `path` takes on its disk, all it holds.
+fn taken(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let own = meta.blocks() * 512;
+    if !meta.is_dir() {
+        return own;
+    }
+    own + fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| taken(&entry.path()))
+        .sum::<u64>()
+}
+
 fn flight() -> String {
     let mut found = Vec::new();
     for (_, folder) in sorted("/run/user") {
@@ -450,4 +530,42 @@ fn flight() -> String {
         .map(|path| read(&path.to_string_lossy()))
         .find(|text| !text.is_empty())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_disk_says_its_room_and_what_takes_it() {
+        let at = std::env::temp_dir().join(format!("saule-report-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&at);
+        fs::create_dir_all(at.join("disk/2026.12.15.2328/graphics/nvidia-580")).unwrap();
+        fs::create_dir_all(at.join("disk/2026.12.15.2328/bin")).unwrap();
+        fs::write(
+            at.join("disk/2026.12.15.2328/graphics/nvidia-580/lib"),
+            vec![1u8; 3_000_000],
+        )
+        .unwrap();
+        fs::write(
+            at.join("disk/2026.12.15.2328/bin/files"),
+            vec![1u8; 2_000_000],
+        )
+        .unwrap();
+        let text = system_disk(&at);
+        assert!(
+            text.starts_with("system disk: ") && text.contains(" MB free of "),
+            "{text}"
+        );
+        assert!(
+            text.contains("system disk: disk/2026.12.15.2328 5 MB, apps 2 MB\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("system disk: disk/2026.12.15.2328/graphics/nvidia-580 3 MB\n"),
+            "{text}"
+        );
+        assert_eq!(system_disk(&at.join("missing")), "");
+        let _ = fs::remove_dir_all(&at);
+    }
 }

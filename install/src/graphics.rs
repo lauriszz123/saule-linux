@@ -137,6 +137,7 @@ pub fn apply(path: &Path) -> io::Result<()> {
         ));
     };
     let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
+    update::make_room(target.path(), &update::running_version());
     let written = unpack_into(
         &mut file,
         header.body_at,
@@ -148,7 +149,7 @@ pub fn apply(path: &Path) -> io::Result<()> {
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
     target.unmount()?;
-    written?;
+    written.map_err(update::said)?;
     println!("done {name}");
     Ok(())
 }
@@ -177,8 +178,16 @@ fn unpack_into(
     let compressed = BufReader::new(Read::take(&mut *file, length));
     let mut archive = ruzstd::StreamingDecoder::new(compressed)
         .map_err(|_| io::Error::other("The graphics file is damaged."))?;
-    cpio::unpack(&mut archive, LARGEST, &part)
-        .map_err(|_| io::Error::other("The graphics file is damaged."))?;
+    // One cut short is taken away at once: a full disk was left fuller by
+    // it, and stayed so until the next try (#120).
+    if let Err(error) = cpio::unpack(&mut archive, LARGEST, &part) {
+        let _ = fs::remove_dir_all(&part);
+        return Err(if update::full(&error) {
+            error
+        } else {
+            io::Error::other("The graphics file is damaged.")
+        });
+    }
     let _ = fs::remove_dir_all(&place);
     fs::rename(&part, &place)?;
     File::open(tree.join("graphics"))?.sync_all()
@@ -289,6 +298,68 @@ chip 0000:01:00.0 1002:6798 radeon graphics=amd screen
 chip 0000:02:00.0 10de:139b nvidia nvidia=nvidia-580 graphics=nvidia-580 laptop
 chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
 ";
+
+    /// `data` as a zstd frame of blocks stored as they are; not `whole`,
+    /// its second half left out, as a download cut short.
+    fn stored(data: &[u8], whole: bool) -> Vec<u8> {
+        // The magic, no content size, a window of 128 KiB.
+        let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
+        let chunks: Vec<&[u8]> = data.chunks(1000).collect();
+        let count = if whole {
+            chunks.len()
+        } else {
+            chunks.len() / 2
+        };
+        for (index, chunk) in chunks[..count].iter().enumerate() {
+            let last = whole && index + 1 == count;
+            let header = ((chunk.len() as u32) << 3) | u32::from(last);
+            out.extend_from_slice(&header.to_le_bytes()[..3]);
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    /// Graphics files cut short are taken away, and the whole ones there
+    /// before are left as they were (#120).
+    #[test]
+    fn graphics_files_cut_short_leave_nothing_behind() {
+        let work = std::env::temp_dir().join(format!("saule-graphics-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let driver = work.join("driver");
+        fs::create_dir_all(driver.join("lib")).unwrap();
+        fs::write(driver.join("version"), b"580\n").unwrap();
+        fs::write(driver.join("lib/libnvidia.so"), vec![9u8; 20_000]).unwrap();
+        let archive = cpio::pack(&driver).unwrap();
+        let partition = work.join("partition");
+        fs::create_dir_all(partition.join("disk/2026.12.16/graphics")).unwrap();
+
+        let unpack = |bytes: Vec<u8>| {
+            let path = work.join("graphics");
+            fs::write(&path, &bytes).unwrap();
+            let mut file = File::open(&path).unwrap();
+            unpack_into(
+                &mut file,
+                0,
+                bytes.len() as u64,
+                "2026.12.16",
+                "nvidia-580",
+                &partition,
+            )
+        };
+        unpack(stored(&archive, true)).unwrap();
+        let place = partition.join("disk/2026.12.16/graphics/nvidia-580");
+        assert_eq!(
+            fs::read(place.join("lib/libnvidia.so")).unwrap().len(),
+            20_000
+        );
+
+        assert!(unpack(stored(&archive, false)).is_err());
+        assert!(!partition
+            .join("disk/2026.12.16/graphics/nvidia-580.new")
+            .exists());
+        assert!(place.join("version").is_file(), "the whole ones are kept");
+        let _ = fs::remove_dir_all(&work);
+    }
 
     #[test]
     fn a_machine_takes_what_its_chips_use() {
