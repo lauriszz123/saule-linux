@@ -307,7 +307,9 @@ fn charger_said(charger: &HashMap<String, String>) -> String {
 
 fn supply_of(supplies: &Path, kind: &str, names: &[&str]) -> HashMap<String, String> {
     for (_, path) in folders(supplies) {
-        if first_line(&path.join("type")) == kind {
+        // A controller's or a mouse's battery (`scope` "Device") is not
+        // the computer's.
+        if first_line(&path.join("type")) == kind && first_line(&path.join("scope")) != "Device" {
             return fields_of(&path, names);
         }
     }
@@ -671,6 +673,20 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         assert_eq!(battery_said(&battery), "25% discharging 1968 mA 3.52 V 6.9 W");
+    }
+
+    #[test]
+    fn a_controller_s_battery_is_not_the_computer_s() {
+        let dir = std::env::temp_dir().join(format!("saule-watch-pad-{}", std::process::id()));
+        // Listed first: an Apple mouse's ("AppleMouse...") sorts before BAT0.
+        for (name, scope, capacity) in [("AppleMouse-battery", "Device", "15"), ("BAT0", "System", "90")] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("type"), "Battery\n").unwrap();
+            fs::write(dir.join(name).join("scope"), format!("{scope}\n")).unwrap();
+            fs::write(dir.join(name).join("capacity"), format!("{capacity}\n")).unwrap();
+        }
+        assert_eq!(battery(&dir).get("capacity").map(String::as_str), Some("90"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

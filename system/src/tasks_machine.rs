@@ -173,6 +173,10 @@ fn battery(text: &mut String) {
         if fs::read_to_string(format!("{dir}/type")).unwrap_or_default().trim() != "Battery" {
             continue;
         }
+        // A controller's or a mouse's battery is not the computer's.
+        if fs::read_to_string(format!("{dir}/scope")).unwrap_or_default().trim() == "Device" {
+            continue;
+        }
         let percent = number(&format!("{dir}/capacity")).unwrap_or(-1);
         let status = fs::read_to_string(format!("{dir}/status")).unwrap_or_default().trim().to_string();
         // Power in µW, or worked out from µA and µV.

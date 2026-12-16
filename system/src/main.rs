@@ -20,6 +20,7 @@
 //!   disks
 //!   clock
 //!   bluetooth
+//!   devices     controllers, keyboards, mice, headphones: their batteries
 //!   update
 //!   report
 //!   apps
@@ -68,6 +69,7 @@ mod account;
 mod backlight;
 mod bluetooth;
 mod clock;
+mod devices;
 mod disks;
 mod files;
 mod form;
@@ -124,6 +126,7 @@ fn main() {
     power::watch_supply();
     form::watch();
     watch::start();
+    devices::start();
 
     requests::serve(|request| {
         let (word, rest) = request.split_once(' ').unwrap_or((request, ""));

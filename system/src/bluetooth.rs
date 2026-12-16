@@ -29,7 +29,10 @@
 //!   scanning 0|1
 //!   passkey  ADDRESS  DIGITS     a keyboard being paired: these are to
 //!                                be typed on it, and Enter pressed
-//!   device   ADDRESS  PAIRED 0|1  CONNECTED 0|1  NAME
+//!   device   ADDRESS  PAIRED 0|1  CONNECTED 0|1  NAME  ICON  BATTERY
+//!
+//! ICON is BlueZ's name for what it is (`input-gaming`, `audio-headset`),
+//! BATTERY how full it is, -1 where it does not say.
 //!
 //! The requests:
 //!
@@ -300,10 +303,15 @@ impl Bluetooth {
                 if on {
                     connected.push((address.clone(), name.clone()));
                 }
+                // What it is (BlueZ's icon name: `input-gaming`,
+                // `audio-headset`) and how full its battery is, -1 where
+                // it says nothing: for the bar (`devices.rs`).
                 lines.push(format!(
-                    "device\t{address}\t{}\t{}\t{name}",
+                    "device\t{address}\t{}\t{}\t{name}\t{}\t{}",
                     u8::from(value(&info, "Paired") == "yes"),
                     u8::from(on),
+                    value(&info, "Icon").replace('\t', " "),
+                    battery(&value(&info, "Battery Percentage")),
                 ));
             }
         }
@@ -620,6 +628,15 @@ fn value(text: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `0x3c (60)`, how BlueZ says a battery's percentage: 60. -1 for
+/// nothing said.
+fn battery(said: &str) -> i32 {
+    said.split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .and_then(|(number, _)| number.trim().parse().ok())
+        .unwrap_or(-1)
+}
+
 /// `Device AA:BB:CC:DD:EE:FF Name of it`, a line each: the address and
 /// the name.
 fn devices(text: &str) -> Vec<(String, String)> {
@@ -734,6 +751,14 @@ mod tests {
         assert_eq!(sink_of(pcms, "11:22:33:44:55:66"), None);
         assert_eq!(sink_of(pcms, "AA:BB:CC:DD:EE:FF"), None);
         assert_eq!(sink_of("", "00:1A:7D:DA:71:13"), None);
+    }
+
+    #[test]
+    fn a_battery_is_its_percentage_or_nothing() {
+        let info = "Device AA:BB:CC:DD:EE:FF (public)\n\tIcon: input-gaming\n\tBattery Percentage: 0x3c (60)\n";
+        assert_eq!(battery(&value(info, "Battery Percentage")), 60);
+        assert_eq!(value(info, "Icon"), "input-gaming");
+        assert_eq!(battery(&value("\tPaired: yes\n", "Battery Percentage")), -1);
     }
 
     #[test]
