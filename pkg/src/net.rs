@@ -9,8 +9,20 @@ use sha2::{Digest, Sha256};
 
 pub const ARCHIVE: &str = "https://archive.ubuntu.com/ubuntu";
 
+/// What asks: given up on where no connection is made in 20 s, or nothing
+/// comes for a minute (a stalled connection), so an app waiting on `pkg
+/// get` hears of it; never on a large download that is still coming.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout_read(std::time::Duration::from_secs(60))
+        .user_agent("Saule-Linux")
+        .build()
+}
+
 pub fn get(url: &str) -> io::Result<Vec<u8>> {
-    let response = ureq::get(url)
+    let response = agent()
+        .get(url)
         .call()
         .map_err(|e| io::Error::other(format!("{url}: {e}")))?;
     let mut out = Vec::new();
@@ -22,7 +34,8 @@ pub fn get(url: &str) -> io::Result<Vec<u8>> {
 /// data is more than a tablet's memory): its SHA-256, worked out on the
 /// way. Written beside it first, and put in its place only when whole.
 pub fn get_to(url: &str, to: &Path, on: &mut dyn FnMut(u64, u64)) -> io::Result<String> {
-    let response = ureq::get(url)
+    let response = agent()
+        .get(url)
         .call()
         .map_err(|e| io::Error::other(format!("{url}: {e}")))?;
     let total: u64 = response.header("Content-Length").and_then(|n| n.parse().ok()).unwrap_or(0);
