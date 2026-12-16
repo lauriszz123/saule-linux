@@ -34,6 +34,65 @@ const ICONS: &str = "/usr/share/icons/hicolor";
 /// folders through, outside its sandbox.
 const WITH: [&str; 3] = ["flatpak", "xdg-desktop-portal", "xdg-desktop-portal-gtk"];
 
+/// NVIDIA's own driver, as Flatpak apps need it: an app draws with its
+/// runtime's graphics libraries, and NVIDIA's are an add-on of their own
+/// on Flathub for each version of the driver
+/// (`org.freedesktop.Platform.GL.nvidia-580-196-11`), with a 32-bit one
+/// for apps with 32-bit parts (Steam, Wine). Without it an app sees no
+/// NVIDIA chip: an emulator listed none, and drew on the processor
+/// (llvmpipe). Flatpak fetches it by itself only as it updates.
+const NVIDIA_VERSION: &str = "/sys/module/nvidia/version";
+const GL: &str = "org.freedesktop.Platform.GL";
+const GL32: &str = "org.freedesktop.Platform.GL32";
+/// The branch every NVIDIA add-on is on, whichever the runtime.
+const GL_BRANCH: &str = "1.4";
+
+/// The add-on's name for NVIDIA's driver `version` ("580.196.11"):
+/// `nvidia-580-196-11`.
+pub fn nvidia_extension(version: &str) -> Option<String> {
+    let version = version.trim();
+    let plain = !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.');
+    plain.then(|| format!("nvidia-{}", version.replace('.', "-")))
+}
+
+/// What of NVIDIA's add-ons `dir` (Flatpak's own) wants for `extension`,
+/// as references to install: none where no app is installed (no
+/// runtime), the 32-bit one only where an app has 32-bit parts.
+fn gl_wanted(dir: &Path, extension: &str) -> Vec<String> {
+    let runtime = dir.join("runtime");
+    if !runtime.join("org.freedesktop.Platform").is_dir() {
+        return Vec::new();
+    }
+    let mut wanted = Vec::new();
+    for (kind, needed) in [(GL, true), (GL32, runtime.join("org.freedesktop.Platform.Compat.i386").is_dir())] {
+        let name = format!("{kind}.{extension}");
+        if needed && !runtime.join(&name).is_dir() {
+            wanted.push(format!("runtime/{name}/x86_64/{GL_BRANCH}"));
+        }
+    }
+    wanted
+}
+
+/// NVIDIA's add-ons in `dir` for other versions of the driver than
+/// `extension`: over 300 MB each, of no use once the driver is updated.
+fn gl_stale(dir: &Path, extension: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.join("runtime")) else {
+        return Vec::new();
+    };
+    let mut stale: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            [GL, GL32].iter().any(|kind| {
+                name.strip_prefix(&format!("{kind}."))
+                    .is_some_and(|rest| rest.starts_with("nvidia-") && rest != extension)
+            })
+        })
+        .collect();
+    stale.sort();
+    stale
+}
+
 fn flatpak() -> Command {
     let mut command = background(FLATPAK);
     command.env("FLATPAK_SYSTEM_DIR", DIR).stdin(Stdio::null());
@@ -107,6 +166,9 @@ impl Apps {
         )
         .map_err(|why| format!("The app couldn't be installed. {why}"))?;
         let entry = export(&id).ok_or("This app has nothing to open.")?;
+        // The first app brings the runtime: NVIDIA's add-on with it.
+        let this = self.clone();
+        std::thread::spawn(move || this.nvidia_for_flatpaks());
         Ok(vec![App {
             id: format!("flatpak:{id}"),
             name: name.to_string(),
@@ -169,6 +231,31 @@ impl Apps {
         for id in ids {
             export(&id);
         }
+    }
+
+    /// NVIDIA's add-on for the driver running, where Flatpak apps are
+    /// installed and it is not; those for other versions taken away.
+    /// Whether nothing is left wanting.
+    pub(super) fn nvidia_for_flatpaks(&self) -> bool {
+        let Some(extension) = fs::read_to_string(NVIDIA_VERSION).ok().and_then(|v| nvidia_extension(&v)) else {
+            return true;
+        };
+        if !Path::new(FLATPAK).exists() {
+            return true;
+        }
+        let dir = Path::new(DIR);
+        let mut done = true;
+        for reference in gl_wanted(dir, &extension) {
+            eprintln!("saule-system: apps: {reference} for NVIDIA's driver");
+            if let Err(why) = self.run_flatpak(&["install", "--system", "--noninteractive", "-y", "flathub", &reference], None) {
+                eprintln!("saule-system: apps: {reference} not installed: {why}");
+                done = false;
+            }
+        }
+        for old in gl_stale(dir, &extension) {
+            let _ = self.run_flatpak(&["uninstall", "--system", "--noninteractive", "-y", &old], None);
+        }
+        done
     }
 
     /// flatpak run with `args`, as job `job`: how far it is told.
@@ -269,6 +356,34 @@ fn icons(id: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_s_add_on_is_wanted_for_the_driver_running_and_old_ones_are_not() {
+        assert_eq!(nvidia_extension("580.196.11\n").as_deref(), Some("nvidia-580-196-11"));
+        assert_eq!(nvidia_extension(""), None);
+        assert_eq!(nvidia_extension("../x"), None);
+
+        let dir = std::env::temp_dir().join(format!("saule-flatpak-gl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // No app installed: nothing wanted.
+        assert!(gl_wanted(&dir, "nvidia-580-196-11").is_empty());
+        fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform")).unwrap();
+        assert_eq!(gl_wanted(&dir, "nvidia-580-196-11"), ["runtime/org.freedesktop.Platform.GL.nvidia-580-196-11/x86_64/1.4"]);
+        // An app with 32-bit parts: the 32-bit one too.
+        fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform.Compat.i386")).unwrap();
+        assert_eq!(gl_wanted(&dir, "nvidia-580-196-11").len(), 2);
+        fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform.GL.nvidia-580-196-11")).unwrap();
+        fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform.GL32.nvidia-580-196-11")).unwrap();
+        assert!(gl_wanted(&dir, "nvidia-580-196-11").is_empty());
+        // The driver updated: the old ones go, the default stays.
+        fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform.GL.default")).unwrap();
+        assert_eq!(
+            gl_stale(&dir, "nvidia-590-1-2"),
+            ["org.freedesktop.Platform.GL.nvidia-580-196-11", "org.freedesktop.Platform.GL32.nvidia-580-196-11"]
+        );
+        assert!(gl_stale(&dir, "nvidia-580-196-11").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_reference_names_its_app() {

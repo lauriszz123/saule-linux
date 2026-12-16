@@ -42,6 +42,8 @@ mod updates;
 
 use appimage::{appimage_entry, unpack_appimage, APPIMAGES};
 pub use jobs::Phase;
+/// Where Flatpak keeps what it installs (`flatpak.rs`).
+pub const FLATPAK_DIR: &str = flatpak::DIR;
 
 const PKG: &str = "/bin/pkg";
 const SYSTEM: &str = "/data/system";
@@ -98,6 +100,15 @@ pub fn start() -> Apps {
     std::thread::spawn(move || {
         if later.0.lock().is_ok_and(|s| !s.apps.is_empty()) {
             later.add_plugins();
+        }
+    });
+    // NVIDIA's driver running: its add-on for the Flatpak apps, once the
+    // network is up, tried again until it comes (`flatpak.rs`).
+    let nvidia = apps.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        while !nvidia.nvidia_for_flatpaks() {
+            std::thread::sleep(std::time::Duration::from_secs(10 * 60));
         }
     });
     apps
