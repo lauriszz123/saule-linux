@@ -18,7 +18,10 @@
 //! A stick has all the graphics files; an installed system those of its
 //! own chips, which the system downloads when they are missing (a chip
 //! put in later, a system updated from before them): see `wanted` in
-//! [`STATE`].
+//! [`STATE`]. Those downloaded are on the data disk, in
+//! `<version>/<name>/` in [`STORE`]: two versions of NVIDIA's driver do
+//! not fit in the system partition (saule-linux#120). They are looked
+//! for there first.
 //!
 //! An AMD chip is given the module its ids name (radeon to the R9 290,
 //! amdgpu after), with the `amd` firmware. An NVIDIA chip is given
@@ -65,6 +68,9 @@ pub const CHOICE: &str = "/data/system/graphics";
 const FIRMWARE: &str = "/lib/firmware";
 const BUS: &str = "/sys/bus/pci/devices";
 const RELEASE: &str = "/etc/saule-release";
+/// The graphics files downloaded, a folder a version
+/// (`../../../install/src/graphics.rs`).
+const STORE: &str = "/data/system/var/lib/graphics";
 /// How long the screen's chip is waited for once its driver is loaded.
 const SCREEN_COMES: Duration = Duration::from_secs(15);
 
@@ -91,8 +97,8 @@ pub fn start() {
         ));
     }
     let list = fs::read_to_string(tree.join("graphics.list")).unwrap_or_default();
-    let graphics = tree.join("graphics");
-    let there = |name: &str| graphics.join(name).join("version").is_file();
+    let folder = |name: &str| graphics_folder(Path::new(STORE), &tree, name);
+    let there = |name: &str| folder(name).join("version").is_file();
     let saved = sleep_folder();
     let mut done = load::loaded();
     let mut given = Vec::new();
@@ -131,14 +137,14 @@ pub fn start() {
             Driver::Nothing => Ok(()),
             Driver::Kernel { module, firmware } => {
                 match firmware {
-                    Some(name) => link_firmware(&graphics.join(name).join("firmware")),
+                    Some(name) => link_firmware(&folder(name).join("firmware")),
                     None => link_firmware(&tree.join("firmware")),
                 }
                 modules.load(module, "", &mut done)
             }
             Driver::Nvidia { graphics: name } => {
                 let off = laptop && listed.as_ref().is_some_and(|l| l.runtime_pm);
-                nvidia::start(&graphics.join(name), &modules, &mut done, off, &saved)
+                nvidia::start(&folder(name), &modules, &mut done, off, &saved)
             }
         };
         let driver = match (&planned.driver, &result) {
@@ -222,6 +228,18 @@ fn write_state(head: &str, chips: &[plan::Chip], wanted: &[String]) {
 }
 
 /// The kernel's release (`6.18.64-saule`): the modules' folder's name.
+/// Where the graphics files `name` of the version in `tree` are: those
+/// downloaded to the data disk (`store`), else those beside the apps.
+fn graphics_folder(store: &Path, tree: &Path, name: &str) -> PathBuf {
+    let version = tree.file_name().unwrap_or_default();
+    let downloaded = store.join(version).join(name);
+    if downloaded.join("version").is_file() {
+        downloaded
+    } else {
+        tree.join("graphics").join(name)
+    }
+}
+
 /// The running version's folder on the disk the machine started from,
 /// where its modules are (`modules/<release>/`).
 pub(crate) fn tree() -> PathBuf {
@@ -308,6 +326,28 @@ mod tests {
     use super::plan::{self, Chip, Choice, Driver};
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    /// Downloaded graphics files are taken from the data disk, and those
+    /// beside the apps (a stick's, an older install's) otherwise.
+    #[test]
+    fn downloaded_graphics_files_are_found_on_the_data_disk() {
+        let base = std::env::temp_dir().join(format!("saule-init-graphics-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (store, tree) = (base.join("store"), base.join("disk/2026.12.16.1127"));
+        fs::create_dir_all(tree.join("graphics/amd")).unwrap();
+        fs::write(tree.join("graphics/amd/version"), "amd\n").unwrap();
+        fs::create_dir_all(store.join("2026.12.16.1127/nvidia-580")).unwrap();
+        fs::write(store.join("2026.12.16.1127/nvidia-580/version"), "580\n").unwrap();
+        // Another version's are not this one's.
+        fs::create_dir_all(store.join("2026.12.15.2328/amd")).unwrap();
+        fs::write(store.join("2026.12.15.2328/amd/version"), "amd\n").unwrap();
+        assert_eq!(
+            super::graphics_folder(&store, &tree, "nvidia-580"),
+            store.join("2026.12.16.1127/nvidia-580")
+        );
+        assert_eq!(super::graphics_folder(&store, &tree, "amd"), tree.join("graphics/amd"));
+        let _ = fs::remove_dir_all(&base);
+    }
 
     /// The modules and list as built (`make usb-image`), if they are.
     fn built() -> Option<(Modules, String)> {

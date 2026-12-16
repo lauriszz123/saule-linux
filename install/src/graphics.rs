@@ -13,11 +13,21 @@
 //!   …64 bytes: the signature…
 //! ```
 //!
-//! Applying one unpacks it into `disk/<version>/graphics/<name>/` in the
-//! system's partition, beside that version's apps, where init loads the
-//! drivers from (`../init/src/graphics`). The version's folder has to be
-//! there already: a graphics file is for the system it was built with
-//! (NVIDIA's modules are built against its kernel).
+//! Applying one unpacks it into `<version>/<name>/` in [`STORE`], on the
+//! data disk, where init loads the drivers from (`../init/src/graphics`).
+//! The version's folder of apps has to be on the system partition
+//! already: a graphics file is for the system it was built with (NVIDIA's
+//! modules are built against its kernel).
+//!
+//! They were once unpacked beside that version's apps, in
+//! `disk/<version>/graphics/<name>/` in the system partition, where a
+//! stick and an installed system still have those of their own chips.
+//! But NVIDIA's driver is 184 MB unpacked, and after an update the new
+//! version's is fetched while the running one's is in use: two of them
+//! do not fit in a partition of 512 MiB with the apps of both (#120).
+//! The data disk has the room. A version's are let go of with it: when
+//! it is neither running nor the version the machine starts next
+//! ([`tidy`]).
 //!
 //! Which ones a machine takes is what init found its chips use
 //! (`/run/saule/graphics`, `graphics=` on a chip's line), looked up by
@@ -33,8 +43,7 @@ use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha512};
 
 use crate::cpio;
-use crate::sys::Mounted;
-use crate::update::{self, MAGIC, PUBLIC, TARGET_AT};
+use crate::update::{self, MAGIC, PUBLIC};
 
 /// The name a graphics file's one file has in its header.
 pub const PREFIX: &str = "graphics/";
@@ -44,6 +53,9 @@ const STATE: &str = "/run/saule/graphics";
 const CHOICE: &str = "/data/system/graphics";
 /// Where the running system keeps its partition, read only.
 const MOUNTED: &str = "/run/saule/disk";
+/// Where graphics files are unpacked, a folder a version. Init reads the
+/// same path (`../init/src/graphics/mod.rs`).
+pub const STORE: &str = "/data/system/var/lib/graphics";
 /// The most a graphics file unpacks to: far more than any is.
 const LARGEST: u64 = 4 << 30;
 
@@ -117,7 +129,8 @@ pub fn bundle(
     fs::rename(&part, out)
 }
 
-/// Apply the graphics file in `path` to this machine's system partition.
+/// Apply the graphics file in `path` to this machine: unpacked to the
+/// data disk, for a version on its system partition.
 pub fn apply(path: &Path) -> io::Result<()> {
     let mut file = File::open(path)?;
     let header = update::check(&mut file, PUBLIC)?;
@@ -131,32 +144,44 @@ pub fn apply(path: &Path) -> io::Result<()> {
             "This is not a graphics file for Saule Linux.",
         ));
     };
-    let Some(device) = update::system_device() else {
+    // Only for a system installed on this machine's disk.
+    if update::system_device().is_none() {
         return Err(io::Error::other(
             "This computer has no installed Saule Linux.",
         ));
-    };
-    let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
-    update::make_room(target.path(), &update::running_version());
+    }
+    let partition = Path::new(MOUNTED);
+    let store = Path::new(STORE);
+    let next = fs::read_to_string(partition.join("version")).unwrap_or_default();
+    tidy(store, &[&update::running_version(), next.trim()]);
     let written = unpack_into(
         &mut file,
         header.body_at,
         *length,
         &header.version,
         name,
-        target.path(),
+        partition,
+        store,
     );
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
-    target.unmount()?;
-    written.map_err(update::said)?;
+    written.map_err(|error| {
+        if update::full(&error) {
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                "There isn't enough space on the disk for the graphics files.",
+            )
+        } else {
+            error
+        }
+    })?;
     println!("done {name}");
     Ok(())
 }
 
-/// The archive at `at`, `length` long, into the folder of `version` in
-/// `partition`, as `graphics/<name>`: whole beside the old, then in its
-/// place.
+/// The archive at `at`, `length` long, into `store` as `<version>/<name>`,
+/// for the version whose apps are in `partition`: whole beside the old,
+/// then in its place.
 fn unpack_into(
     file: &mut File,
     at: u64,
@@ -164,6 +189,7 @@ fn unpack_into(
     version: &str,
     name: &str,
     partition: &Path,
+    store: &Path,
 ) -> io::Result<()> {
     let tree = partition.join("disk").join(version);
     if version.is_empty() || version.contains('/') || !tree.is_dir() {
@@ -171,8 +197,10 @@ fn unpack_into(
             "This computer has no Saule Linux {version} for these graphics files."
         )));
     }
-    let place = tree.join("graphics").join(name);
-    let part = tree.join("graphics").join(format!("{name}.new"));
+    let folder = store.join(version);
+    fs::create_dir_all(&folder)?;
+    let place = folder.join(name);
+    let part = folder.join(format!("{name}.new"));
     let _ = fs::remove_dir_all(&part);
     file.seek(SeekFrom::Start(at))?;
     let compressed = BufReader::new(Read::take(&mut *file, length));
@@ -190,7 +218,26 @@ fn unpack_into(
     }
     let _ = fs::remove_dir_all(&place);
     fs::rename(&part, &place)?;
-    File::open(tree.join("graphics"))?.sync_all()
+    File::open(&folder)?.sync_all()
+}
+
+/// The versions' folders in `store` but those in `keep`, and whatever an
+/// unpacking cut short left, let go of. Nothing of a version goes while
+/// one of those to keep is not known.
+pub(crate) fn tidy(store: &Path, keep: &[&str]) {
+    let known = keep.iter().all(|version| !version.is_empty());
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if known && !keep.contains(&name.as_str()) {
+            let _ = fs::remove_dir_all(entry.path());
+            continue;
+        }
+        for each in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            if each.file_name().to_string_lossy().ends_with(".new") {
+                let _ = fs::remove_dir_all(each.path());
+            }
+        }
+    }
 }
 
 /// The ids of the chips init found using or wanting graphics files
@@ -225,16 +272,24 @@ fn listed(list: &str, id: &str) -> Option<String> {
 }
 
 /// The graphics files this machine's chips take in `version` that its
-/// folder in `partition` does not have.
-fn wanted_in(state: &str, chosen: bool, partition: &Path, version: &str) -> Vec<String> {
+/// folder in `partition` does not have, nor `store`.
+fn wanted_in(
+    state: &str,
+    chosen: bool,
+    partition: &Path,
+    store: &Path,
+    version: &str,
+) -> Vec<String> {
     let tree = partition.join("disk").join(version);
     let list = fs::read_to_string(tree.join("graphics.list")).unwrap_or_default();
+    let there = |name: &str| {
+        store.join(version).join(name).join("version").is_file()
+            || tree.join("graphics").join(name).join("version").is_file()
+    };
     let mut names: Vec<String> = Vec::new();
     for id in chips_with_graphics(state, chosen) {
         if let Some(name) = listed(&list, &id) {
-            if !names.contains(&name)
-                && !tree.join("graphics").join(&name).join("version").is_file()
-            {
+            if !names.contains(&name) && !there(&name) {
                 names.push(name);
             }
         }
@@ -246,7 +301,13 @@ fn wanted_in(state: &str, chosen: bool, partition: &Path, version: &str) -> Vec<
 pub fn wanted(version: &str) -> Vec<String> {
     let state = fs::read_to_string(STATE).unwrap_or_default();
     let chosen = fs::read_to_string(CHOICE).is_ok_and(|choice| choice.trim() == "nvidia");
-    wanted_in(&state, chosen, Path::new(MOUNTED), version)
+    wanted_in(
+        &state,
+        chosen,
+        Path::new(MOUNTED),
+        Path::new(STORE),
+        version,
+    )
 }
 
 /// The graphics files this machine's chips use, by name (a stick has
@@ -331,7 +392,8 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
         fs::write(driver.join("lib/libnvidia.so"), vec![9u8; 20_000]).unwrap();
         let archive = cpio::pack(&driver).unwrap();
         let partition = work.join("partition");
-        fs::create_dir_all(partition.join("disk/2026.12.16/graphics")).unwrap();
+        let store = work.join("store");
+        fs::create_dir_all(partition.join("disk/2026.12.16")).unwrap();
 
         let unpack = |bytes: Vec<u8>| {
             let path = work.join("graphics");
@@ -344,21 +406,41 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
                 "2026.12.16",
                 "nvidia-580",
                 &partition,
+                &store,
             )
         };
         unpack(stored(&archive, true)).unwrap();
-        let place = partition.join("disk/2026.12.16/graphics/nvidia-580");
+        let place = store.join("2026.12.16/nvidia-580");
         assert_eq!(
             fs::read(place.join("lib/libnvidia.so")).unwrap().len(),
             20_000
         );
 
         assert!(unpack(stored(&archive, false)).is_err());
-        assert!(!partition
-            .join("disk/2026.12.16/graphics/nvidia-580.new")
-            .exists());
+        assert!(!store.join("2026.12.16/nvidia-580.new").exists());
         assert!(place.join("version").is_file(), "the whole ones are kept");
         let _ = fs::remove_dir_all(&work);
+    }
+
+    /// A version's graphics files go when it is neither running nor the
+    /// next to start; none go while either is not known (#120).
+    #[test]
+    fn graphics_files_go_with_their_version() {
+        let store =
+            std::env::temp_dir().join(format!("saule-graphics-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&store);
+        for version in ["2026.12.15.2306", "2026.12.15.2328", "2026.12.16.1127"] {
+            fs::create_dir_all(store.join(version).join("nvidia-580")).unwrap();
+        }
+        fs::create_dir_all(store.join("2026.12.16.1127/nvidia-580.new")).unwrap();
+        tidy(&store, &["2026.12.16.1127", ""]);
+        assert!(store.join("2026.12.15.2306").is_dir());
+        assert!(!store.join("2026.12.16.1127/nvidia-580.new").exists());
+        tidy(&store, &["2026.12.16.1127", "2026.12.15.2328"]);
+        assert!(!store.join("2026.12.15.2306").exists());
+        assert!(store.join("2026.12.15.2328/nvidia-580").is_dir());
+        assert!(store.join("2026.12.16.1127/nvidia-580").is_dir());
+        let _ = fs::remove_dir_all(&store);
     }
 
     #[test]
@@ -383,10 +465,15 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
             "1002:* amd\n10de:139b nvidia-580b\n",
         )
         .unwrap();
+        let store = partition.join("store");
         assert_eq!(
-            wanted_in(STATE, false, &partition, "2027.01.01.0000"),
+            wanted_in(STATE, false, &partition, &store, "2027.01.01.0000"),
             ["nvidia-580b"]
         );
+        // Downloaded to the data disk: not wanted again (#120).
+        fs::create_dir_all(store.join("2027.01.01.0000/nvidia-580b")).unwrap();
+        fs::write(store.join("2027.01.01.0000/nvidia-580b/version"), "580\n").unwrap();
+        assert!(wanted_in(STATE, false, &partition, &store, "2027.01.01.0000").is_empty());
         let _ = fs::remove_dir_all(&partition);
     }
 
@@ -433,6 +520,7 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
             [("graphics/amd".to_string(), header.files[0].1)]
         );
         let partition = base.join("partition");
+        let store = base.join("store");
         // No folder for that version: refused.
         assert!(unpack_into(
             &mut file,
@@ -440,7 +528,8 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
             header.files[0].1,
             &header.version,
             "amd",
-            &partition
+            &partition,
+            &store
         )
         .is_err());
         fs::create_dir_all(partition.join("disk/2026.12.15.2300")).unwrap();
@@ -451,9 +540,10 @@ chip 0000:03:00.0 10de:1c82 nouveau nvidia=nvidia-580
             &header.version,
             "amd",
             &partition,
+            &store,
         )
         .unwrap();
-        let unpacked = partition.join("disk/2026.12.15.2300/graphics/amd");
+        let unpacked = store.join("2026.12.15.2300/amd");
         assert_eq!(
             fs::read(unpacked.join("firmware/radeon/R710_rlc.bin.zst")).unwrap(),
             b"firmware"

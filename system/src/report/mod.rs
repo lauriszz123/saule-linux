@@ -385,6 +385,7 @@ fn gather(notes: &str) -> String {
         }
     }
     text.push_str(&system_disk(Path::new(SYSTEM_DISK)));
+    text.push_str(&downloaded_graphics(Path::new(GRAPHICS_STORE)));
 
     section(&mut text, "Programs");
     text.push_str(&end_of(&run(&["ps"])));
@@ -442,6 +443,31 @@ fn gather(notes: &str) -> String {
 /// report.
 /// Where init keeps the system partition mounted (`../../init/src/disk.rs`).
 const SYSTEM_DISK: &str = "/run/saule/disk";
+/// The graphics files downloaded, on the data disk, a folder a version
+/// (`../../../install/src/graphics.rs`).
+const GRAPHICS_STORE: &str = "/data/system/var/lib/graphics";
+
+/// The graphics files downloaded to `store`, each version's apart.
+fn downloaded_graphics(store: &Path) -> String {
+    let mut text = String::new();
+    let mut versions: Vec<_> = fs::read_dir(store).into_iter().flatten().flatten().collect();
+    versions.sort_by_key(|entry| entry.file_name());
+    for version in versions {
+        let mut packs: Vec<_> =
+            fs::read_dir(version.path()).into_iter().flatten().flatten().collect();
+        packs.sort_by_key(|entry| entry.file_name());
+        for pack in packs {
+            let _ = writeln!(
+                text,
+                "graphics files: {}/{} {} MB",
+                version.file_name().to_string_lossy(),
+                pack.file_name().to_string_lossy(),
+                taken(&pack.path()) / 1_000_000
+            );
+        }
+    }
+    text
+}
 
 /// The system partition `at`: the room left on it, and what takes it,
 /// each version's apps and graphics files apart. A full one keeps any
@@ -566,6 +592,11 @@ mod tests {
             "{text}"
         );
         assert_eq!(system_disk(&at.join("missing")), "");
+        assert_eq!(
+            downloaded_graphics(&at.join("disk")),
+            "graphics files: 2026.12.15.2328/bin 2 MB\n\
+             graphics files: 2026.12.15.2328/graphics 3 MB\n"
+        );
         let _ = fs::remove_dir_all(&at);
     }
 }

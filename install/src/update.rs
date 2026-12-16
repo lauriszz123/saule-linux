@@ -393,6 +393,11 @@ pub fn apply(path: &Path) -> io::Result<()> {
     unsafe { libc::sync() };
     target.unmount()?;
     written.map_err(said)?;
+    // The graphics files of versions neither running nor about to.
+    crate::graphics::tidy(
+        Path::new(crate::graphics::STORE),
+        &[&header.version, &running],
+    );
     println!("done {}", header.version);
     Ok(())
 }
