@@ -1109,18 +1109,32 @@ static int download_id(WebKitDownload *download)
 
 /* How far a download has come, told the app as it goes
  * ("downloading\t<id>\t<0 to 1>\t<bytes so far>\t<bytes in all, 0 not
- * known>\t<file's name>"): each thousandth of the way, not each block. */
-static void download_progress(WebKitDownload *download, GParamSpec *spec, gpointer data)
+ * known>\t<file's name>"): each thousandth of the way, and every tenth
+ * of a second between, not each block. Told as the bytes come
+ * (`received-data`), not as WebKit's estimate moves: that stays at 0 for
+ * a file whose size the server does not say, and such a download was
+ * heard of only once it was over. */
+#define DOWNLOAD_TOLD_EVERY (G_USEC_PER_SEC / 10)
+
+static void download_progress(WebKitDownload *download, guint64 length, gpointer data)
 {
-    (void)spec;
+    (void)length;
     (void)data;
     SwPage *page = download_page(download);
     if (!page)
         return;
     double done = webkit_download_get_estimated_progress(download);
     int step = (int)(done * 1000.0) + 1;
-    if (step == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "saule-step")))
+    gint64 now = g_get_monotonic_time();
+    gint64 *told = g_object_get_data(G_OBJECT(download), "saule-told");
+    if (!told) {
+        told = g_new0(gint64, 1);
+        g_object_set_data_full(G_OBJECT(download), "saule-told", told, g_free);
+    }
+    if (step == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "saule-step"))
+        && now - *told < DOWNLOAD_TOLD_EVERY)
         return;
+    *told = now;
     g_object_set_data(G_OBJECT(download), "saule-step", GINT_TO_POINTER(step));
     WebKitURIResponse *response = webkit_download_get_response(download);
     guint64 total = response ? webkit_uri_response_get_content_length(response) : 0;
@@ -1167,7 +1181,7 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
     g_signal_connect(download, "finished", G_CALLBACK(download_finished), NULL);
     g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
     g_object_set_data(G_OBJECT(download), "saule-id", GINT_TO_POINTER(++downloads_made));
-    g_signal_connect(download, "notify::estimated-progress", G_CALLBACK(download_progress), NULL);
+    g_signal_connect(download, "received-data", G_CALLBACK(download_progress), NULL);
 }
 
 /* ---------------------------------------------------------------------- */
