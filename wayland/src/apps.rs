@@ -295,12 +295,27 @@ pub fn open(id: &str) -> bool {
         return false;
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
-    Command::new(program)
-        .args(args)
-        .current_dir(home)
-        .stdin(Stdio::null())
-        .spawn()
-        .is_ok()
+    let start = move |program: PathBuf, args: Vec<String>| {
+        Command::new(program)
+            .args(args)
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    // A Flathub app's sound goes through a server started for it first,
+    // waited for away from the windows this bridge keeps drawing.
+    if crate::pulse::is_flatpak(&program, args) {
+        let args = args.to_vec();
+        return std::thread::Builder::new()
+            .name("flatpak-open".into())
+            .spawn(move || {
+                crate::pulse::ready();
+                start(program, args);
+            })
+            .is_ok();
+    }
+    start(program, args.to_vec())
 }
 
 #[cfg(test)]

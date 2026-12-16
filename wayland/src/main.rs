@@ -19,6 +19,7 @@ mod compose;
 mod ending;
 mod keys;
 mod media;
+mod pulse;
 mod saule;
 mod state;
 

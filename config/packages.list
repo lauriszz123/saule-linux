@@ -66,6 +66,10 @@ alsa-utils mpv ffmpeg imagemagick espeak-ng
 # Sound to a Bluetooth speaker or headphones: BlueALSA, and its plugin for
 # the sound library (saule-system's bluetooth.rs)
 bluez-alsa-utils libasound2-plugin-bluez
+# Sound for Flathub apps, whose sandbox reaches it only through a
+# PulseAudio server: started by the Linux app bridge as one opens, gone a
+# minute after the last (wayland/src/pulse.rs)
+pulseaudio
 # Apps downloaded as AppImages, unpacked to run without FUSE (saule-system's
 # apps.rs)
 squashfs-tools
