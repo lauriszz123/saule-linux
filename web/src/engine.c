@@ -33,6 +33,7 @@
 
 #define _GNU_SOURCE
 #include "engine.h"
+#include "extensions.h"
 #include "memory.h"
 #include "video.h"
 
@@ -309,7 +310,9 @@ static WebKitUserContentManager *page_content(void)
     static WebKitUserContentManager *content;
     if (content)
         return content;
-    content = webkit_user_content_manager_new();
+    /* Shared with the extensions (extensions.c): blockers, scripts and
+     * style sheets. */
+    content = extensions_content();
     WebKitUserScript *fullscreen = webkit_user_script_new(FULLSCREEN_SCRIPT,
         WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
     webkit_user_content_manager_add_script(content, fullscreen);
@@ -1256,6 +1259,7 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
     wpe_display_set_available_input_devices(WPE_DISPLAY(display), devices);
     the_display = display;
 
+    extensions_start(data_dir);
     the_session = webkit_network_session_new(data_dir, cache_dir);
     webkit_network_session_set_itp_enabled(the_session, TRUE);
     WebKitCookieManager *cookies = webkit_network_session_get_cookie_manager(the_session);

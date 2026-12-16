@@ -30,6 +30,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 
 use saule_sdk::prelude::*;
 
+mod filters;
+
 saule_sdk::saule_package! {
     name = "webengine",
     version = "0.1.0",
@@ -334,6 +336,122 @@ fn set_dark(dark: bool) {
         let set = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int)>(at) };
         unsafe { set(dark as c_int) };
     }
+}
+
+// ─── extensions ────────────────────────────────────────────────────────────
+//
+// Safari's kind (extensions.c): content blockers, and scripts and style
+// sheets run on the pages they name, on every page. An engine from before
+// them has none of these functions, and they do nothing.
+
+/// The engine's `void NAME(const char *, …)` of up to four strings and
+/// an int, where it has it.
+fn call_texts(name: &'static std::ffi::CStr, texts: &[&str], last: Option<c_int>) {
+    if !started() {
+        return;
+    }
+    let Some(at) = optional(name) else {
+        return;
+    };
+    let texts: Vec<CString> = texts.iter().map(|t| c_text(t)).collect();
+    let p = |i: usize| texts.get(i).map_or(std::ptr::null(), |t| t.as_ptr());
+    // SAFETY: each is the engine's function of that many strings (and
+    // an int where `last` is given), as extensions.h declares them; the
+    // strings live through the call.
+    unsafe {
+        match (texts.len(), last) {
+            (0, None) => std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(at)(),
+            (1, None) => std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char)>(at)(p(0)),
+            (2, None) => std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *const c_char)>(at)(p(0), p(1)),
+            (3, None) => std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *const c_char, *const c_char)>(at)(
+                p(0),
+                p(1),
+                p(2),
+            ),
+            (3, Some(n)) => std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_int)>(
+                at,
+            )(p(0), p(1), p(2), n),
+            _ => {}
+        }
+    }
+}
+
+/// A content blocker made from the filter list at `path` (EasyList's
+/// form, or WebKit's own JSON), compiled and kept as `id`, and on every
+/// page once compiled (`blockerState`). How many rules it has; 0 where the
+/// list could not be read, or had none WebKit can take.
+#[saule_export(class = "Web")]
+fn add_blocker(id: String, path: String) -> i64 {
+    if !started() {
+        return 0;
+    }
+    let Ok(list) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    let (json, count) = filters::convert(&list);
+    if count > 0 {
+        call_texts(c"sw_rules_save", &[&id, &json], None);
+    }
+    count as i64
+}
+
+/// The blocker `id`, compiled before, on every page again (at a start).
+/// `blockerState` says "missing" where it is not kept, to be added anew.
+#[saule_export(class = "Web")]
+fn load_blocker(id: String) {
+    call_texts(c"sw_rules_load", &[&id], None);
+}
+
+/// The blocker `id` off, kept to be loaded again.
+#[saule_export(class = "Web")]
+fn blocker_off(id: String) {
+    call_texts(c"sw_rules_off", &[&id], None);
+}
+
+/// The blocker `id` off, and no longer kept.
+#[saule_export(class = "Web")]
+fn remove_blocker(id: String) {
+    call_texts(c"sw_rules_remove", &[&id], None);
+}
+
+/// What the blocker `id` is doing: "compiling", "on", "missing", "failed
+/// WHY", or "" (nothing asked of it, or an engine from before them).
+#[saule_export(class = "Web")]
+fn blocker_state(id: String) -> String {
+    if !started() {
+        return String::new();
+    }
+    let Some(at) = optional(c"sw_rules_state") else {
+        return String::new();
+    };
+    let id = c_text(&id);
+    // SAFETY: the engine's `char *sw_rules_state(const char *)`, whose
+    // string is ours to free.
+    let state = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char) -> *mut c_char>(at)(id.as_ptr()) };
+    taken(state).unwrap_or_default()
+}
+
+/// Every script and style sheet added (`addUserScript`, `addUserStyle`)
+/// taken off the pages, to be added again as they are now.
+#[saule_export(class = "Web")]
+fn reset_user_content() {
+    call_texts(c"sw_user_content_reset", &[], None);
+}
+
+/// A user script, run on the pages `pages` names (patterns a line, as
+/// WebKit takes them: "https://*.example.com/*"; "" for every page) but
+/// not those of `except`: as the page starts, or once it is loaded
+/// (`atEnd`, a userscript's `@run-at document-end`).
+#[saule_export(class = "Web")]
+fn add_user_script(source: String, pages: String, except: String, at_end: bool) {
+    call_texts(c"sw_user_script", &[&source, &pages, &except], Some(at_end as c_int));
+}
+
+/// A user style sheet, on the pages `pages` names ("" for every page)
+/// but not those of `except`.
+#[saule_export(class = "Web")]
+fn add_user_style(css: String, pages: String, except: String) {
+    call_texts(c"sw_user_style", &[&css, &pages, &except], None);
 }
 
 /// What a page copied since this was last asked, to put on the system's

@@ -164,7 +164,7 @@ engine() {
             -I/out/usr/include/wpe-webkit-2.0 -I/out/usr/include/wpe-webkit-2.0/wpe-platform \
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             -I/usr/include/libsoup-3.0 -I/usr/include/libdrm -I/usr/include/gstreamer-1.0 \
-            /web/engine.c /web/video.c /web/memory.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
+            /web/engine.c /web/extensions.c /web/video.c /web/memory.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
             -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
             -Wl,-z,defs -Wl,--as-needed
     strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
