@@ -95,6 +95,13 @@ pub fn start(state: &mut State, handle: &LoopHandle<'static, State>, drawing: &[
         return;
     }
     state.x11.started = true;
+    // Where X's sockets are (and Flatpak looks for them, to give a
+    // sandboxed app its display): open to all, as /tmp is. Smithay makes
+    // the sockets, not the folder.
+    if let Err(e) = sockets_folder(std::path::Path::new(X11_SOCKETS)) {
+        eprintln!("saule-wayland: X11 apps have no folder for X's sockets: {e}");
+        return;
+    }
     let env: Vec<(String, String)> = drawing.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let spawned = XWayland::spawn(&state.dh, None, env, true, Stdio::null(), Stdio::inherit(), |_| ());
     let (xwayland, client) = match spawned {
@@ -121,6 +128,19 @@ pub fn start(state: &mut State, handle: &LoopHandle<'static, State>, drawing: &[
     if let Err(e) = inserted {
         eprintln!("saule-wayland: Xwayland is not listened to: {e}");
     }
+}
+
+const X11_SOCKETS: &str = "/tmp/.X11-unix";
+
+/// The folder `at`, made where it is not there, open to everyone with
+/// only a file's owner removing it (1777, as /tmp).
+fn sockets_folder(at: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !at.is_dir() {
+        std::fs::create_dir_all(at)?;
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o1777))?;
+    }
+    Ok(())
 }
 
 /// Where an X11 window over another (a menu) is in that one's window:
@@ -248,6 +268,17 @@ mod tests {
         let moved = Rectangle::new((100, 50).into(), (800, 600).into());
         let menu = Rectangle::new((112, 80).into(), (200, 300).into());
         assert_eq!(over(menu, moved), Rectangle::new((12, 30).into(), (200, 300).into()));
+    }
+
+    #[test]
+    fn the_sockets_folder_is_made_open_to_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let at = std::env::temp_dir().join(format!("saule-x11-{}", std::process::id())).join(".X11-unix");
+        sockets_folder(&at).unwrap();
+        assert_eq!(std::fs::metadata(&at).unwrap().permissions().mode() & 0o7777, 0o1777);
+        // There already: left as it is.
+        sockets_folder(&at).unwrap();
+        let _ = std::fs::remove_dir_all(at.parent().unwrap());
     }
 
     #[test]
