@@ -189,16 +189,22 @@ pub fn install(request: &Request) -> io::Result<()> {
     // The firmware's own list: a tablet's shows a built-in disk only
     // through it. A disk not in it still boots where the firmware looks
     // for itself, so this does not stop an installation.
+    //
+    // GRUB also at Windows' boot manager's place, which some firmware
+    // starts and nothing else (an Inspiron 7559's). Whether or not the
+    // installer itself was started by UEFI: started by the firmware's
+    // legacy BIOS, it has just written the EFI system partition again, and
+    // a disk with a GPT gets no GRUB for a BIOS. Left without GRUB there,
+    // such a machine had nothing it would start, and the installer said it
+    // had finished (saule-linux#124).
     let mut file = crate::efi::loader(crate::efi::bits());
-    if crate::efi::uefi() {
-        let esp = crate::gpt::entries(&mut whole).into_iter().find(|entry| entry.system);
-        if let Some(esp) = esp {
-            let said = crate::efi::as_windows(&partition_device(&disk, esp.number));
-            if said.starts_with("GRUB also") {
-                file = crate::efi::WINDOWS;
-            }
-            say(&format!("firmware {said}"));
+    let esp = crate::gpt::entries(&mut whole).into_iter().find(|entry| entry.system);
+    if let Some(esp) = esp {
+        let said = crate::efi::as_windows(&partition_device(&disk, esp.number));
+        if said.starts_with("GRUB also") {
+            file = crate::efi::WINDOWS;
         }
+        say(&format!("firmware {said}"));
     }
     say(&format!("firmware {}", crate::efi::register(&mut whole, file)));
 
