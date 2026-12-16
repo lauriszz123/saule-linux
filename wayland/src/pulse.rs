@@ -10,8 +10,12 @@
 //! for any other program.
 //!
 //! Only then: a machine with no Flathub app open runs no server and pays
-//! nothing for it. The server leaves on its own a minute after its last
-//! app has (`--exit-idle-time`), and the next app opened starts it again.
+//! nothing for it. The server is ended a minute after the last Flathub
+//! app has closed ([`watch`]), and the next app opened starts it again.
+//! It does not end itself when idle (`--exit-idle-time`): an app that
+//! has played nothing yet (Epic Games' launcher before a video) is not
+//! one of its clients, and a server that left a minute after the app
+//! opened left the app silent for the rest of its life.
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -19,8 +23,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = "/usr/bin/pulseaudio";
-/// How long a server with no app playing through it stays.
-const IDLE: u32 = 60;
+/// How long the server stays once no Flathub app is open.
+const IDLE: Duration = Duration::from_secs(60);
+/// How often the open apps are looked at.
+const LOOK: Duration = Duration::from_secs(5);
 /// How long an app is held back for the server to start.
 const START: Duration = Duration::from_secs(3);
 
@@ -44,7 +50,7 @@ fn socket() -> Option<PathBuf> {
 pub fn arguments() -> Vec<String> {
     vec![
         "--daemonize=no".into(),
-        format!("--exit-idle-time={IDLE}"),
+        "--exit-idle-time=-1".into(),
         "--use-pid-file=no".into(),
         "--realtime=no".into(),
         "--high-priority=no".into(),
@@ -94,10 +100,35 @@ pub fn ready() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Waited for when it leaves, so it is not left a zombie.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    std::thread::spawn(move || watch(child));
+}
+
+/// Ends the server once no Flathub app has been open for [`IDLE`], and
+/// waits for it, so it is not left a zombie.
+fn watch(mut child: std::process::Child) {
+    let mut none_since: Option<Instant> = None;
+    loop {
+        std::thread::sleep(LOOK);
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        if any_flatpak_open(Path::new("/proc")) {
+            none_since = None;
+        } else if none_since.get_or_insert_with(Instant::now).elapsed() >= IDLE {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+    }
+}
+
+/// Whether a process runs in a Flathub app's sandbox: one whose root
+/// has Flatpak's `/.flatpak-info`.
+fn any_flatpak_open(proc: &Path) -> bool {
+    std::fs::read_dir(proc).into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            && entry.path().join("root/.flatpak-info").is_file()
+    })
 }
 
 #[cfg(test)]
@@ -113,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_plays_into_the_default_device_and_leaves_when_idle() {
+    fn the_server_plays_into_the_default_device() {
         let args = arguments();
         assert!(args.contains(&"-n".to_string()), "no configuration of its own");
         assert!(args.iter().any(|a| a.starts_with("--load=module-alsa-sink device=default")));
@@ -122,7 +153,30 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("--load=module-suspend-on-idle")));
         assert!(args.contains(&"--fail=no".to_string()), "a computer without a microphone still plays");
         assert!(args.iter().any(|a| a.starts_with("--load=module-native-protocol-unix")));
-        assert!(args.contains(&format!("--exit-idle-time={IDLE}")));
         assert!(args.contains(&"--daemonize=no".to_string()));
+    }
+
+    #[test]
+    fn the_server_never_leaves_by_itself_while_an_app_has_played_nothing() {
+        // Ended by `watch` once no Flathub app is open, never when idle:
+        // Epic Games opened, played nothing for a minute, and its videos
+        // were silent from then on.
+        let args = arguments();
+        assert!(args.contains(&"--exit-idle-time=-1".to_string()), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("--exit-idle-time=") && a != "--exit-idle-time=-1"));
+    }
+
+    #[test]
+    fn a_flathub_app_is_open_while_a_process_runs_in_its_sandbox() {
+        let proc = std::env::temp_dir().join(format!("saule-pulse-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        std::fs::create_dir_all(proc.join("12/root")).unwrap();
+        std::fs::create_dir_all(proc.join("self/root")).unwrap();
+        std::fs::write(proc.join("self/root/.flatpak-info"), "[Application]\nname=x\n").unwrap();
+        assert!(!any_flatpak_open(&proc), "an ordinary program, and no pid");
+        std::fs::create_dir_all(proc.join("503/root")).unwrap();
+        std::fs::write(proc.join("503/root/.flatpak-info"), "[Application]\nname=com.epicgames.launcher\n").unwrap();
+        assert!(any_flatpak_open(&proc));
+        let _ = std::fs::remove_dir_all(&proc);
     }
 }
