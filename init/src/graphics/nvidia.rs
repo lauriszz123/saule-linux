@@ -120,9 +120,16 @@ fn nodes() {
     }
 }
 
+/// Where the Linux apps' own libglvnd and Vulkan loader (Ubuntu's) look
+/// for drivers: a game started on this chip (`wayland/src/apps.rs`)
+/// finds NVIDIA's EGL, and its Vulkan driver and layer, there.
+const APPS_EGL_VENDORS: &str = "/usr/share/glvnd/egl_vendor.d";
+const APPS_VULKAN: &str = "/usr/share/vulkan";
+
 /// The libraries linked where they are found by name, GBM's backend
-/// where Shine looks for it, and libglvnd and libEGL_nvidia told of
-/// NVIDIA's EGL and of its drawing on GBM.
+/// where Shine looks for it, libglvnd and libEGL_nvidia told of
+/// NVIDIA's EGL and of its drawing on GBM, and the Vulkan loader of its
+/// driver.
 fn libraries(folder: &Path) {
     let lib = folder.join("lib");
     for entry in fs::read_dir(&lib).into_iter().flatten().flatten() {
@@ -147,8 +154,24 @@ fn libraries(folder: &Path) {
             folder.join("egl/platform/15_nvidia_gbm.json"),
             gl.join("egl_external_platform.d/15_nvidia_gbm.json"),
         ),
+        (
+            folder.join("egl/vendor/10_nvidia.json"),
+            Path::new(APPS_EGL_VENDORS).join("10_nvidia.json"),
+        ),
+        (
+            folder.join("vulkan/icd.d/nvidia_icd.json"),
+            Path::new(APPS_VULKAN).join("icd.d/nvidia_icd.json"),
+        ),
+        (
+            folder.join("vulkan/implicit_layer.d/nvidia_layers.json"),
+            Path::new(APPS_VULKAN).join("implicit_layer.d/nvidia_layers.json"),
+        ),
     ];
     for (from, to) in places {
+        // A pack made before it carried Vulkan.
+        if !from.exists() {
+            continue;
+        }
         if let Some(parent) = to.parent() {
             let _ = fs::create_dir_all(parent);
         }

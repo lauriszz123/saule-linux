@@ -18,6 +18,9 @@ pub struct App {
     pub class: String,
     /// The icon it ships with, by name or as a file (`Icon`).
     pub icon: String,
+    /// Its entry says it is a game (`Categories=…Game…`): a launcher's
+    /// (Epic Games', the Recomp launcher) or a game's own.
+    pub game: bool,
 }
 
 /// The app whose windows say they are `app_id`: by its desktop entry's
@@ -154,6 +157,7 @@ fn parse(id: &str, text: &str) -> Option<App> {
     let mut kind = None;
     let mut class = String::new();
     let mut icon = String::new();
+    let mut game = false;
     let mut hidden = false;
     for line in text.lines() {
         let line = line.trim();
@@ -173,6 +177,7 @@ fn parse(id: &str, text: &str) -> Option<App> {
             "Type" => kind = Some(value.trim().to_string()),
             "StartupWMClass" => class = value.trim().to_string(),
             "Icon" => icon = value.trim().to_string(),
+            "Categories" => game = value.split(';').any(|category| category.trim() == "Game"),
             "NoDisplay" | "Hidden" | "Terminal" if value.trim() == "true" => hidden = true,
             _ => {}
         }
@@ -186,7 +191,40 @@ fn parse(id: &str, text: &str) -> Option<App> {
         exec: exec?,
         class,
         icon,
+        game,
     })
+}
+
+/// What starts a game on the more powerful of two graphics chips (a
+/// laptop's GeForce or Radeon beside the processor's own, which draws the
+/// screen), by `sys`: NVIDIA's own driver's render offload, for OpenGL
+/// through GLX and EGL and for Vulkan (its layer then shows the game
+/// NVIDIA's chip alone); Mesa's (`DRI_PRIME`) for any other. A game a
+/// launcher starts has it too, from the launcher. Nothing with one chip.
+/// A program keeps the chip it started on: it is chosen here.
+pub fn powerful_chip(sys: &Path) -> Vec<(&'static str, &'static str)> {
+    let cards = fs::read_dir(sys.join("class/drm"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && entry.path().join("device").exists()
+        })
+        .count();
+    if cards < 2 {
+        return Vec::new();
+    }
+    if sys.join("module/nvidia").is_dir() {
+        return vec![
+            ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+            ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
+            ("__VK_LAYER_NV_optimus", "NVIDIA_only"),
+        ];
+    }
+    vec![("DRI_PRIME", "1")]
 }
 
 /// What a program that can open a window here is built with: Wayland
@@ -300,9 +338,12 @@ pub fn open(id: &str) -> bool {
         return false;
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
+    // A game, and a launcher of games, on the more powerful chip.
+    let chip = if app.game { powerful_chip(Path::new("/sys")) } else { Vec::new() };
     let start = move |program: PathBuf, args: Vec<String>| {
         Command::new(program)
             .args(args)
+            .envs(chip)
             // Where an X11 app opens its windows (Dolphin's Flatpak, Wine).
             .envs(crate::x11::display().map(|display| ("DISPLAY", display)))
             .current_dir(home)
@@ -328,6 +369,39 @@ pub fn open(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_or_a_launcher_of_games_is_known_by_its_entry() {
+        let entry = |categories: &str| {
+            format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\nCategories={categories}\n")
+        };
+        assert!(parse("recomp", &entry("Game;")).unwrap().game);
+        assert!(parse("dolphin", &entry("Game;Emulator;")).unwrap().game);
+        assert!(!parse("gimp", &entry("Graphics;2DGraphics;")).unwrap().game);
+        assert!(!parse("x", &entry("GameTools;")).unwrap().game);
+        assert!(!parse("x", "[Desktop Entry]\nType=Application\nName=X\nExec=x\n").unwrap().game);
+    }
+
+    #[test]
+    fn a_game_starts_on_the_more_powerful_of_two_chips() {
+        let sys = std::env::temp_dir().join(format!("saule-chips-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sys);
+        let card = |name: &str| fs::create_dir_all(sys.join("class/drm").join(name).join("device")).unwrap();
+        card("card1");
+        card("card1-eDP-1");
+        fs::create_dir_all(sys.join("class/drm/renderD128")).unwrap();
+        assert!(powerful_chip(&sys).is_empty(), "one chip");
+        // Intel's and a GeForce on the open driver.
+        card("card0");
+        assert_eq!(powerful_chip(&sys), vec![("DRI_PRIME", "1")]);
+        // On NVIDIA's own.
+        fs::create_dir_all(sys.join("module/nvidia")).unwrap();
+        let chip = powerful_chip(&sys);
+        assert!(chip.contains(&("__NV_PRIME_RENDER_OFFLOAD", "1")));
+        assert!(chip.contains(&("__GLX_VENDOR_LIBRARY_NAME", "nvidia")));
+        assert!(chip.contains(&("__VK_LAYER_NV_optimus", "NVIDIA_only")));
+        let _ = fs::remove_dir_all(&sys);
+    }
 
     #[test]
     fn a_flatpak_is_known_by_its_sandbox() {

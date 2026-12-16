@@ -11,15 +11,20 @@
 # with the open ones, which those chips are meant to run (Blackwell runs
 # no other). The package is fetched from NVIDIA and checked by its
 # checksum; its kernel modules are built against KSRC/KOUT; of the rest
-# only what drawing through EGL and GBM needs is kept:
+# only what drawing through EGL, GLX, Vulkan and GBM needs is kept:
 #
 #   modules/<name>.ko.zst      nvidia, nvidia-modeset, nvidia-drm
 #   load                       the order to load them in, the kernel's own
 #                              modules they need first (by name)
-#   lib/                       EGL and OpenGL ES, and the GBM backend
+#   lib/                       EGL, OpenGL ES, OpenGL through GLX, Vulkan,
+#                              and the GBM backend
 #   egl/vendor/10_nvidia.json  for libglvnd: EGL's vendor
 #   egl/platform/15_nvidia_gbm.json
 #                              for libEGL_nvidia: drawing on GBM
+#   vulkan/icd.d/nvidia_icd.json, vulkan/implicit_layer.d/nvidia_layers.json
+#                              for the Vulkan loader: NVIDIA's driver, and
+#                              its layer that keeps a game on NVIDIA's chip
+#                              on a laptop with two (`__NV_PRIME_RENDER_OFFLOAD`)
 #   firmware/nvidia/<v>/       the GSP firmware of Turing and later (620)
 #   supported                  every chip it drives: `vendor:device`, and
 #                              `runtimepm` where it can power the chip off
@@ -90,7 +95,8 @@ make -C "$kernel" SYSSRC="$ksrc" SYSOUT="$kout" -j"$(nproc)" \
 echo "$kernel_id" >"$pkg/built-for"
 
 rm -rf "$out"
-mkdir -p "$out/modules" "$out/lib/gbm" "$out/egl/vendor" "$out/egl/platform"
+mkdir -p "$out/modules" "$out/lib/gbm" "$out/egl/vendor" "$out/egl/platform" \
+    "$out/vulkan/icd.d" "$out/vulkan/implicit_layer.d"
 order=(nvidia nvidia-modeset nvidia-drm)
 needs=()
 for module in "${order[@]}"; do
@@ -106,12 +112,16 @@ done
     for module in "${order[@]}"; do echo "own $module"; done
 } >"$out/load"
 
-# EGL and GLES through libglvnd, and GBM's backend: not desktop OpenGL
-# (libnvidia-glcore, GLX), which nothing here draws with. libEGL_nvidia
-# opens its core libraries by name as it starts, so they are kept whether
-# or not a library names them.
+# EGL and GLES through libglvnd, and GBM's backend, which the system draws
+# with; and for games (Linux apps a launcher or the Dock starts on this
+# chip: wayland/src/apps.rs) OpenGL through GLX (libGLX_nvidia,
+# libnvidia-glcore) and Vulkan, whose driver is libGLX_nvidia too, with
+# its shader compiler (libnvidia-glvkspirv). The drivers open their core
+# libraries by name as they start, so they are kept whether or not a
+# library names them.
 for library in libEGL_nvidia libGLESv2_nvidia libnvidia-eglcore libnvidia-glsi \
-    libnvidia-gpucomp libnvidia-tls libnvidia-allocator; do
+    libnvidia-gpucomp libnvidia-tls libnvidia-allocator \
+    libGLX_nvidia libnvidia-glcore libnvidia-glvkspirv; do
     [ -f "$pkg/$library.so.$version" ] && install -m 0755 "$pkg/$library.so.$version" "$out/lib/"
 done
 egl_gbm=$(cd "$pkg" && ls libnvidia-egl-gbm.so.1.* | head -n 1)
@@ -119,10 +129,13 @@ install -m 0755 "$pkg/$egl_gbm" "$out/lib/"
 ln -s "libEGL_nvidia.so.$version" "$out/lib/libEGL_nvidia.so.0"
 ln -s "libGLESv2_nvidia.so.$version" "$out/lib/libGLESv2_nvidia.so.2"
 ln -s "libnvidia-allocator.so.$version" "$out/lib/libnvidia-allocator.so.1"
+ln -s "libGLX_nvidia.so.$version" "$out/lib/libGLX_nvidia.so.0"
 ln -s "$egl_gbm" "$out/lib/libnvidia-egl-gbm.so.1"
 ln -s ../libnvidia-allocator.so.1 "$out/lib/gbm/nvidia-drm_gbm.so"
 install -m 0644 "$pkg/10_nvidia.json" "$out/egl/vendor/"
 install -m 0644 "$pkg/15_nvidia_gbm.json" "$out/egl/platform/"
+install -m 0644 "$pkg/nvidia_icd.json" "$out/vulkan/icd.d/"
+install -m 0644 "$pkg/nvidia_layers.json" "$out/vulkan/implicit_layer.d/"
 
 # The GSP firmware, where the kernel's request for it looks:
 # nvidia/<version>/gsp_*.bin.
