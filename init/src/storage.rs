@@ -44,6 +44,11 @@ const LABEL: &str = "SAULE";
 /// ext4 with a journal, so a power cut costs the last moment's writes and
 /// not the file system, and `e2fsck` mends what is left of one anyway.
 const MKE2FS: &str = "/sbin/mke2fs";
+/// The disk's room for each file it can hold, as the installer formats
+/// (`install/src/sys.rs`): a Flathub runtime is a hundred thousand files
+/// and more, and with a file for each megabyte an 80 GB disk was full,
+/// mostly empty, at the first app installed.
+const BYTES_PER_FILE: u64 = 65536;
 const E2FSCK: &str = "/sbin/e2fsck";
 
 /// BusyBox's `mke2fs`, in an image without those but with the command-line
@@ -441,7 +446,7 @@ fn format(partition: &Path) -> bool {
     };
     let status = crate::children::status(
         command
-            .args(["-q", "-L", LABEL, "-m", "1", "-i", "1048576"])
+            .args(["-q", "-L", LABEL, "-m", "1", "-i", &BYTES_PER_FILE.to_string()])
             .arg(partition)
             .stdin(Stdio::null()),
     );
@@ -655,5 +660,11 @@ mod tests {
         // What `is_blank` looks for: once written, the disk is never
         // formatted again.
         assert!(partition_table(NETBOOK_SECTORS).iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn a_disk_holds_files_enough_for_flathub_s_runtimes() {
+        // An 80 GB disk: room for a million files and more.
+        assert!(80_000_000_000 / BYTES_PER_FILE >= 1_000_000);
     }
 }
