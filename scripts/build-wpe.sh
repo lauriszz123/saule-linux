@@ -165,15 +165,16 @@ engine() {
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             -I/usr/include/libsoup-3.0 -I/usr/include/libdrm -I/usr/include/gstreamer-1.0 \
             /web/engine.c /web/extensions.c /web/video.c /web/memory.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
-            -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
+            -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lsoup-3.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
             -Wl,-z,defs -Wl,--as-needed
     strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
     echo "engine: $out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
 }
 
 # web/tests/video_test.c and memory_test.c, against the tree the engine is
-# built in; then files_test.c, on the engine and WebKit as installed in
-# $out (WebKit's processes where the library looks for them).
+# built in; then files_test.c and downloads_test.c, on the engine and
+# WebKit as installed in $out (WebKit's processes where the library looks
+# for them).
 test_engine() {
     local web=$here/web
     bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
@@ -194,12 +195,18 @@ test_engine() {
         --setenv PATH /usr/bin:/usr/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
         --setenv LD_LIBRARY_PATH /out/usr/lib/x86_64-linux-gnu \
         --setenv WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS 1 \
+        --setenv GIO_USE_PROXY_RESOLVER dummy \
         --chdir /tmp \
         sh -c 'gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             /web/tests/files_test.c -o /tmp/files_test \
             /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/files_test'
+            /tmp/files_test &&
+            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+            /web/tests/downloads_test.c -o /tmp/downloads_test \
+            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
+            /tmp/downloads_test'
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with

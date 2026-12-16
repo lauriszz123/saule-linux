@@ -51,6 +51,7 @@
 #include <epoxy/egl.h>
 #include <gbm.h>
 #include <glib/gstdio.h>
+#include <libsoup/soup.h>
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 
@@ -1216,26 +1217,98 @@ static void not_found(WebKitFindController *finder, gpointer data)
 /* Downloads                                                                */
 /* ---------------------------------------------------------------------- */
 
-static gboolean download_destination(WebKitDownload *download, const char *suggested, gpointer data)
+/* A free name in `folder` for `name`: "file.zip", then "file 2.zip", as
+ * a Mac's Downloads does. */
+static char *free_path(const char *folder, const char *name)
 {
-    (void)data;
-    char *name = g_path_get_basename(suggested && *suggested ? suggested : "Download");
-    g_mkdir_with_parents(downloads_dir, 0755);
-    char *path = g_build_filename(downloads_dir, name, NULL);
-    /* "file.zip", then "file 2.zip", as a Mac's Downloads does. */
+    char *path = g_build_filename(folder, name, NULL);
     for (int n = 2; g_file_test(path, G_FILE_TEST_EXISTS) && n < 1000; n++) {
         g_free(path);
         const char *dot = strrchr(name, '.');
         char *stem = dot && dot != name ? g_strndup(name, dot - name) : g_strdup(name);
         char *numbered = g_strdup_printf("%s %d%s", stem, n, dot && dot != name ? dot : "");
-        path = g_build_filename(downloads_dir, numbered, NULL);
+        path = g_build_filename(folder, numbered, NULL);
         g_free(stem);
         g_free(numbered);
     }
+    return path;
+}
+
+static gboolean download_destination(WebKitDownload *download, const char *suggested, gpointer data)
+{
+    (void)data;
+    char *name = g_path_get_basename(suggested && *suggested ? suggested : "Download");
+    g_mkdir_with_parents(downloads_dir, 0755);
+    char *path = free_path(downloads_dir, name);
     webkit_download_set_destination(download, path);
     g_free(path);
     g_free(name);
     return TRUE;
+}
+
+/* A download, from its start until it is over or cancelled: WebKit's
+ * while WebKit fetches it; once paused, what came so far kept in `part`
+ * (WebKit deletes what it fetched when a download is cancelled, which is
+ * all it can do: a second link to the file keeps it); once resumed, the
+ * rest asked of the server here (`Range`), with the page's cookies, and
+ * added to `part`, which becomes the file once it is all there. */
+typedef struct {
+    int id;
+    WebKitDownload *download;
+    WebKitWebView *web;
+    char *uri;
+    char *path;
+    char *part;
+    char *validator;
+    char *agent;
+    guint64 received;
+    guint64 total;
+    gboolean paused;
+    gboolean cancelled;
+    GCancellable *rest;
+    SoupMessage *message;
+    GInputStream *in;
+    GOutputStream *out;
+    gint64 told;
+} Held;
+
+static GHashTable *held_downloads;
+static SoupSession *rest_session;
+
+/* Each download by a number of its own, for the app to tell them apart
+ * as they go: from 1. */
+static int downloads_made;
+
+static void held_free(Held *held)
+{
+    if (held->web)
+        g_object_remove_weak_pointer(G_OBJECT(held->web), (gpointer *)&held->web);
+    g_clear_object(&held->download);
+    g_clear_object(&held->rest);
+    g_clear_object(&held->message);
+    g_clear_object(&held->in);
+    g_clear_object(&held->out);
+    g_free(held->uri);
+    g_free(held->path);
+    g_free(held->part);
+    g_free(held->validator);
+    g_free(held->agent);
+    g_free(held);
+}
+
+static Held *held_of(int id)
+{
+    return held_downloads ? g_hash_table_lookup(held_downloads, GINT_TO_POINTER(id)) : NULL;
+}
+
+static void held_drop(Held *held)
+{
+    g_hash_table_remove(held_downloads, GINT_TO_POINTER(held->id));
+}
+
+static SwPage *held_page(Held *held)
+{
+    return held->web ? g_object_get_data(G_OBJECT(held->web), "saule-page") : NULL;
 }
 
 static SwPage *download_page(WebKitDownload *download)
@@ -1243,10 +1316,6 @@ static SwPage *download_page(WebKitDownload *download)
     WebKitWebView *web = webkit_download_get_web_view(download);
     return web ? g_object_get_data(G_OBJECT(web), "saule-page") : NULL;
 }
-
-/* Each download by a number of its own, for the app to tell them apart
- * as they go: from 1. */
-static int downloads_made;
 
 static int download_id(WebKitDownload *download)
 {
@@ -1261,6 +1330,17 @@ static int download_id(WebKitDownload *download)
  * a file whose size the server does not say, and such a download was
  * heard of only once it was over. */
 #define DOWNLOAD_TOLD_EVERY (G_USEC_PER_SEC / 10)
+
+static void tell_progress(SwPage *page, int id, double done, guint64 received, guint64 total, const char *where)
+{
+    char *name = where ? g_path_get_basename(where) : g_strdup("");
+    char *shown = one_line(name);
+    char ratio[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(ratio, sizeof ratio, "%.4f", done);
+    page_event(page, "downloading\t%d\t%s\t%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t%s", id, ratio, received, total, shown);
+    g_free(shown);
+    g_free(name);
+}
 
 static void download_progress(WebKitDownload *download, guint64 length, gpointer data)
 {
@@ -1284,20 +1364,15 @@ static void download_progress(WebKitDownload *download, guint64 length, gpointer
     g_object_set_data(G_OBJECT(download), "saule-step", GINT_TO_POINTER(step));
     WebKitURIResponse *response = webkit_download_get_response(download);
     guint64 total = response ? webkit_uri_response_get_content_length(response) : 0;
-    const char *where = webkit_download_get_destination(download);
-    char *name = where ? g_path_get_basename(where) : g_strdup("");
-    char *shown = one_line(name);
-    char ratio[G_ASCII_DTOSTR_BUF_SIZE];
-    g_ascii_formatd(ratio, sizeof ratio, "%.4f", done);
-    page_event(page, "downloading\t%d\t%s\t%" G_GUINT64_FORMAT "\t%" G_GUINT64_FORMAT "\t%s", download_id(download), ratio,
-        webkit_download_get_received_data_length(download), total, shown);
-    g_free(shown);
-    g_free(name);
+    tell_progress(page, download_id(download), done, webkit_download_get_received_data_length(download), total,
+        webkit_download_get_destination(download));
 }
 
 static void download_finished(WebKitDownload *download, gpointer data)
 {
     (void)data;
+    if (g_object_get_data(G_OBJECT(download), "saule-stopped"))
+        return;
     SwPage *page = download_page(download);
     const char *where = webkit_download_get_destination(download);
     if (page && where && !g_object_get_data(G_OBJECT(download), "saule-failed")) {
@@ -1305,12 +1380,17 @@ static void download_finished(WebKitDownload *download, gpointer data)
         page_event(page, "downloaded\t%s\t%d", path, download_id(download));
         g_free(path);
     }
+    Held *held = held_of(download_id(download));
+    if (held && held->download == download)
+        held_drop(held);
 }
 
 static void download_failed(WebKitDownload *download, GError *error, gpointer data)
 {
     (void)data;
     g_object_set_data(G_OBJECT(download), "saule-failed", GINT_TO_POINTER(1));
+    if (g_object_get_data(G_OBJECT(download), "saule-stopped"))
+        return;
     SwPage *page = download_page(download);
     if (page && !g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER)) {
         char *why = one_line(error->message);
@@ -1326,8 +1406,300 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
     g_signal_connect(download, "decide-destination", G_CALLBACK(download_destination), NULL);
     g_signal_connect(download, "finished", G_CALLBACK(download_finished), NULL);
     g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
-    g_object_set_data(G_OBJECT(download), "saule-id", GINT_TO_POINTER(++downloads_made));
+    int id = ++downloads_made;
+    g_object_set_data(G_OBJECT(download), "saule-id", GINT_TO_POINTER(id));
     g_signal_connect(download, "received-data", G_CALLBACK(download_progress), NULL);
+
+    if (!held_downloads)
+        held_downloads = g_hash_table_new_full(NULL, NULL, NULL, (GDestroyNotify)held_free);
+    Held *held = g_new0(Held, 1);
+    held->id = id;
+    held->download = g_object_ref(download);
+    held->web = webkit_download_get_web_view(download);
+    if (held->web)
+        g_object_add_weak_pointer(G_OBJECT(held->web), (gpointer *)&held->web);
+    g_hash_table_replace(held_downloads, GINT_TO_POINTER(id), held);
+}
+
+/* Where what came of `path` so far is kept while it is paused: beside
+ * it, hidden. */
+static char *part_path(const char *path)
+{
+    char *folder = g_path_get_dirname(path);
+    char *name = g_path_get_basename(path);
+    char *hidden = g_strdup_printf(".%s.part", name);
+    char *part = g_build_filename(folder, hidden, NULL);
+    g_free(hidden);
+    g_free(name);
+    g_free(folder);
+    return part;
+}
+
+static void rest_start(Held *held);
+
+/* The rest has stopped coming: paused, cancelled, failed or all there.
+ * Resumed again meanwhile, it is asked for again. */
+static void rest_stopped(Held *held, const char *failure)
+{
+    SwPage *page = held_page(held);
+    if (held->out)
+        g_output_stream_close(held->out, NULL, NULL);
+    g_clear_object(&held->out);
+    g_clear_object(&held->in);
+    g_clear_object(&held->message);
+    g_clear_object(&held->rest);
+    if (held->cancelled) {
+        g_unlink(held->part);
+        held_drop(held);
+    } else if (failure) {
+        if (page) {
+            char *why = one_line(failure);
+            page_event(page, "download-failed\t%s\t%d", why, held->id);
+            g_free(why);
+        }
+        g_unlink(held->part);
+        held_drop(held);
+    } else if (!held->paused) {
+        rest_start(held);
+    }
+}
+
+static void rest_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Held *held = data;
+    GError *error = NULL;
+    GBytes *bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, &error);
+    if (!bytes) {
+        gboolean stopped = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        rest_stopped(held, stopped ? NULL : error->message);
+        g_error_free(error);
+        return;
+    }
+    gsize size = g_bytes_get_size(bytes);
+    if (size == 0) {
+        g_bytes_unref(bytes);
+        g_output_stream_close(held->out, NULL, NULL);
+        g_clear_object(&held->out);
+        char *folder = g_path_get_dirname(held->path);
+        char *name = g_path_get_basename(held->path);
+        char *path = free_path(folder, name);
+        g_free(folder);
+        g_free(name);
+        SwPage *page = held_page(held);
+        if (g_rename(held->part, path) == 0) {
+            if (page) {
+                char *said = one_line(path);
+                page_event(page, "downloaded\t%s\t%d", said, held->id);
+                g_free(said);
+            }
+            g_free(path);
+            g_clear_object(&held->rest);
+            held_drop(held);
+            return;
+        }
+        g_free(path);
+        rest_stopped(held, g_strerror(errno));
+        return;
+    }
+    gboolean written = g_output_stream_write_all(held->out, g_bytes_get_data(bytes, NULL), size, NULL, held->rest, &error);
+    g_bytes_unref(bytes);
+    if (!written) {
+        gboolean stopped = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        rest_stopped(held, stopped ? NULL : error->message);
+        g_error_free(error);
+        return;
+    }
+    held->received += size;
+    gint64 now = g_get_monotonic_time();
+    SwPage *page = held_page(held);
+    if (page && now - held->told >= DOWNLOAD_TOLD_EVERY) {
+        held->told = now;
+        double done = held->total ? (double)held->received / (double)held->total : 0.0;
+        tell_progress(page, held->id, done, held->received, held->total, held->path);
+    }
+    g_input_stream_read_bytes_async(held->in, 64 * 1024, G_PRIORITY_DEFAULT, held->rest, rest_read, held);
+}
+
+/* The size the server says a part of a file is part of: "bytes
+ * A-B/TOTAL". */
+static guint64 range_total(const char *range)
+{
+    const char *slash = range ? strrchr(range, '/') : NULL;
+    return slash && slash[1] != '*' ? g_ascii_strtoull(slash + 1, NULL, 10) : 0;
+}
+
+static void rest_sent(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Held *held = data;
+    GError *error = NULL;
+    held->in = soup_session_send_finish(SOUP_SESSION(source), result, &error);
+    if (!held->in) {
+        gboolean stopped = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        rest_stopped(held, stopped ? NULL : error->message);
+        g_error_free(error);
+        return;
+    }
+    if (held->paused || held->cancelled) {
+        rest_stopped(held, NULL);
+        return;
+    }
+    guint status = soup_message_get_status(held->message);
+    SoupMessageHeaders *headers = soup_message_get_response_headers(held->message);
+    GFile *part = g_file_new_for_path(held->part);
+    if (status == SOUP_STATUS_PARTIAL_CONTENT) {
+        guint64 total = range_total(soup_message_headers_get_one(headers, "Content-Range"));
+        if (total)
+            held->total = total;
+        held->out = G_OUTPUT_STREAM(g_file_append_to(part, G_FILE_CREATE_NONE, held->rest, &error));
+    } else if (status == SOUP_STATUS_OK) {
+        /* The server sends it all again: from the start. */
+        held->received = 0;
+        goffset length = soup_message_headers_get_content_length(headers);
+        held->total = length > 0 ? (guint64)length : 0;
+        held->out = G_OUTPUT_STREAM(g_file_replace(part, NULL, FALSE, G_FILE_CREATE_NONE, held->rest, &error));
+    } else {
+        char *why = g_strdup_printf("The server answered %u %s", status, soup_message_get_reason_phrase(held->message));
+        rest_stopped(held, why);
+        g_free(why);
+        g_object_unref(part);
+        return;
+    }
+    g_object_unref(part);
+    if (!held->out) {
+        rest_stopped(held, error->message);
+        g_error_free(error);
+        return;
+    }
+    g_input_stream_read_bytes_async(held->in, 64 * 1024, G_PRIORITY_DEFAULT, held->rest, rest_read, held);
+}
+
+static void rest_cookies(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Held *held = data;
+    GList *cookies = webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(source), result, NULL);
+    if (held->paused || held->cancelled) {
+        g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+        rest_stopped(held, NULL);
+        return;
+    }
+    if (!rest_session)
+        rest_session = soup_session_new();
+    held->message = soup_message_new("GET", held->uri);
+    if (!held->message) {
+        g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+        rest_stopped(held, "The address can't be fetched again");
+        return;
+    }
+    SoupMessageHeaders *headers = soup_message_get_request_headers(held->message);
+    if (cookies) {
+        GSList *each = NULL;
+        for (GList *cookie = cookies; cookie; cookie = cookie->next)
+            each = g_slist_append(each, cookie->data);
+        char *header = soup_cookies_to_cookie_header(each);
+        g_slist_free(each);
+        soup_message_headers_replace(headers, "Cookie", header);
+        g_free(header);
+    }
+    g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+    if (held->agent)
+        soup_message_headers_replace(headers, "User-Agent", held->agent);
+    GStatBuf there;
+    guint64 have = g_stat(held->part, &there) == 0 ? (guint64)there.st_size : 0;
+    held->received = have;
+    if (have > 0) {
+        char *range = g_strdup_printf("bytes=%" G_GUINT64_FORMAT "-", have);
+        soup_message_headers_replace(headers, "Range", range);
+        g_free(range);
+        if (held->validator)
+            soup_message_headers_replace(headers, "If-Range", held->validator);
+    }
+    soup_session_send_async(rest_session, held->message, G_PRIORITY_DEFAULT, held->rest, rest_sent, held);
+}
+
+static void rest_start(Held *held)
+{
+    held->rest = g_cancellable_new();
+    WebKitCookieManager *cookies = webkit_network_session_get_cookie_manager(the_session);
+    webkit_cookie_manager_get_cookies(cookies, held->uri, held->rest, rest_cookies, held);
+}
+
+/* Pause download `id`: what came so far kept. */
+void sw_download_pause(int id)
+{
+    Held *held = held_of(id);
+    if (!held || held->paused)
+        return;
+    if (held->download) {
+        WebKitDownload *download = held->download;
+        const char *where = webkit_download_get_destination(download);
+        if (!where)
+            return;
+        held->path = g_strdup(where);
+        held->part = part_path(where);
+        held->uri = g_strdup(webkit_uri_request_get_uri(webkit_download_get_request(download)));
+        WebKitURIResponse *response = webkit_download_get_response(download);
+        SoupMessageHeaders *headers = response ? webkit_uri_response_get_http_headers(response) : NULL;
+        const char *tag = headers ? soup_message_headers_get_one(headers, "ETag") : NULL;
+        const char *modified = headers ? soup_message_headers_get_one(headers, "Last-Modified") : NULL;
+        /* A weak ETag can't say the part is of the same file. */
+        if (tag && !g_str_has_prefix(tag, "W/"))
+            held->validator = g_strdup(tag);
+        else if (modified)
+            held->validator = g_strdup(modified);
+        held->total = response ? webkit_uri_response_get_content_length(response) : 0;
+        if (held->web)
+            held->agent = g_strdup(webkit_settings_get_user_agent(webkit_web_view_get_settings(held->web)));
+        char *fetching = g_strdup_printf("%s.wkdownload", where);
+        g_unlink(held->part);
+        if (link(fetching, held->part) != 0) {
+            /* Nothing kept: resumed, it starts again. */
+            g_unlink(held->part);
+        }
+        g_free(fetching);
+        g_object_set_data(G_OBJECT(download), "saule-stopped", GINT_TO_POINTER(1));
+        webkit_download_cancel(download);
+        g_clear_object(&held->download);
+    } else if (held->rest) {
+        g_cancellable_cancel(held->rest);
+    }
+    held->paused = TRUE;
+    SwPage *page = held_page(held);
+    if (page)
+        page_event(page, "download-paused\t%d", id);
+}
+
+/* Go on with download `id` where it was paused. */
+void sw_download_resume(int id)
+{
+    Held *held = held_of(id);
+    if (!held || !held->paused || held->cancelled)
+        return;
+    held->paused = FALSE;
+    /* Still stopping: it is asked for again once it has. */
+    if (!held->rest)
+        rest_start(held);
+}
+
+/* Cancel download `id`, and delete what came of it. */
+void sw_download_cancel(int id)
+{
+    Held *held = held_of(id);
+    if (!held || held->cancelled)
+        return;
+    SwPage *page = held_page(held);
+    if (page)
+        page_event(page, "download-cancelled\t%d", id);
+    if (held->download) {
+        g_object_set_data(G_OBJECT(held->download), "saule-stopped", GINT_TO_POINTER(1));
+        webkit_download_cancel(held->download);
+        held_drop(held);
+    } else if (held->rest) {
+        held->cancelled = TRUE;
+        g_cancellable_cancel(held->rest);
+    } else {
+        g_unlink(held->part);
+        held_drop(held);
+    }
 }
 
 /* ---------------------------------------------------------------------- */

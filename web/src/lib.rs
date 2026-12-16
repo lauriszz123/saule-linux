@@ -195,6 +195,9 @@ engine_api! {
     sw_page_ask(page: *mut SwPage, tag: *const c_char, script: *const c_char) -> ();
     sw_page_zoom(page: *mut SwPage, level: f64) -> ();
     sw_page_zoom_level(page: *mut SwPage) -> f64;
+    sw_download_pause(id: c_int) -> ();
+    sw_download_resume(id: c_int) -> ();
+    sw_download_cancel(id: c_int) -> ();
     sw_free(pointer: *mut c_void) -> ();
 }
 
@@ -542,6 +545,31 @@ fn fds() -> Vec<i64> {
 fn within() -> f64 {
     let (_, ms) = waiting();
     if ms < 0 { -1.0 } else { ms as f64 / 1000.0 }
+}
+
+/// Pause download `id` (the number its events carry): what came so far
+/// is kept, and `resumeDownload` goes on from there.
+#[saule_export(class = "Web")]
+fn pause_download(id: i64) {
+    if started() {
+        unsafe { sw_download_pause(id as c_int) };
+    }
+}
+
+/// Go on with a download paused.
+#[saule_export(class = "Web")]
+fn resume_download(id: i64) {
+    if started() {
+        unsafe { sw_download_resume(id as c_int) };
+    }
+}
+
+/// Cancel a download, going or paused: what came of it is deleted.
+#[saule_export(class = "Web")]
+fn cancel_download(id: i64) {
+    if started() {
+        unsafe { sw_download_cancel(id as c_int) };
+    }
 }
 
 // ─── a page ────────────────────────────────────────────────────────────────

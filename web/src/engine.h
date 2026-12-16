@@ -77,6 +77,11 @@ double sw_page_magnification(SwPage *page);
 
 char *sw_clipboard_take(void);
 void sw_clipboard_give(const char *text);
+/* Downloads, by the number their events carry. */
+void sw_download_pause(int id);
+void sw_download_resume(int id);
+void sw_download_cancel(int id);
+
 void sw_free(void *pointer);
 
 #endif
