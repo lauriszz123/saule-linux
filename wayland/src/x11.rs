@@ -1,0 +1,259 @@
+//! X11 apps, through Xwayland: their windows shown as any other app's.
+//!
+//! A program that draws only for X11 (Dolphin's Flatpak, Wine, older
+//! games) opens its windows on an X server, Xwayland, which shows each one
+//! as a surface of its own here. Each X11 window that asks to be shown is
+//! a window of the window manager's (`State::x11_shown`); the menus,
+//! lists and tooltips an app puts over its window (override-redirect
+//! windows) are drawn in the window they belong to, as an xdg app's
+//! popups are.
+//!
+//! Xwayland is started with the first Linux app opened (`start`), not
+//! with the bridge: it takes memory, which a computer only gives where an
+//! app may want it. Its sockets are there from the moment it is started,
+//! so an app opened then finds them, and is answered once it is ready.
+//!
+//! Every X11 window is placed at the top left of the X screen: each is
+//! drawn in a window of its own, so where it is in X's space only says
+//! where its menus are, against it.
+
+use std::process::Stdio;
+use std::sync::OnceLock;
+
+use smithay::delegate_xwayland_shell;
+use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::x11rb::connection::Connection;
+use smithay::reexports::x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+use smithay::reexports::x11rb::rust_connection::RustConnection;
+use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
+use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+
+use crate::state::State;
+
+/// The X display apps are told (`DISPLAY`), once Xwayland is started.
+static DISPLAY: OnceLock<String> = OnceLock::new();
+
+/// Where X11 apps open their windows (":0"), once Xwayland is started.
+pub fn display() -> Option<&'static str> {
+    DISPLAY.get().map(String::as_str)
+}
+
+/// Is Xwayland installed (the `xwayland` package).
+pub fn installed() -> bool {
+    crate::apps::found("Xwayland").is_some_and(|path| path.is_file())
+}
+
+/// Xwayland's side of the bridge.
+#[derive(Default)]
+pub struct X11 {
+    started: bool,
+    /// The bridge as X's window manager, once Xwayland is ready.
+    wm: Option<X11Wm>,
+    /// A connection of the bridge's own to the X server, which gives an
+    /// X11 window the keyboard: Smithay does so only for a focus of its own
+    /// kind, and the bridge's is a surface.
+    focus: Option<RustConnection>,
+}
+
+impl X11 {
+    /// X's keyboard to the window `id`, which has it here.
+    pub fn focus(&mut self, id: u32) {
+        if self.focus.is_none() {
+            let Some(display) = display() else {
+                return;
+            };
+            self.focus = RustConnection::connect(Some(display)).ok().map(|(connection, _)| connection);
+        }
+        let Some(connection) = &self.focus else {
+            return;
+        };
+        let given = connection
+            .set_input_focus(InputFocus::POINTER_ROOT, id, smithay::reexports::x11rb::CURRENT_TIME)
+            .is_ok();
+        if !given || connection.flush().is_err() {
+            self.focus = None;
+        }
+    }
+
+    /// The window `window` over the other X11 windows: what X tells
+    /// apps that ask which of theirs is on top.
+    pub fn raise(&mut self, window: &X11Surface) {
+        if let Some(wm) = self.wm.as_mut() {
+            let _ = wm.raise_window(window);
+        }
+    }
+}
+
+/// Start Xwayland, where it is installed and not started yet: its socket
+/// at once, the window manager once it says it is ready. `drawing`: what
+/// apps are told of where they draw (`gpu.rs`), told Xwayland too.
+pub fn start(state: &mut State, handle: &LoopHandle<'static, State>, drawing: &[(&str, &str)]) {
+    if state.x11.started || !installed() {
+        return;
+    }
+    state.x11.started = true;
+    let env: Vec<(String, String)> = drawing.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let spawned = XWayland::spawn(&state.dh, None, env, true, Stdio::null(), Stdio::inherit(), |_| ());
+    let (xwayland, client) = match spawned {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            eprintln!("saule-wayland: Xwayland could not be started: {e}");
+            return;
+        }
+    };
+    let _ = DISPLAY.set(format!(":{}", xwayland.display_number()));
+    let wm_handle = handle.clone();
+    let inserted = handle.insert_source(xwayland, move |event, _, state: &mut State| match event {
+        XWaylandEvent::Ready { x11_socket, display_number } => {
+            match X11Wm::start_wm(wm_handle.clone(), x11_socket, client.clone()) {
+                Ok(wm) => {
+                    state.x11.wm = Some(wm);
+                    eprintln!("saule-wayland: X11 apps open at :{display_number} (Xwayland)");
+                }
+                Err(e) => eprintln!("saule-wayland: X11 apps have no window manager: {e}"),
+            }
+        }
+        XWaylandEvent::Error => eprintln!("saule-wayland: Xwayland ended as it started"),
+    });
+    if let Err(e) = inserted {
+        eprintln!("saule-wayland: Xwayland is not listened to: {e}");
+    }
+}
+
+/// Where an X11 window over another (a menu) is in that one's window:
+/// from both their places on the X screen.
+pub fn over(popup: Rectangle<i32, Logical>, window: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    Rectangle::new(popup.loc - window.loc, popup.size)
+}
+
+/// The size an X11 window is shown at first: the one it asked for,
+/// where it asked for one.
+pub fn first_size(asked: Rectangle<i32, Logical>, otherwise: (i32, i32)) -> (i32, i32) {
+    if asked.size.w > 0 && asked.size.h > 0 {
+        (asked.size.w, asked.size.h)
+    } else {
+        otherwise
+    }
+}
+
+impl XwmHandler for State {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.x11.wm.as_mut().expect("X asks only once its window manager is there")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if window.set_mapped(true).is_ok() {
+            self.x11_shown(window);
+        }
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_popup(window);
+    }
+
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_gone(&window);
+    }
+
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_gone(&window);
+    }
+
+    /// Before it is shown, a window has the size it asks for; after, the
+    /// one the window manager gives it, told it again.
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _x: Option<i32>,
+        _y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<Reorder>,
+    ) {
+        if self.x11_has(&window) {
+            let _ = window.configure(None);
+            return;
+        }
+        let mut asked = window.geometry();
+        asked.loc = (0, 0).into();
+        if let Some(w) = w {
+            asked.size.w = w as i32;
+        }
+        if let Some(h) = h {
+            asked.size.h = h as i32;
+        }
+        let _ = window.configure(asked);
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        _geometry: Rectangle<i32, Logical>,
+        _above: Option<u32>,
+    ) {
+        self.x11_moved(&window);
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
+            self.x11_named(&window);
+        }
+    }
+
+    fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_fullscreen(window, true);
+    }
+
+    fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_fullscreen(window, false);
+    }
+
+    // Windows are placed and sized by the window manager alone.
+    fn resize_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32, _edge: ResizeEdge) {}
+
+    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+}
+
+impl XWaylandShellHandler for State {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, surface: WlSurface, window: X11Surface) {
+        self.x11_associated(&window, surface);
+    }
+}
+
+delegate_xwayland_shell!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_menu_is_drawn_where_it_is_against_its_window() {
+        let window = Rectangle::new((0, 0).into(), (800, 600).into());
+        let menu = Rectangle::new((12, 30).into(), (200, 300).into());
+        assert_eq!(over(menu, window), menu);
+        // A window X has somewhere else: the menu where it is against it.
+        let moved = Rectangle::new((100, 50).into(), (800, 600).into());
+        let menu = Rectangle::new((112, 80).into(), (200, 300).into());
+        assert_eq!(over(menu, moved), Rectangle::new((12, 30).into(), (200, 300).into()));
+    }
+
+    #[test]
+    fn a_window_is_shown_at_the_size_it_asked_for() {
+        let asked = Rectangle::new((40, 40).into(), (640, 528).into());
+        assert_eq!(first_size(asked, (800, 560)), (640, 528));
+        assert_eq!(first_size(Rectangle::default(), (800, 560)), (800, 560));
+    }
+}

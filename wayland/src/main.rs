@@ -22,6 +22,7 @@ mod media;
 mod pulse;
 mod saule;
 mod state;
+mod x11;
 
 use std::sync::Arc;
 
@@ -170,6 +171,9 @@ fn run() -> Result<(), String> {
     }
 
     let mut state = State::new(&dh, saule, &layouts, device.map(|(dev, _)| dev));
+    // Xwayland's events, and its window manager's (`x11.rs`).
+    let mut events = smithay::reexports::calloop::EventLoop::<State>::try_new()
+        .map_err(|e| format!("no event loop: {e}"))?;
     eprintln!("saule-wayland: listening at {name} (keyboard: {})", if layouts.is_empty() { "us" } else { &layouts });
 
     let mut seen = Vec::new();
@@ -186,6 +190,7 @@ fn run() -> Result<(), String> {
             use std::os::fd::AsRawFd;
             watch(listener.as_raw_fd());
             watch(display.backend().poll_fd().as_raw_fd());
+            watch(events.as_raw_fd());
         }
         for fd in state.display.fds() {
             watch(fd);
@@ -204,6 +209,9 @@ fn run() -> Result<(), String> {
                 eprintln!("saule-wayland: a client could not be taken in: {e}");
             }
         }
+        if let Err(e) = events.dispatch(Some(std::time::Duration::ZERO), &mut state) {
+            eprintln!("saule-wayland: {e}");
+        }
         if let Err(e) = display.dispatch_clients(&mut state) {
             eprintln!("saule-wayland: {e}");
         }
@@ -216,6 +224,8 @@ fn run() -> Result<(), String> {
         state.configure_due();
         let windows = state.windows.len();
         for id in state.display.service(windows).opened {
+            // X11 apps' server, with the first app: it may be one.
+            x11::start(&mut state, &events.handle(), drawing);
             if !apps::open(&id) {
                 eprintln!("saule-wayland: could not open {id}");
             }

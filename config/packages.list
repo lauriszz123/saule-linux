@@ -70,6 +70,10 @@ bluez-alsa-utils libasound2-plugin-bluez
 # PulseAudio server: started by the Linux app bridge as one opens, gone a
 # minute after the last (wayland/src/pulse.rs)
 pulseaudio
+# Windows for apps that draw only for X11 (Dolphin's Flatpak, Wine, older
+# games): an X server shown through the Linux app bridge, started with the
+# first app opened (wayland/src/x11.rs)
+xwayland
 # Apps downloaded as AppImages, unpacked to run without FUSE (saule-system's
 # apps.rs)
 squashfs-tools

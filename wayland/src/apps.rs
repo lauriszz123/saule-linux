@@ -212,6 +212,11 @@ fn draws_here(exec: &str) -> bool {
     let Some(path) = found(&program) else {
         return false;
     };
+    // Every program opens its windows here where Xwayland is installed:
+    // an X11 one through it (`x11.rs`).
+    if crate::x11::installed() {
+        return path.is_file();
+    }
     let Ok(bytes) = fs::read(&path) else {
         return false;
     };
@@ -227,7 +232,7 @@ fn draws_here(exec: &str) -> bool {
 /// /usr/games, where Debian puts its games (Mines is /usr/games/gnome-mines
 /// and its entry says only `gnome-mines`) and which a session's PATH need
 /// not have.
-fn found(program: &str) -> Option<PathBuf> {
+pub(crate) fn found(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         return Some(PathBuf::from(program));
     }
@@ -298,6 +303,8 @@ pub fn open(id: &str) -> bool {
     let start = move |program: PathBuf, args: Vec<String>| {
         Command::new(program)
             .args(args)
+            // Where an X11 app opens its windows (Dolphin's Flatpak, Wine).
+            .envs(crate::x11::display().map(|display| ("DISPLAY", display)))
             .current_dir(home)
             .stdin(Stdio::null())
             .spawn()

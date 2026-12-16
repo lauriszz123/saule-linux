@@ -1,8 +1,9 @@
 //! The Wayland side: what Smithay is told and asked, and each window's
 //! life, from an app's first commit to its window closing.
 //!
-//! A window is a toplevel (`xdg_toplevel`) and the display server's
-//! window shown for it. What the app commits is kept as pixels
+//! A window is a toplevel (`xdg_toplevel`), or an X11 window shown
+//! through Xwayland (`x11.rs`), and the display server's window shown for
+//! it. What the app commits is kept as pixels
 //! (`compose`); the window is drawn again, with its popups, once a turn
 //! of the main loop when anything in it changed. Input comes from the
 //! display server, for the window as a whole, and goes to the surface
@@ -70,6 +71,8 @@ use smithay::wayland::shell::xdg::{
     XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
+use smithay::wayland::xwayland_shell::XWaylandShellState;
+use smithay::xwayland::{X11Surface, XWaylandClientData};
 
 use crate::compose::{self, Area, Frame, Pixels, SurfacePixels};
 use crate::keys;
@@ -84,9 +87,11 @@ const FIRST_SIZE: (i32, i32) = (800, 560);
 
 pub struct Window {
     pub key: u64,
-    pub toplevel: ToplevelSurface,
+    pub toplevel: Shell,
     /// Open popups, the lowest first.
     pub popups: Vec<PopupSurface>,
+    /// An X11 app's menus, lists and tooltips over it, the lowest first.
+    x11_popups: Vec<X11Surface>,
     /// Popups that asked for the keyboard (menus): which of them.
     pub grabbing: Vec<WlSurface>,
     pub dirty: bool,
@@ -129,6 +134,63 @@ pub struct Window {
     /// that drew its first frame at a size of its own and let the one it
     /// was told go by (RetroArch) is told once more (`configure_due`).
     wanted: Option<((i32, i32), std::time::Instant)>,
+}
+
+impl Window {
+    fn new(key: u64, toplevel: Shell, pid: Option<i32>) -> Window {
+        Window {
+            pid,
+            key,
+            toplevel,
+            popups: Vec::new(),
+            x11_popups: Vec::new(),
+            grabbing: Vec::new(),
+            dirty: false,
+            focused: false,
+            held: Vec::new(),
+            command: false,
+            commanded: Vec::new(),
+            terminal: false,
+            placed_popups: Vec::new(),
+            frame: None,
+            layout: Vec::new(),
+            shared: Vec::new(),
+            shared_on: false,
+            gpu_failed: false,
+            title: String::new(),
+            waiting: None,
+            wanted: None,
+        }
+    }
+}
+
+/// What a window is to its app.
+#[derive(Clone, PartialEq)]
+pub enum Shell {
+    /// A Wayland app's `xdg_toplevel`.
+    Xdg(ToplevelSurface),
+    /// An X11 app's window, through Xwayland (`x11.rs`).
+    X11(X11Surface),
+}
+
+impl Shell {
+    /// The surface it is drawn on: an X11 window's once Xwayland has
+    /// said which it is.
+    pub fn wl_surface(&self) -> Option<WlSurface> {
+        match self {
+            Shell::Xdg(toplevel) => Some(toplevel.wl_surface().clone()),
+            Shell::X11(window) => window.wl_surface(),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Shell::Xdg(toplevel) => toplevel.send_close(),
+            Shell::X11(window) => {
+                let _ = window.close();
+            }
+        }
+    }
 }
 
 /// How long an app has to take the size it was told before it is told
@@ -176,6 +238,9 @@ pub struct State {
     pub output: Output,
     pub display: saule::Display,
     pub windows: Vec<Window>,
+    /// X11 apps' windows (`x11.rs`).
+    pub x11: crate::x11::X11,
+    pub xwayland_shell: XWaylandShellState,
     start: Instant,
     /// Copied text on its way from an app, read as it comes.
     reading: Vec<(std::fs::File, Vec<u8>)>,
@@ -275,6 +340,8 @@ impl State {
             output,
             display,
             windows: Vec::new(),
+            x11: crate::x11::X11::default(),
+            xwayland_shell: XWaylandShellState::new::<State>(dh),
             start: Instant::now(),
             reading: Vec::new(),
             clipboard: String::new(),
@@ -306,26 +373,30 @@ impl State {
     /// configured without one, the app choosing.
     pub fn configure_due(&mut self) {
         for window in &mut self.windows {
+            // X11 windows are sized as they are shown (`x11_shown`).
+            let Shell::Xdg(toplevel) = window.toplevel.clone() else {
+                continue;
+            };
             if window.waiting.is_some_and(|since| since.elapsed() >= SIZE_WAIT) {
                 window.waiting = None;
-                if !window.toplevel.is_initial_configure_sent() {
-                    window.toplevel.send_configure();
+                if !toplevel.is_initial_configure_sent() {
+                    toplevel.send_configure();
                 }
             }
             // Drawn at a size other than the one it was told, a moment
             // after: told it again, once.
             if let Some(((w, h), since)) = window.wanted {
-                if since.elapsed() >= SIZE_AGAIN && window.toplevel.is_initial_configure_sent() {
+                if since.elapsed() >= SIZE_AGAIN && toplevel.is_initial_configure_sent() {
                     window.wanted = None;
-                    let g = compose::geometry(window.toplevel.wl_surface());
+                    let g = compose::geometry(toplevel.wl_surface());
                     let drawn = g.size.w > 0 && g.size.h > 0;
                     if drawn && (g.size.w, g.size.h) != (w, h) {
                         eprintln!(
                             "saule-wayland: \"{}\" drew {}x{}, not the {}x{} it was told: told again",
                             window.title, g.size.w, g.size.h, w, h
                         );
-                        window.toplevel.with_pending_state(|state| state.size = Some((w, h).into()));
-                        window.toplevel.send_configure();
+                        toplevel.with_pending_state(|state| state.size = Some((w, h).into()));
+                        toplevel.send_configure();
                     }
                 }
             }
@@ -359,18 +430,25 @@ impl State {
 
     /// Window `surface` to fill the screen (`on`) or not: said to the
     /// window manager, and to the app in its toplevel's state.
-    fn fullscreen(&mut self, surface: ToplevelSurface, on: bool) {
-        let Some(at) = self.windows.iter().position(|w| w.toplevel == surface) else {
+    fn fullscreen(&mut self, shell: Shell, on: bool) {
+        let Some(at) = self.windows.iter().position(|w| w.toplevel == shell) else {
             return;
         };
-        surface.with_pending_state(|state| {
-            if on {
-                state.states.set(xdg_toplevel::State::Fullscreen);
-            } else {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
+        match &shell {
+            Shell::Xdg(surface) => {
+                surface.with_pending_state(|state| {
+                    if on {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                });
+                let _ = surface.send_configure();
             }
-        });
-        let _ = surface.send_configure();
+            Shell::X11(window) => {
+                let _ = window.set_fullscreen(on);
+            }
+        }
         let key = self.windows[at].key;
         self.display.set_fullscreen(key, on);
     }
@@ -381,7 +459,8 @@ impl State {
             root = parent;
         }
         self.windows.iter().position(|w| {
-            w.toplevel.wl_surface() == &root
+            w.toplevel.wl_surface().as_ref() == Some(&root)
+                || w.x11_popups.iter().any(|p| p.wl_surface().as_ref() == Some(&root))
                 || w.popups.iter().any(|p| {
                     let mut top = p.wl_surface().clone();
                     while let Some(parent) = get_parent(&top) {
@@ -405,8 +484,14 @@ impl State {
         match said {
             Said::Configure(w, h) => {
                 if w > 0 && h > 0 {
+                    let toplevel = match self.windows[at].toplevel.clone() {
+                        Shell::Xdg(toplevel) => toplevel,
+                        Shell::X11(window) => {
+                            let _ = window.configure(Rectangle::new((0, 0).into(), (w as i32, h as i32).into()));
+                            return;
+                        }
+                    };
                     self.windows[at].wanted = Some(((w as i32, h as i32), std::time::Instant::now()));
-                    let toplevel = self.windows[at].toplevel.clone();
                     toplevel.with_pending_state(|state| state.size = Some((w as i32, h as i32).into()));
                     if toplevel.is_initial_configure_sent() {
                         toplevel.send_pending_configure();
@@ -481,7 +566,7 @@ impl State {
                 if let Some(pid) = self.windows[at].pid {
                     self.ending.asked(pid);
                 }
-                self.windows[at].toplevel.send_close()
+                self.windows[at].toplevel.close()
             }
             Said::Timing(delay, interval) => {
                 let rate = if interval > 0.0 { (1.0 / interval).round() as i32 } else { 25 };
@@ -493,23 +578,33 @@ impl State {
     fn focus(&mut self, at: usize, focused: bool) {
         let window = &mut self.windows[at];
         window.focused = focused;
-        let toplevel = window.toplevel.clone();
-        toplevel.with_pending_state(|state| {
-            if focused {
-                state.states.set(xdg_toplevel::State::Activated);
-            } else {
-                state.states.unset(xdg_toplevel::State::Activated);
+        match window.toplevel.clone() {
+            Shell::Xdg(toplevel) => {
+                toplevel.with_pending_state(|state| {
+                    if focused {
+                        state.states.set(xdg_toplevel::State::Activated);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Activated);
+                    }
+                });
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_pending_configure();
+                }
             }
-        });
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            Shell::X11(window) => {
+                let _ = window.set_activated(focused);
+                if focused {
+                    self.x11.raise(&window);
+                    self.x11.focus(window.window_id());
+                }
+            }
         }
         let serial = SERIAL_COUNTER.next_serial();
         if focused {
             self.take_clipboard();
             let target = self.keyboard_target(at);
             let keyboard = self.keyboard.clone();
-            keyboard.set_focus(self, Some(target), serial);
+            keyboard.set_focus(self, target, serial);
         } else {
             // Every key let go of: the window manager has the keyboard now,
             // and would never say so.
@@ -533,9 +628,9 @@ impl State {
         }
     }
 
-    fn keyboard_target(&self, at: usize) -> WlSurface {
+    fn keyboard_target(&self, at: usize) -> Option<WlSurface> {
         let window = &self.windows[at];
-        window.grabbing.last().cloned().unwrap_or_else(|| window.toplevel.wl_surface().clone())
+        window.grabbing.last().cloned().or_else(|| window.toplevel.wl_surface())
     }
 
     fn key(&mut self, at: usize, name: &str, down: bool) {
@@ -640,9 +735,9 @@ impl State {
                 return Some((surface.clone(), *origin));
             }
         }
-        let root = window.toplevel.wl_surface();
-        let g = compose::geometry(root);
-        for (surface, origin) in compose::placed(root, (-g.loc.x, -g.loc.y).into()).into_iter().rev() {
+        let root = window.toplevel.wl_surface()?;
+        let g = compose::geometry(&root);
+        for (surface, origin) in compose::placed(&root, (-g.loc.x, -g.loc.y).into()).into_iter().rev() {
             let size = with_states(&surface, |states| {
                 states
                     .data_map
@@ -759,6 +854,147 @@ impl State {
         self.reading.iter().map(|(f, _)| f.as_raw_fd()).collect()
     }
 
+    // ---- X11 windows (`x11.rs`) -------------------------------------------
+
+    fn x11_at(&self, window: &X11Surface) -> Option<usize> {
+        self.windows.iter().position(|w| matches!(&w.toplevel, Shell::X11(x) if x == window))
+    }
+
+    /// Is `window` one shown as a window here.
+    pub(crate) fn x11_has(&self, window: &X11Surface) -> bool {
+        self.x11_at(window).is_some()
+    }
+
+    /// An X11 window asked to be shown: a window here, at the size it
+    /// asked for until the window manager says one. A menu or a list
+    /// that is not override-redirect (`is_popup`) is drawn in the window
+    /// of its app's it is over.
+    pub(crate) fn x11_shown(&mut self, window: X11Surface) {
+        if self.x11_has(&window) {
+            return;
+        }
+        if window.is_popup() && self.x11_owner(&window).is_some() {
+            self.x11_popup(window);
+            return;
+        }
+        let (w, h) = crate::x11::first_size(window.geometry(), FIRST_SIZE);
+        let _ = window.configure(Rectangle::new((0, 0).into(), (w, h).into()));
+        let title = window.title();
+        let Some(key) = self.display.open(&title, w as i64, h as i64) else {
+            let _ = window.close();
+            return;
+        };
+        // The app's process, as the X server knows it (not the one inside
+        // a Flatpak sandbox, which a window may say).
+        let pid = window.get_client_pid().ok().map(|pid| pid as i32);
+        if let Some(pid) = pid {
+            self.ending.opened(pid);
+        }
+        let mut shown = Window::new(key, Shell::X11(window.clone()), pid);
+        shown.title = title;
+        self.windows.push(shown);
+        self.x11_named(&window);
+    }
+
+    /// The window an X11 window over another (a menu, a tooltip) is drawn
+    /// in: the one it says it is for, else the X11 window with the
+    /// keyboard, else the newest.
+    fn x11_owner(&self, window: &X11Surface) -> Option<usize> {
+        let is_x11 = |w: &Window| matches!(w.toplevel, Shell::X11(_));
+        if let Some(parent) = window.is_transient_for() {
+            let found = self.windows.iter().position(|w| {
+                matches!(&w.toplevel, Shell::X11(x) if x.window_id() == parent)
+                    || w.x11_popups.iter().any(|p| p.window_id() == parent)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.windows
+            .iter()
+            .position(|w| w.focused && is_x11(w))
+            .or_else(|| self.windows.iter().rposition(is_x11))
+    }
+
+    /// An X11 window over another shown: drawn in that one's window.
+    pub(crate) fn x11_popup(&mut self, window: X11Surface) {
+        let Some(at) = self.x11_owner(&window) else {
+            return;
+        };
+        if !self.windows[at].x11_popups.contains(&window) {
+            self.windows[at].x11_popups.push(window);
+        }
+        self.windows[at].dirty = true;
+    }
+
+    /// An X11 window hidden or gone: its window closed, or, a menu, no
+    /// longer drawn.
+    pub(crate) fn x11_gone(&mut self, window: &X11Surface) {
+        if let Some(at) = self.x11_at(window) {
+            let gone = self.windows.remove(at);
+            self.display.close(gone.key);
+            return;
+        }
+        for w in &mut self.windows {
+            let before = w.x11_popups.len();
+            w.x11_popups.retain(|p| p != window);
+            if w.x11_popups.len() != before {
+                w.dirty = true;
+            }
+        }
+    }
+
+    /// An X11 window moved or resized itself: drawn again where it is.
+    pub(crate) fn x11_moved(&mut self, window: &X11Surface) {
+        for w in &mut self.windows {
+            if matches!(&w.toplevel, Shell::X11(x) if x == window) || w.x11_popups.contains(window) {
+                w.dirty = true;
+            }
+        }
+    }
+
+    /// An X11 window's title and app said to the window manager: its app
+    /// by its class (`WM_CLASS`), else by the Flathub app it runs in.
+    pub(crate) fn x11_named(&mut self, window: &X11Surface) {
+        let Some(at) = self.x11_at(window) else {
+            return;
+        };
+        let key = self.windows[at].key;
+        let title = window.title();
+        if self.windows[at].title != title {
+            self.windows[at].title = title.clone();
+            self.display.set_title(key, &title);
+        }
+        let (class, instance) = (window.class(), window.instance());
+        let pid = self.windows[at].pid;
+        let app = crate::apps::of_window(&class)
+            .or_else(|| crate::apps::of_window(&instance))
+            .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
+        match app {
+            Some(app) => self.display.set_app(key, &app.id, &app.name),
+            None if !class.is_empty() => self.display.set_app(key, &class, &class),
+            None => {}
+        }
+    }
+
+    pub(crate) fn x11_fullscreen(&mut self, window: X11Surface, on: bool) {
+        self.fullscreen(Shell::X11(window), on);
+    }
+
+    /// An X11 window's surface known: drawn, and given the keyboard
+    /// where its window has it.
+    pub(crate) fn x11_associated(&mut self, window: &X11Surface, surface: WlSurface) {
+        let shown = self.x11_at(window);
+        let over = self.windows.iter().position(|w| w.x11_popups.contains(window));
+        if let Some(at) = shown.or(over) {
+            self.windows[at].dirty = true;
+        }
+        if shown.is_some_and(|at| self.windows[at].focused) {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+        }
+    }
+
     // ---- Drawing -----------------------------------------------------------
 
     /// Each window something changed in, drawn again and shown.
@@ -769,7 +1005,9 @@ impl State {
                 continue;
             }
             self.windows[at].dirty = false;
-            let root = self.windows[at].toplevel.wl_surface().clone();
+            let Some(root) = self.windows[at].toplevel.wl_surface() else {
+                continue;
+            };
             let g = compose::geometry(&root);
             if g.size.w <= 0 || g.size.h <= 0 {
                 continue;
@@ -796,6 +1034,18 @@ impl State {
                 drawn.extend(compose::placed(popup.wl_surface(), origin));
                 placed.push((popup.wl_surface().clone(), origin, rect));
             }
+            // An X11 app's, where each is on the X screen against its window.
+            if let Shell::X11(window) = &self.windows[at].toplevel {
+                let on_screen = window.geometry();
+                for popup in self.windows[at].x11_popups.clone() {
+                    let Some(surface) = popup.wl_surface() else {
+                        continue;
+                    };
+                    let rect = crate::x11::over(popup.geometry(), on_screen);
+                    drawn.extend(compose::placed(&surface, rect.loc));
+                    placed.push((surface, rect.loc, rect));
+                }
+            }
             self.windows[at].placed_popups = placed;
 
             // What to draw again: all of it when anything moved, came,
@@ -808,6 +1058,7 @@ impl State {
             let through = (self.gpu_on
                 && !self.windows[at].gpu_failed
                 && self.windows[at].popups.is_empty()
+                && self.windows[at].x11_popups.is_empty()
                 && alone
                 && g.loc == (0, 0).into())
             .then(|| compose::gpu_buffer(&root))
@@ -898,6 +1149,7 @@ impl State {
         {
             let mut surfaces = vec![root];
             surfaces.extend(self.windows[at].popups.iter().map(|p| p.wl_surface().clone()));
+            surfaces.extend(self.windows[at].x11_popups.iter().filter_map(|p| p.wl_surface()));
             for surface in surfaces {
                 with_surface_tree_downward(
                     &surface,
@@ -1055,6 +1307,10 @@ impl CompositorHandler for State {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        // Xwayland is a client of Smithay's own making (`x11.rs`).
+        if let Some(xwayland) = client.get_data::<XWaylandClientData>() {
+            return &xwayland.compositor_state;
+        }
         &client.get_data::<ClientState>().expect("every client has its state").compositor_state
     }
 
@@ -1064,11 +1320,14 @@ impl CompositorHandler for State {
         // a toplevel with the size the window manager gives it, waited
         // for a moment where it hasn't said one yet.
         for window in &mut self.windows {
-            if window.toplevel.wl_surface() == surface && !window.toplevel.is_initial_configure_sent() {
-                let sized = window.toplevel.with_pending_state(|state| state.size.is_some());
+            let Shell::Xdg(toplevel) = &window.toplevel else {
+                continue;
+            };
+            if toplevel.wl_surface() == surface && !toplevel.is_initial_configure_sent() {
+                let sized = toplevel.with_pending_state(|state| state.size.is_some());
                 if sized {
                     window.waiting = None;
-                    window.toplevel.send_configure();
+                    toplevel.send_configure();
                 } else if window.waiting.is_none() {
                     window.waiting = Some(std::time::Instant::now());
                 }
@@ -1124,28 +1383,7 @@ impl XdgShellHandler for State {
         if let Some(pid) = pid {
             self.ending.opened(pid);
         }
-        self.windows.push(Window {
-            pid,
-            key,
-            toplevel: surface,
-            popups: Vec::new(),
-            grabbing: Vec::new(),
-            dirty: false,
-            focused: false,
-            held: Vec::new(),
-            command: false,
-            commanded: Vec::new(),
-            terminal: false,
-            placed_popups: Vec::new(),
-            frame: None,
-            layout: Vec::new(),
-            shared: Vec::new(),
-            shared_on: false,
-            gpu_failed: false,
-            title: String::new(),
-            waiting: None,
-            wanted: None,
-        });
+        self.windows.push(Window::new(key, Shell::Xdg(surface), pid));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1181,15 +1419,15 @@ impl XdgShellHandler for State {
     /// asked, and the window told it is fullscreen; the size comes with the
     /// configure the window manager sends as it lays the window out again.
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        self.fullscreen(surface, true);
+        self.fullscreen(Shell::Xdg(surface), true);
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.fullscreen(surface, false);
+        self.fullscreen(Shell::Xdg(surface), false);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        if let Some(at) = self.windows.iter().position(|w| w.toplevel == surface) {
+        if let Some(at) = self.windows.iter().position(|w| w.toplevel == Shell::Xdg(surface.clone())) {
             let window = self.windows.remove(at);
             self.display.close(window.key);
         }
@@ -1206,7 +1444,7 @@ impl XdgShellHandler for State {
                 if window.focused {
                     let target = self.keyboard_target(at);
                     let keyboard = self.keyboard.clone();
-                    keyboard.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
+                    keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
                 }
                 return;
             }
@@ -1221,11 +1459,12 @@ impl XdgShellHandler for State {
                 .and_then(|d| d.lock().unwrap().app_id.clone())
                 .unwrap_or_default()
         });
-        let Some(key) = self.windows.iter().find(|w| w.toplevel == surface).map(|w| w.key) else {
+        let shell = Shell::Xdg(surface.clone());
+        let Some(key) = self.windows.iter().find(|w| w.toplevel == shell).map(|w| w.key) else {
             return;
         };
         let mut pid = None;
-        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == surface) {
+        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == shell) {
             window.terminal = keys::is_terminal(&app_id);
             pid = window.pid;
         }
@@ -1248,7 +1487,7 @@ impl XdgShellHandler for State {
                 .and_then(|d| d.lock().unwrap().title.clone())
                 .unwrap_or_default()
         });
-        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == surface) {
+        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == Shell::Xdg(surface.clone())) {
             if window.title != title {
                 window.title = title.clone();
                 let key = window.key;

@@ -10,7 +10,7 @@ name = "saule-wayland"
 path = "src/main.rs"
 
 [dependencies]
-smithay = { version = "0.7", default-features = false, features = ["wayland_frontend"] }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "xwayland"] }
 saule-ipc = { path = "../../saule/crates/saule-ipc" }
 libc = "0.2"
 # The icons Linux apps ship with, rendered for the window manager (icons.rs);
