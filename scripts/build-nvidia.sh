@@ -65,6 +65,15 @@ echo "${SUM[$branch]}  $work/dl/$name.run" | sha256sum -c --quiet - || {
     exit 1
 }
 pkg=$work/$name
+# The kernel the modules were last built against: its configuration and
+# its symbols. NVIDIA's make sees no change in them, and kept objects and
+# conftest's answers from an older kernel whose structures were laid out
+# otherwise: the driver then read a chip's IRQ 32 bytes off and crashed
+# (#123). Another kernel, a package unpacked afresh.
+kernel_id=$(cat "$kout/.config" "$kout/Module.symvers" "$kout/include/config/kernel.release" | sha256sum | cut -d' ' -f1)
+if [ -d "$pkg" ] && [ "$(cat "$pkg/built-for" 2>/dev/null)" != "$kernel_id" ]; then
+    rm -rf "$pkg"
+fi
 if [ ! -d "$pkg" ]; then
     sh "$work/dl/$name.run" -x --target "$pkg.part" >/dev/null
     mv "$pkg.part" "$pkg"
@@ -78,6 +87,7 @@ make -C "$kernel" SYSSRC="$ksrc" SYSOUT="$kout" -j"$(nproc)" \
     echo "build-nvidia.sh: the kernel modules of $version did not build (see $work/build-$branch.log)" >&2
     exit 1
 }
+echo "$kernel_id" >"$pkg/built-for"
 
 rm -rf "$out"
 mkdir -p "$out/modules" "$out/lib/gbm" "$out/egl/vendor" "$out/egl/platform"
