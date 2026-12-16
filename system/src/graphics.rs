@@ -19,7 +19,11 @@
 //! it stands is in `graphics`:
 //!
 //!   choice automatic|nvidia|open
-//!   state idle | downloading | restart | failed WHY
+//!   state idle | checking | downloading DONE TOTAL | installing | restart
+//!         | failed WHY
+//!
+//! `downloading` says how far, in bytes, each hundredth of the way: Settings
+//! shows it as a bar, as the download is over 100 MB.
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -146,15 +150,22 @@ impl Graphics {
             eprintln!("saule-system: could not keep the graphics choice: {error}");
             return;
         }
-        // Left saying so while a download runs; it says restart once done.
-        if self.state() != "downloading" {
-            self.set("restart");
+        // Left saying so while a download or an install runs; it says
+        // restart once done. NVIDIA's own driver chosen, its files are
+        // looked for first: Settings says so at once, rather than that the
+        // change takes effect after restarting with nothing there yet.
+        let state = self.state();
+        if !state.starts_with("downloading") && state != "installing" {
+            self.set(if chosen == "open" { "restart" } else { "checking" });
         }
         // NVIDIA's own driver chosen: its files, if they are not here.
         if chosen != "open" {
             let this = self.clone();
             std::thread::spawn(move || {
-                this.bring(&update::version(), None);
+                // Already here: nothing to fetch, only to restart.
+                if this.bring(&update::version(), None) && this.state() == "checking" {
+                    this.set("restart");
+                }
             });
         }
     }
@@ -201,7 +212,15 @@ impl Graphics {
             };
             let to = format!("{DOWNLOADS}/{}", file.file);
             let url = format!("{}/v{version}/{}", update::FILES, file.file);
-            let got = update::download(&url, &to, |_, _| {});
+            let mut told = u64::MAX;
+            let got = update::download(&url, &to, |done, total| {
+                let total = if total > 0 { total } else { file.size };
+                let step = (done * 100).checked_div(total).unwrap_or(0);
+                if step != told {
+                    told = step;
+                    self.set(&downloading(done, total));
+                }
+            });
             if got.as_deref() != Ok(file.sha256.as_str()) {
                 let _ = fs::remove_file(&to);
                 // The detail is for the report; Settings says its own words.
@@ -215,14 +234,19 @@ impl Graphics {
                 ));
                 return false;
             }
-            let installed = Command::new(TOOL)
-                .args(["graphics", &to])
-                .stdin(Stdio::null())
-                .output()
-                .is_ok_and(|output| output.status.success());
+            self.set("installing");
+            let installed = Command::new(TOOL).args(["graphics", &to]).stdin(Stdio::null()).output();
             let _ = fs::remove_file(&to);
-            if !installed {
-                self.set("failed The graphics driver could not be installed.");
+            let why = match installed {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => Some(said_by(&output.stderr)),
+                Err(error) => Some(error.to_string()),
+            };
+            // The installer's own words, for the report: they were let go
+            // of, and a report said only that it failed.
+            if let Some(why) = why {
+                eprintln!("saule-system: graphics: {} not installed: {why}", file.file);
+                self.set(&format!("failed The graphics driver could not be installed. ({why})"));
                 return false;
             }
         }
@@ -231,9 +255,28 @@ impl Graphics {
     }
 }
 
+/// The state while `done` of `total` bytes are downloaded.
+fn downloading(done: u64, total: u64) -> String {
+    format!("downloading {done} {total}")
+}
+
+/// What a program said on its error output, on one line: its last line.
+fn said_by(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().map(str::trim).rfind(|line| !line.is_empty());
+    line.unwrap_or("no reason given").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_far_and_why_are_said() {
+        assert_eq!(downloading(5_000_000, 113_000_000), "downloading 5000000 113000000");
+        assert_eq!(said_by(b"step verify\nThere isn't enough space on the disk.\n\n"), "There isn't enough space on the disk.");
+        assert_eq!(said_by(b""), "no reason given");
+    }
 
     /// Six taps on NVIDIA in three seconds started six downloads of one
     /// file to one place, which spoiled each other (#116): fetches wait
