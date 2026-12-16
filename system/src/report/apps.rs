@@ -165,7 +165,8 @@ const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600)
 /// The ends of the log files Linux apps wrote in the last hours, under
 /// each home in `homes`: Flatpak apps' own folders (`.var/app/ID/…`,
 /// Epic Games' launcher's `logs/`), and Proton's (`steam-ID.log` in the
-/// home, written with `PROTON_LOG=1`).
+/// home, written with `PROTON_LOG=1`; the note Epic's umu shim leaves
+/// of each launch, in the app's cache folder).
 pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     for home in fs::read_dir(homes).into_iter().flatten().flatten() {
@@ -205,7 +206,7 @@ fn logs_in(
         if kind.is_dir() {
             // Not a game's own files, nor Wine's whole C: drive.
             let name = entry.file_name();
-            if depth < deepest && name != "pfx" && name != "drive_c" && name != "cache" {
+            if depth < deepest && name != "pfx" && name != "drive_c" {
                 logs_in(&path, depth + 1, deepest, now, found);
             }
         } else if kind.is_file() && path.extension().is_some_and(|e| e == "log") {
@@ -284,6 +285,10 @@ mod tests {
         let game: String = (1..=100).map(|n| format!("line {n}\n")).collect();
         fs::write(logs.join("game.log"), game).unwrap();
         fs::write(base.join("lrc/steam-818447.log"), "err: wine: could not load kernel32.dll\n").unwrap();
+        // Epic's umu shim notes each launch in the app's cache folder.
+        let cache = base.join("lrc/.var/app/com.epicgames.launcher/cache/com.epicgames.eglv2");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("umu-shim.log"), "egl-umu-shim: umu-run PROTONPATH=UMU-Latest\n").unwrap();
         fs::create_dir_all(base.join("lrc/.var/app/x/pfx")).unwrap();
         fs::write(base.join("lrc/.var/app/x/pfx/wine.log"), "inside the prefix\n").unwrap();
         let now = std::time::SystemTime::now();
@@ -291,6 +296,7 @@ mod tests {
         assert!(text.contains("game.log (last 60 of 100 lines)"), "{text}");
         assert!(text.contains("  line 100\n") && !text.contains("  line 40\n"));
         assert!(text.contains("could not load kernel32.dll"));
+        assert!(text.contains("egl-umu-shim: umu-run PROTONPATH=UMU-Latest"));
         assert!(!text.contains("inside the prefix"));
         // A day later, none of them is recent.
         let later = now + std::time::Duration::from_secs(24 * 3600);
