@@ -172,7 +172,7 @@ engine() {
 }
 
 # web/tests/video_test.c and memory_test.c, against the tree the engine is
-# built in; then files_test.c, downloads_test.c and blockers_test.c, on the engine and
+# built in; then files_test.c, downloads_test.c, blockers_test.c and cursor_test.c, on the engine and
 # WebKit as installed in $out (WebKit's processes where the library looks
 # for them).
 test_engine() {
@@ -211,7 +211,12 @@ test_engine() {
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             /web/tests/blockers_test.c -o /tmp/blockers_test \
             /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/blockers_test'
+            /tmp/blockers_test &&
+            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+            /web/tests/cursor_test.c -o /tmp/cursor_test \
+            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
+            /tmp/cursor_test'
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with
