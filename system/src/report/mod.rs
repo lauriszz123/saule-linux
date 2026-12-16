@@ -237,6 +237,11 @@ fn gather(notes: &str) -> String {
     for given in read("/run/saule/graphics").lines() {
         line(&mut text, "init", given);
     }
+    // The driver chosen in Settings and how fetching its files went, with
+    // why it failed (`../graphics.rs`).
+    for said in read(&format!("{}/graphics", crate::files::FOLDER)).lines() {
+        line(&mut text, "system", said);
+    }
     if let Some(version) = read("/proc/driver/nvidia/version").lines().next() {
         line(&mut text, "nvidia", version);
     }

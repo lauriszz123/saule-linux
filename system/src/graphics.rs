@@ -73,13 +73,21 @@ struct Status {
     state: String,
 }
 
+/// How the graphics files stand, and the turn to fetch them: one fetch at
+/// a time, so a choice tapped several times, the look at startup and an
+/// update's own fetch never download one file to one place together and
+/// spoil it for each other (#116). Whoever waits finds the files there
+/// and has nothing left to do.
 #[derive(Clone)]
-pub struct Graphics(Arc<Mutex<Status>>);
+pub struct Graphics(Arc<Mutex<Status>>, Arc<Mutex<()>>);
 
 pub fn start() -> Graphics {
-    let graphics = Graphics(Arc::new(Mutex::new(Status {
-        state: "idle".to_string(),
-    })));
+    let graphics = Graphics(
+        Arc::new(Mutex::new(Status {
+            state: "idle".to_string(),
+        })),
+        Arc::new(Mutex::new(())),
+    );
     graphics.say();
     if fs::read_to_string(STATE).is_ok_and(|state| state.lines().any(|line| line.starts_with("wanted "))) {
         let this = graphics.clone();
@@ -108,6 +116,16 @@ impl Graphics {
         files::say("graphics", &[format!("choice {}", choice()), format!("state {state}")]);
     }
 
+    fn state(&self) -> String {
+        self.0.lock().map(|s| s.state.clone()).unwrap_or_default()
+    }
+
+    /// Run `f` when no other fetch is running.
+    fn in_turn<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _turn = self.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+
     fn set(&self, state: &str) {
         if let Ok(mut status) = self.0.lock() {
             status.state = state.to_string();
@@ -128,7 +146,10 @@ impl Graphics {
             eprintln!("saule-system: could not keep the graphics choice: {error}");
             return;
         }
-        self.set("restart");
+        // Left saying so while a download runs; it says restart once done.
+        if self.state() != "downloading" {
+            self.set("restart");
+        }
         // NVIDIA's own driver chosen: its files, if they are not here.
         if chosen != "open" {
             let this = self.clone();
@@ -142,6 +163,10 @@ impl Graphics {
     /// `version` and does not have, from `offered` (the release's note,
     /// asked for when not given). Whether nothing is left wanting.
     pub fn bring(&self, version: &str, offered: Option<&[GraphicsFile]>) -> bool {
+        self.in_turn(|| self.bring_now(version, offered))
+    }
+
+    fn bring_now(&self, version: &str, offered: Option<&[GraphicsFile]>) -> bool {
         let wanted = match Command::new(TOOL).args(["graphics-wanted", version]).stdin(Stdio::null()).output() {
             Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -179,7 +204,15 @@ impl Graphics {
             let got = update::download(&url, &to, |_, _| {});
             if got.as_deref() != Ok(file.sha256.as_str()) {
                 let _ = fs::remove_file(&to);
-                self.set("failed The graphics driver could not be downloaded. Check the internet connection.");
+                // The detail is for the report; Settings says its own words.
+                let detail = match got {
+                    Ok(sha) => format!("{} came with sha256 {sha}, not {}", file.file, file.sha256),
+                    Err(why) => format!("{}: {why}", file.file),
+                };
+                eprintln!("saule-system: graphics: {detail}");
+                self.set(&format!(
+                    "failed The graphics driver could not be downloaded. Check the internet connection. ({detail})"
+                ));
                 return false;
             }
             let installed = Command::new(TOOL)
@@ -201,6 +234,37 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six taps on NVIDIA in three seconds started six downloads of one
+    /// file to one place, which spoiled each other (#116): fetches wait
+    /// for one another instead.
+    #[test]
+    fn fetches_take_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let graphics = Graphics(
+            Arc::new(Mutex::new(Status { state: "idle".into() })),
+            Arc::new(Mutex::new(())),
+        );
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let taps: Vec<_> = (0..6)
+            .map(|_| {
+                let (graphics, inside, most) = (graphics.clone(), inside.clone(), most.clone());
+                std::thread::spawn(move || {
+                    graphics.in_turn(|| {
+                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for tap in taps {
+            tap.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1, "two fetches ran at once");
+    }
 
     #[test]
     fn a_release_names_its_graphics_files() {
