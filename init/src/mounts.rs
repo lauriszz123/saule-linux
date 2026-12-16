@@ -12,7 +12,8 @@ struct Mount {
 
 const NOSUID_NODEV_NOEXEC: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 
-/// Mounted in this order. `/dev/pts` comes after `/dev`, which it lives in.
+/// Mounted in this order. `/dev/pts` and `/dev/shm` come after `/dev`,
+/// which they live in.
 const MOUNTS: &[Mount] = &[
     Mount {
         source: "proc",
@@ -44,6 +45,16 @@ const MOUNTS: &[Mount] = &[
         fstype: "devpts",
         flags: libc::MS_NOSUID | libc::MS_NOEXEC,
         options: "mode=0620,ptmxmode=0666",
+    },
+    // Shared memory between programs (`shm_open`): PulseAudio's sound,
+    // Qt's and Chromium's buffers, a Flatpak sandbox's own `/dev/shm`. There
+    // was none, and such programs fell back, or failed.
+    Mount {
+        source: "tmpfs",
+        target: "/dev/shm",
+        fstype: "tmpfs",
+        flags: libc::MS_NOSUID | libc::MS_NODEV,
+        options: "mode=1777",
     },
     Mount {
         source: "tmpfs",
@@ -100,4 +111,19 @@ fn mount_one(mount: &Mount) -> std::io::Result<()> {
     }
 
     Err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shared memory is there for every program, after the `/dev` it is in.
+    #[test]
+    fn shared_memory_is_mounted_for_everyone() {
+        let at = |target: &str| MOUNTS.iter().position(|mount| mount.target == target);
+        let shm = at("/dev/shm").expect("/dev/shm is mounted");
+        assert!(shm > at("/dev").unwrap());
+        assert_eq!(MOUNTS[shm].fstype, "tmpfs");
+        assert_eq!(MOUNTS[shm].options, "mode=1777");
+    }
 }
