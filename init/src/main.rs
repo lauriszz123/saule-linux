@@ -50,6 +50,7 @@ mod groups;
 mod installer;
 mod launcher;
 mod log;
+mod loopback;
 mod mounts;
 mod output;
 mod person;
@@ -100,6 +101,7 @@ fn main() {
 
     let mut cmdline = Cmdline::read();
     set_hostname();
+    loopback::up();
     log::banner();
     failure::say_panics();
     if let Some(said) = moved {
