@@ -85,6 +85,7 @@ mod requests;
 mod routes;
 mod sound;
 mod store;
+mod storage;
 mod tools;
 mod send;
 mod update;
@@ -118,6 +119,7 @@ fn main() {
     let packages = packages::start();
     let apps = apps::start();
     let store = store::start();
+    let storage = storage::start();
     // The command-line tools the system comes with, where some are missing.
     tools::start();
     let mut report = report::start();
@@ -148,6 +150,7 @@ fn main() {
             "microphone" => microphone.ask(rest),
             "packages" => packages.ask(rest),
             "store" => store.ask(rest),
+            "storage" => storage.ask(),
             // A package from a file can put anything anywhere, as root:
             // the person's password first, as a Mac asks for it.
             "apps" => match rest.strip_prefix("file ") {
