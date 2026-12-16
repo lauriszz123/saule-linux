@@ -2,7 +2,7 @@
 
 A minimal Linux distribution that boots straight into a Saule program.
 
-There's no systemd, no package manager, no X11 or Wayland: a Linux kernel,
+There's no systemd and no X11 or Wayland desktop underneath: a Linux kernel,
 a small init written in Rust, and one Saule project — the **session** —
 built into a single executable with `saule build`. The session is the
 display server and window manager, [saule-wm](https://github.com/lauriszz123/saule-wm),
@@ -26,8 +26,8 @@ $ make APP=session run
 In QEMU with KVM the kernel hands over to init in under a second. The
 session then starts at once when there is a [data disk](#storage), and
 after init has waited a second and a half for one when there isn't. The
-kernel is 4.9 MB; the image with the window manager, its apps, the
-wallpapers and a graphics driver pack is 32 MB.
+kernel is 11 MB; the initramfs, with the window manager, the wallpapers and
+a graphics driver pack, is 40 MB. The apps stay on the disk until opened.
 
 ## The repositories
 
@@ -283,14 +283,38 @@ the pack from there; programs from the tools keep Ubuntu's.
 A machine with two graphics chips (a laptop's own and an NVIDIA or AMD
 card beside it) is asked about the chip its screen is on first
 (`boot_vga`), and a chip whose pack was not built is passed over for the
-next: such a laptop runs on its Intel chip, and the card beside it, for
-which there is no driver here, is left alone.
+next.
+
+**AMD and NVIDIA chips** get their drivers as the machine starts
+(`init/src/graphics/`): kernel modules kept on the disk and loaded only
+where such a chip is, so no other machine pays for them in memory.
+
+- An AMD chip gets `radeon` or `amdgpu`, as its ids say, with the Radeons'
+  firmware.
+- An NVIDIA chip gets the open driver (nouveau) or NVIDIA's own, as chosen
+  in Settings → Displays. Automatic means NVIDIA's own, except on a laptop
+  whose second chip it can't power off (anything before Turing), where
+  nouveau keeps the battery.
+- NVIDIA's own driver comes in two branches: 580 for chips before Turing,
+  620 for Turing and later. Only the files a machine's chips take are
+  downloaded, onto the data disk (`/data/system/var/lib/graphics`), with
+  Settings showing the download's progress.
+- NVIDIA's modules are loaded by a copy of init (`/init module`), never by
+  init itself. A driver whose start fails can take down the process that
+  loaded it, and init going down stops the machine (saule-linux#123).
+  While the driver starts, `/data/system/graphics-trying` names it; a start
+  that ends with that file still there makes the next one choose the open
+  driver, and Settings says why.
+- A laptop's second chip is off until an app asks it to draw.
 
 **When graphics misbehave.** GRUB waits a second showing nothing; Esc in
 that second (or Shift held) brings up its menu, whose second entry starts
-the system with the processor drawing everything (`SHINE_GPU=0`). And
-whatever does not work, Mod+Shift+R (or Settings, under About) writes
-**a report** to the USB drive plugged in: every PCI and USB device with
+the system with the processor drawing everything (`SHINE_GPU=0`). A
+machine that stops while NVIDIA's driver starts can be started without it:
+`e` in that menu, and `module_blacklist=nvidia,nvidia_modeset,nvidia_drm`
+at the end of the `linux` line. And whatever does not work, Mod+Shift+R (or
+Settings, under About) writes **a report** to the USB drive plugged in:
+every PCI and USB device with
 its ids and the driver that took it, what draws the screen, what the
 kernel said, and what the session and its apps printed, which init keeps
 in `/run/saule/session.log` (`system/src/report.rs`). For what is slow
@@ -299,6 +323,13 @@ rather than broken, an installed system started with a file
 start it again) has each Saule program note its slow frames and keep a
 profile of where its time went, as one started from the stick does; the
 report has both. `sudo rm` it to stop.
+
+Reports can also be **sent over the internet** (`system/src/send.rs`):
+each is pushed to a private repository as a branch of its own, with git
+over SSH. The key that may write there is never in an update, which is
+public: it comes once, as `saule-report.key` at the top of a USB drive
+(`make usb-image` puts it on the stick), and is taken onto the data disk
+the next time a report is made. Without it, reports go to drives only.
 
 Three packs are built so far: `gen3` (the netbook's GMA 3150), `intel`
 (every Intel chip from 2006's GMA X3000 to 2023's Meteor Lake) and `virtual`
@@ -356,7 +387,24 @@ archive does not have (the web engine, `saule-webkit`, when
 `build/webkit/` has it): they are written to the data disk, not the
 system's partition, and saule-system installs them in the background.
 
-There is nowhere updates are downloaded from yet: the file is carried.
+**Over the internet**, updates are the releases of this repository on
+GitHub (`make release NOTES=file`, `scripts/release.sh`): a tag per
+version, holding the update file, the graphics files of each NVIDIA and
+AMD branch, and `release.txt`, which names the version, the file, its size
+and SHA-256, and the release notes. saule-system looks at the newest a
+minute after the system starts, every six hours after, and when Check for
+Updates is pressed (`system/src/update.rs`). A newer version is shown in
+Settings with its notes, downloaded when asked, checked against the
+SHA-256 as it comes, and installed as one from a drive is, its signature
+checked. The graphics files a machine's chips take come with it.
+
+**The system's partition is kept tidy.** It is 512 MB and holds two
+versions' apps at most: the one running and the one that starts next.
+At every start saule-system runs `saule-install tidy`, which takes away
+what a write cut short left behind (`….new`), any older version, and the
+graphics files downloaded for versions no longer there. An update makes
+the same room before it writes, so an interrupted update never leaves
+less room for the next (saule-linux#120).
 
 ## Logging in
 
@@ -423,6 +471,15 @@ What it does:
   socket, where the card says; and, with more than one card that has a
   volume (a USB headset beside the laptop's own), which one plays, told
   to the sound library in `/etc/asound.conf` for programs started after.
+  A game controller's own headset socket (a DualShock 4's, a DualSense's)
+  is a USB sound card too, and is not switched to when it is plugged in.
+- **Game controllers**: PlayStation (DualShock 3 and 4, DualSense), Xbox,
+  Switch and Steam controllers, by USB or Bluetooth, with rumble and
+  lights (the kernel's own drivers, `config/kernel.config`). Their input
+  devices belong to the `gamepad` group, which the person is in, so games
+  read them (`init/src/seat.rs`), and the display server leaves them
+  alone: a controller's sticks and motion sensors are not taken for a
+  touchscreen, and the pointer stays.
 - **Drives that are plugged in** (`disks.rs`): a USB stick's or card's
   partitions are mounted under `/run/media`, by their label, FAT, exFAT,
   NTFS or ext, for the session's account to read and write; `eject sdb1`
@@ -441,8 +498,8 @@ What it does:
   lifts the kernel's own block on the radio (rfkill) first, which a
   laptop's firmware remembers. `scripts/fetch-bluetooth.sh` gathers
   BlueZ, D-Bus and Intel's radios' firmware; `BLUETOOTH=0` leaves them
-  out. For mice and keyboards: sound over Bluetooth needs a sound server
-  the system doesn't have. QEMU has no radio; the kernel has one that is a
+  out. Sound goes to a Bluetooth speaker or headphones through BlueALSA
+  (`bluez-alsa-utils`, from the command-line tools). QEMU has no radio; the kernel has one that is a
   program (`/dev/vhci`), which BlueZ's `btvirt` (Ubuntu's
   `bluez-test-tools`) plays when put in an image and started as root
   before `saule-system`: with two of them, one finds, pairs with and
@@ -695,12 +752,23 @@ window; touch, keys and text go back the other way.
 - Pages run in WebKit's own processes, sandboxed by bubblewrap.
 - What is kept, in `~/.local/share/saule/web`: history, favorites, the
   open tabs, and the engine's own data (cookies, storage). Its cache is
-  in `~/.cache/saule/web`, downloads in Downloads.
+  in `~/.cache/saule/web`, downloads in Downloads, with their progress
+  shown as they come.
+- **Extensions**, as Safari has them, from the aA menu: content blockers
+  (an Ad Blocker from EasyList, a Tracker Blocker from EasyPrivacy, and
+  blockers for cookie notices and annoyances), user scripts (`.user.js`,
+  as Greasy Fork has them) and user styles (`.user.css`, as
+  userstyles.world has them). Opening a script's or a style's address
+  offers to add it. A blocker's list is converted to WebKit's content
+  blocker rules (`web/src/filters.rs`) and compiled by WebKit
+  (`web/src/extensions.c`), and fetched again once a week. Compiling the
+  largest, EasyList's 62,000 rules, takes about two seconds and 290 MB at
+  its peak, once.
 
 ## Linux apps
 
 Apps made for Linux desktops (GTK, Qt: foot, Firefox, GIMP) draw
-through Wayland, which Saule Linux does not speak; `wayland/` does. It is
+through Wayland, which the display server does not speak; `wayland/` does. It is
 a Wayland server whose every window is a window of the Saule display
 server: placed, decorated, focused and closed as a Saule app's is.
 
@@ -720,7 +788,18 @@ server: placed, decorated, focused and closed as a Saule app's is.
 - Spotlight finds the installed apps (their desktop entries) and opens
   them, through the bridge's own service, `saule.wayland`.
 
-Apps are installed with pkg: `sudo pkg install foot`. With libva (what plays video on the
+- Apps that draw only for X11 (Dolphin's Flatpak, Wine, older games) get
+  an X server, Xwayland, started with the first app opened rather than at
+  start-up (`x11.rs`). Its windows are windows like the rest; menus are
+  drawn in the window they belong to.
+- Sound for Flathub apps, whose sandbox reaches it only through
+  PulseAudio: a PulseAudio server is started as the first app opens and
+  stopped a minute after the last (`pulse.rs`). Apps also get shared
+  memory (`/dev/shm`) and FUSE, which Flatpak's apps expect.
+
+Apps are found in the App Store: every app on Flathub and every desktop
+app in Ubuntu's archive, an app once (`system/src/store/`). `.deb` files
+and AppImages open from Files. From a terminal, `sudo pkg install foot`. With libva (what plays video on the
 graphics chip) comes the chip's driver, `i965-va-driver`, which Ubuntu
 only recommends (`pkg/src/resolve.rs`, `COMPANIONS`). Ubuntu's `firefox` package is only a
 snap's stub and does not work. What is not there yet: popups reaching
