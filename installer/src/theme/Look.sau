@@ -11,7 +11,10 @@ export class Look
   static skyMiddle: Color = Color(0.30, 0.20, 0.50)
   static skyBottom: Color = Color(0.85, 0.48, 0.52)
 
-  static card: Color = Color(0.11, 0.11, 0.14, 0.94)
+  -- Opaque: what scrolls on it fades into it at a list's ends (uikit's
+  -- `Behind`, which a see-through fill does not set). At 0.94 the lists
+  -- faded into uikit's own surface grey, a band at each end.
+  static card: Color = Color(0.11, 0.11, 0.14, 1.0)
   static cardEdge: Color = Color(1.0, 1.0, 1.0, 0.10)
   static cardRadius: float = 16.0
   static cardWidth: float = 560.0
