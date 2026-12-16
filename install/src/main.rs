@@ -22,6 +22,10 @@
 //!       it is signed with the key this was built with (`update.rs`).
 //!       `update-version FILE` checks one and prints its version.
 //!
+//!   saule-install tidy
+//!       take away what a write cut short left on the system partition,
+//!       the versions neither running nor next, and other versions'
+//!       downloaded graphics files (saule-system, at each start)
 //!   saule-install bundle OUT ROOT --key KEY --version VERSION
 //!       make the update file OUT from the folder ROOT, laid out as the
 //!       stick is, signed with the private key in KEY. `keygen PRIVATE
@@ -73,6 +77,7 @@ fn main() -> ExitCode {
         ["install", disk, options @ ..] => install(disk, options),
         ["image", out, root, options @ ..] => image(out, root, options),
         ["update", file] => update::apply(Path::new(file)),
+        ["tidy"] => update::tidy(),
         ["update-version", file] => update::version_of(Path::new(file)).map(|v| println!("{v}")),
         ["bundle", out, root, "--key", key, "--version", version] => {
             update::bundle(Path::new(out), Path::new(root), Path::new(key), version, None)
@@ -113,6 +118,7 @@ fn main() -> ExitCode {
             );
             eprintln!("       saule-install image OUT ROOT --efi IMAGE [--megabytes N]");
             eprintln!("       saule-install update FILE");
+            eprintln!("       saule-install tidy");
             eprintln!("       saule-install bundle OUT ROOT --key KEY --version VERSION");
             eprintln!("       saule-install graphics FILE");
             eprintln!("       saule-install graphics-wanted VERSION");

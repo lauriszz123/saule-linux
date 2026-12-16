@@ -71,6 +71,8 @@ use crate::sys::Mounted;
 pub(crate) const MAGIC: &str = "SAULE-UPDATE 1";
 const SIGNATURE: u64 = 64;
 pub(crate) const TARGET_AT: &str = "/run/saule/update";
+/// Where init keeps the system partition mounted, read only.
+const MOUNTED: &str = "/run/saule/disk";
 /// The file the apps travel in front of, and where they are kept.
 const INITRAMFS: &str = "initramfs.cpio.gz";
 const DISK: &str = "disk";
@@ -437,17 +439,22 @@ pub(crate) fn said(error: io::Error) -> io::Error {
 /// A version folder is only let go of when both versions are known: the
 /// running one, from its release file, and the next, from the partition.
 pub(crate) fn make_room(target: &Path, running: &str) {
+    for path in leftovers(target, running) {
+        let _ = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+    }
+}
+
+/// What `make_room` takes away from `target`, which may be read only.
+pub(crate) fn leftovers(target: &Path, running: &str) -> Vec<PathBuf> {
     let next = fs::read_to_string(target.join("version")).unwrap_or_default();
     let next = next.trim();
     let known = !running.is_empty() && !next.is_empty();
     let half_written = |entry: &fs::DirEntry| entry.file_name().to_string_lossy().ends_with(".new");
-    let remove = |path: &Path| {
-        let _ = if path.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        };
-    };
+    let mut out = Vec::new();
     for entry in fs::read_dir(target.join(DISK))
         .into_iter()
         .flatten()
@@ -455,23 +462,58 @@ pub(crate) fn make_room(target: &Path, running: &str) {
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         if half_written(&entry) || (known && name != running && name != next) {
-            remove(&entry.path());
+            out.push(entry.path());
             continue;
         }
         let graphics = entry.path().join("graphics");
         for each in fs::read_dir(graphics).into_iter().flatten().flatten() {
             if half_written(&each) {
-                remove(&each.path());
+                out.push(each.path());
             }
         }
     }
     for folder in [target.to_path_buf(), target.join("drivers")] {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if half_written(&entry) {
-                remove(&entry.path());
+                out.push(entry.path());
             }
         }
     }
+    out
+}
+
+/// At each start (saule-system runs it): what a write cut short left on
+/// the system partition, and the versions neither running nor next, taken
+/// away; and the downloaded graphics files of other versions. Before, they
+/// were only taken away as an update was written, by the installer of the
+/// system running: one from before that never did, and each update it
+/// failed to write left more behind it, until none could be (#120). The
+/// partition, mounted read only (`MOUNTED`), is made writable only where
+/// there is something to take away.
+pub fn tidy() -> io::Result<()> {
+    let running = running_version();
+    let mounted = Path::new(MOUNTED);
+    if running.is_empty() || !mounted.join("version").is_file() {
+        return Ok(());
+    }
+    let next = fs::read_to_string(mounted.join("version")).unwrap_or_default();
+    crate::graphics::tidy(Path::new(crate::graphics::STORE), &[&running, next.trim()]);
+    let gone = leftovers(mounted, &running);
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let Some(device) = system_device() else {
+        return Ok(());
+    };
+    let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
+    make_room(target.path(), &running);
+    // SAFETY: a plain system call.
+    unsafe { libc::sync() };
+    target.unmount()?;
+    for path in gone {
+        println!("removed {}", path.strip_prefix(mounted).unwrap_or(&path).display());
+    }
+    Ok(())
 }
 
 /// The installed system's partition.
@@ -817,6 +859,9 @@ mod tests {
         fs::write(target.join("drivers/nvidia.cpio.gz"), b"whole").unwrap();
 
         // Which version starts next unknown: only what was cut short goes.
+        // Listed first, as it is at a start, nothing taken away.
+        assert_eq!(leftovers(&target, "2026.12.15.2328").len(), 4);
+        assert!(target.join("initramfs.cpio.gz.new").exists());
         make_room(&target, "2026.12.15.2328");
         assert!(target.join("disk/2026.12.15.2306").is_dir());
         assert!(!target.join("disk/2026.12.17.0900.new").exists());
@@ -839,6 +884,7 @@ mod tests {
             .is_dir());
 
         // The running version unknown: no version's folder goes.
+        assert!(leftovers(&target, "").is_empty());
         make_room(&target, "");
         assert!(target.join("disk/2026.12.15.2328").is_dir());
         let _ = fs::remove_dir_all(&work);

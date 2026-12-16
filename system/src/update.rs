@@ -109,6 +109,7 @@ pub fn start(graphics: Graphics) -> Update {
     update.say();
     let looking = update.clone();
     std::thread::spawn(move || {
+        tidy();
         std::thread::sleep(FIRST_LOOK);
         loop {
             looking.check();
@@ -116,6 +117,24 @@ pub fn start(graphics: Graphics) -> Update {
         }
     });
     update
+}
+
+/// What is of no use on the system partition taken away, once at each
+/// start (`saule-install tidy`): what a write cut short left, versions
+/// neither running nor next. Said in the log, where anything was.
+fn tidy() {
+    match Command::new(TOOL).arg("tidy").stdin(Stdio::null()).output() {
+        Ok(output) => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                eprintln!("saule-system: system disk: {line}");
+            }
+            if !output.status.success() {
+                let why = String::from_utf8_lossy(&output.stderr);
+                eprintln!("saule-system: system disk not tidied: {}", why.trim());
+            }
+        }
+        Err(e) => eprintln!("saule-system: system disk not tidied: {e}"),
+    }
 }
 
 /// The version of the system running: the first line of its release
