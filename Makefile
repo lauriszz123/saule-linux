@@ -133,11 +133,15 @@ UPDATE_KEY ?= keys/update.key
 # itself is one file, USB_IMAGE.
 USB       := $(BUILD)/usb
 USB_IMAGE ?= $(BUILD)/saule-linux.img
-# Whether the stick carries the command-line tools (1.8 GB): STICK_TOOLS=0
-# leaves them out, and an installed system fetches them from Ubuntu's
-# archive at its first start (saule-system's tools.rs). Started from such
-# a stick, the system has only BusyBox's tools, and Web has no engine.
-STICK_TOOLS ?= 1
+# Whether the stick carries the command-line tools (1.8 GB). Without them
+# (the default) the stick is under 1 GB, as some Macs' firmware lists
+# only such a stick to start from (#135): it carries the web engine's
+# own package alone (packages/), which the installer leaves on the data
+# disk, and an installed system fetches the tools and the Ubuntu
+# libraries the engine needs from Ubuntu's archive at its first start
+# (saule-system's tools.rs). Started from the stick, the system has only
+# BusyBox's tools, and Web has no engine. STICK_TOOLS=1 puts them all on.
+STICK_TOOLS ?= 0
 # The kernel options the stick starts with and hands on to the system it
 # installs. `quiet` still shows the kernel's errors as the machine starts,
 # and some are only the firmware's (the HP Mini's tables declare a method
@@ -566,7 +570,9 @@ usb-image: kernel graphics installer $(GEN_CPIO)
 	done
 	@if [ "$(STICK_TOOLS)" != 0 ]; then \
 		$(MAKE) tools && cp -al $(TOOLS_TREE) $(USB)/root/tools; \
-	else echo "usb-image: no command-line tools (STICK_TOOLS=0)"; fi
+	else echo "usb-image: no command-line tools (STICK_TOOLS=0)"; \
+		test -f $(WEBKIT)/index || { echo "usb-image: no web engine package in $(WEBKIT) (scripts/build-wpe.sh)"; exit 1; }; \
+		mkdir -p $(USB)/root/packages && cp $(WEBKIT)/index $(WEBKIT)/*.deb $(USB)/root/packages/; fi
 	cp $(BZIMAGE) $(USB)/root/vmlinuz
 	scripts/mkgrub.sh $(USB)/root/grub $(USB)/efi.img
 	STAGE=$(USB)/stage GEN_INIT_CPIO=$(GEN_CPIO) scripts/mkoverlay.sh $(USB)/root/installer.cpio.gz \

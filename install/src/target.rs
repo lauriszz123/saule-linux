@@ -169,6 +169,7 @@ pub fn install(request: &Request) -> io::Result<()> {
     }
     if let Some(device) = tools_device {
         bring_tools(&device, medium)?;
+        bring_packages(&device, medium)?;
         bring_report_key(&device, medium)?;
     }
 
@@ -236,6 +237,41 @@ fn bring_tools(data_device: &Path, medium: &Path) -> io::Result<()> {
     };
     copy_tree(&from, &into, &mut progress)?;
     data.unmount()
+}
+
+/// The packages of the system's own a stick without the command-line
+/// tools carries (`packages/`, as `pkg fetch` lays a folder out: the web
+/// engine, `saule-webkit`), left where saule-system installs from at the
+/// first start (its `tools.rs`); the Ubuntu libraries they need come from
+/// Ubuntu's archive with the rest of the tools. A stick without them
+/// leaves nothing.
+fn bring_packages(data_device: &Path, medium: &Path) -> io::Result<()> {
+    let from = medium.join(PACKAGES);
+    if !from.join("index").is_file() {
+        return Ok(());
+    }
+    let data = Mounted::new(data_device, Path::new(TARGET_AT), false)?;
+    place_packages(&from, &data.path().join("system"))?;
+    data.unmount()
+}
+
+/// Where the stick keeps them, and where on the data disk's `system`
+/// they are left.
+const PACKAGES: &str = "packages";
+const INCOMING: &str = "var/cache/pkg/incoming";
+
+fn place_packages(from: &Path, system: &Path) -> io::Result<()> {
+    let into = system.join(INCOMING);
+    fs::create_dir_all(&into)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let wanted = name == "index" || name.to_string_lossy().ends_with(".deb");
+        if wanted && entry.file_type()?.is_file() {
+            fs::copy(entry.path(), into.join(&name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The key system reports are sent with (saule-system's `send.rs`), when
@@ -714,6 +750,22 @@ mod tests {
         assert_eq!(std::fs::read(base.join("report.key")).unwrap(), key);
         let mode = std::fs::metadata(base.join("report.key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_stick_s_own_packages_are_left_where_the_system_installs_from() {
+        let base = std::env::temp_dir().join(format!("saule-packages-{}", std::process::id()));
+        let (from, system) = (base.join("packages"), base.join("system"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("index"), "saule-webkit\t2.54\tlibc6\tsaule-webkit_2.54_amd64.deb\n").unwrap();
+        std::fs::write(from.join("saule-webkit_2.54_amd64.deb"), b"a package").unwrap();
+        std::fs::write(from.join("notes.txt"), b"not a package").unwrap();
+        super::place_packages(&from, &system).unwrap();
+        let incoming = system.join("var/cache/pkg/incoming");
+        assert!(incoming.join("index").is_file());
+        assert_eq!(std::fs::read(incoming.join("saule-webkit_2.54_amd64.deb")).unwrap(), b"a package");
+        assert!(!incoming.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
