@@ -11,7 +11,11 @@
 //!
 //! Only then: a machine with no Flathub app open runs no server and pays
 //! nothing for it. The server is ended a minute after the last Flathub
-//! app has closed ([`watch`]), and the next app opened starts it again.
+//! app has closed and the last program playing through it has gone
+//! ([`watch`]), and the next app opened starts it again. Programs that
+//! are not Flathub's find it too, once it runs (a game's SDL looks for
+//! PulseAudio first), and one still playing kept no sound when the
+//! server was ended under it.
 //! It does not end itself when idle (`--exit-idle-time`): an app that
 //! has played nothing yet (Epic Games' launcher before a video) is not
 //! one of its clients, and a server that left a minute after the app
@@ -100,19 +104,21 @@ pub fn ready() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::spawn(move || watch(child));
+    std::thread::spawn(move || watch(child, socket));
 }
 
-/// Ends the server once no Flathub app has been open for [`IDLE`], and
-/// waits for it, so it is not left a zombie.
-fn watch(mut child: std::process::Child) {
+/// Ends the server once no Flathub app has been open, and no program
+/// connected to it at `socket`, for [`IDLE`]; and waits for it, so it is
+/// not left a zombie.
+fn watch(mut child: std::process::Child, socket: PathBuf) {
     let mut none_since: Option<Instant> = None;
     loop {
         std::thread::sleep(LOOK);
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
-        if any_flatpak_open(Path::new("/proc")) {
+        let unix = std::fs::read_to_string("/proc/net/unix").unwrap_or_default();
+        if any_flatpak_open(Path::new("/proc")) || connected(&unix, &socket) > 0 {
             none_since = None;
         } else if none_since.get_or_insert_with(Instant::now).elapsed() >= IDLE {
             let _ = child.kill();
@@ -120,6 +126,21 @@ fn watch(mut child: std::process::Child) {
             return;
         }
     }
+}
+
+/// How many programs are connected to the server at `socket`, from the
+/// kernel's list of Unix sockets (`/proc/net/unix`, as `unix`): each
+/// connection the server took is listed under its socket's path,
+/// connected (state 03); the socket it listens on is not.
+fn connected(unix: &str, socket: &Path) -> usize {
+    let path = socket.to_string_lossy();
+    unix.lines()
+        .skip(1)
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.len() >= 8 && fields[5] == "03" && fields[7] == path
+        })
+        .count()
 }
 
 /// Whether a process runs in a Flathub app's sandbox: one whose root
@@ -178,5 +199,23 @@ mod tests {
         std::fs::write(proc.join("503/root/.flatpak-info"), "[Application]\nname=com.epicgames.launcher\n").unwrap();
         assert!(any_flatpak_open(&proc));
         let _ = std::fs::remove_dir_all(&proc);
+    }
+
+    #[test]
+    fn the_server_stays_while_a_program_plays_through_it() {
+        let dir = std::env::temp_dir().join(format!("saule-pulse-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let socket = dir.join("native");
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let unix = || std::fs::read_to_string("/proc/net/unix").unwrap();
+        assert_eq!(connected(&unix(), &socket), 0, "listening is no program");
+        let game = UnixStream::connect(&socket).unwrap();
+        let (taken, _) = listener.accept().unwrap();
+        assert_eq!(connected(&unix(), &socket), 1);
+        drop(game);
+        drop(taken);
+        assert_eq!(connected(&unix(), &socket), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
