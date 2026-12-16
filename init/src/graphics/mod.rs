@@ -65,6 +65,10 @@ use plan::{Choice, Driver};
 pub const STATE: &str = "/run/saule/graphics";
 /// The driver chosen for NVIDIA's chips: `automatic`, `nvidia`, `open`.
 pub const CHOICE: &str = "/data/system/graphics";
+/// NVIDIA's driver being started: its graphics files' name, there while
+/// it starts. Found at the next start, it says the machine stopped as the
+/// driver started, and the open driver is chosen in its place.
+const TRYING: &str = "/data/system/graphics-trying";
 const FIRMWARE: &str = "/lib/firmware";
 const BUS: &str = "/sys/bus/pci/devices";
 const RELEASE: &str = "/etc/saule-release";
@@ -79,8 +83,19 @@ const SCREEN_COMES: Duration = Duration::from_secs(15);
 pub fn start() {
     let tree = tree();
     let chips = plan::chips(Path::new(BUS));
-    let choice = Choice::parse(&fs::read_to_string(CHOICE).unwrap_or_default());
+    let mut choice = Choice::parse(&fs::read_to_string(CHOICE).unwrap_or_default());
+    let stopped = take_stopped(Path::new(TRYING));
+    if let Some(name) = &stopped {
+        log::warn(&format!(
+            "graphics: the last start stopped as NVIDIA's driver ({name}) started: the open driver is chosen"
+        ));
+        let _ = fs::write(CHOICE, "open\n");
+        choice = Choice::Open;
+    }
     let mut state = format!("choice {}\n", choice.word());
+    if let Some(name) = &stopped {
+        state.push_str(&format!("stopped {name}\n"));
+    }
     if !chips
         .iter()
         .any(|chip| matches!(chip.vendor, plan::AMD | plan::NVIDIA))
@@ -144,7 +159,20 @@ pub fn start() {
             }
             Driver::Nvidia { graphics: name } => {
                 let off = laptop && listed.as_ref().is_some_and(|l| l.runtime_pm);
-                nvidia::start(&folder(name), &modules, &mut done, off, &saved)
+                // Awake, and its port too, when the driver looks at it: a
+                // chip in D3cold fails NVIDIA's probe on kernels from 6.15.
+                wake::keep_port_powered(Path::new(BUS), &chip.address);
+                let _ = fs::write(Path::new(BUS).join(&chip.address).join("power/control"), "on");
+                let marked = storage::mounted() && mark(Path::new(TRYING), name);
+                let result = nvidia::start(&folder(name), &modules, &mut done, off, &saved);
+                if marked {
+                    let _ = fs::remove_file(TRYING);
+                }
+                if result.as_ref().is_err_and(|error| error.ends_with(load::CRASHED)) {
+                    let _ = fs::write(CHOICE, "open\n");
+                    state.push_str(&format!("stopped {name}\n"));
+                }
+                result
             }
         };
         let driver = match (&planned.driver, &result) {
@@ -256,6 +284,29 @@ pub(crate) fn release() -> String {
         .to_string()
 }
 
+/// `name` written to `file` and to the disk under it, before a driver
+/// that may stop the machine is started.
+fn mark(file: &Path, name: &str) -> bool {
+    let written = fs::File::create(file).and_then(|mut out| {
+        use std::io::Write;
+        out.write_all(name.as_bytes())?;
+        out.sync_all()
+    });
+    if let Some(folder) = file.parent() {
+        let _ = fs::File::open(folder).and_then(|folder| folder.sync_all());
+    }
+    written.is_ok()
+}
+
+/// The graphics files' name `mark` left in `file` when the machine
+/// stopped before it was taken away, taken away now.
+fn take_stopped(file: &Path) -> Option<String> {
+    let name = fs::read_to_string(file).ok()?;
+    let _ = fs::remove_file(file);
+    let name = name.trim();
+    Some(if name.is_empty() { "nvidia" } else { name }.to_string())
+}
+
 /// Each folder in `firmware` linked into /lib/firmware, where the kernel
 /// looks: the files stay on the disk.
 pub(crate) fn link_firmware(firmware: &Path) {
@@ -322,6 +373,20 @@ fn wait_for_screen(address: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A start that stopped while NVIDIA's driver started is found at the
+    /// next, once.
+    #[test]
+    fn a_start_stopped_by_the_driver_is_found_once() {
+        let work = std::env::temp_dir().join(format!("graphics-trying-{}", std::process::id()));
+        let _ = fs::create_dir_all(&work);
+        let file = work.join("graphics-trying");
+        assert_eq!(super::take_stopped(&file), None);
+        assert!(super::mark(&file, "nvidia-580"));
+        assert_eq!(super::take_stopped(&file).as_deref(), Some("nvidia-580"));
+        assert_eq!(super::take_stopped(&file), None);
+        let _ = fs::remove_dir_all(&work);
+    }
+
     use super::load::Modules;
     use super::plan::{self, Chip, Choice, Driver};
     use std::fs;

@@ -118,6 +118,45 @@ pub fn insert(path: &Path, params: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Load the module at `path` in a copy of init (`/init module PATH
+/// PARAMS`, [`answer`]), not in init itself. A driver whose start fails
+/// may take down the process that loaded it: NVIDIA's 580 on a laptop's
+/// GeForce 960M did, in the kernel's clean-up after its probe failed, and
+/// a process that dies so as the first one stops the machine.
+pub fn insert_apart(path: &Path, params: &str) -> Result<(), String> {
+    let path_text = path.to_str().ok_or("a module path that is not text")?;
+    let status = crate::children::status(
+        std::process::Command::new("/init")
+            .args(["module", path_text, params])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|error| error.to_string())?;
+    said_by(status.code())
+}
+
+/// What a copy of init that loaded a module said by how it ended: its
+/// exit code the error number, or no code when it was killed.
+fn said_by(code: Option<i32>) -> Result<(), String> {
+    match code {
+        Some(0) => Ok(()),
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno).to_string()),
+        None => Err(CRASHED.to_string()),
+    }
+}
+
+/// How a load that took its process down is said.
+pub const CRASHED: &str = "the driver crashed as it started";
+
+/// The copy's side of [`insert_apart`]: the module loaded, and the error
+/// number it ended with as its exit code.
+pub fn answer(path: &Path, params: &str) -> ! {
+    let code = match insert(path, params) {
+        Ok(()) => 0,
+        Err(error) => error.raw_os_error().unwrap_or(libc::EIO).clamp(1, 255),
+    };
+    std::process::exit(code)
+}
+
 /// A module's name from its file: `kernel/…/drm_ttm_helper.ko.zst` is
 /// `drm_ttm_helper`. The kernel says `-` in a name as `_`.
 pub fn module_name(file: &str) -> String {
@@ -178,6 +217,14 @@ pub fn matches(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// How a copy of init that loaded a module ended is what is said.
+    #[test]
+    fn a_driver_that_crashed_its_loader_is_said_so() {
+        assert_eq!(super::said_by(Some(0)), Ok(()));
+        assert!(super::said_by(Some(libc::ENODEV)).unwrap_err().contains("No such device"));
+        assert_eq!(super::said_by(None), Err(super::CRASHED.to_string()));
+    }
+
     use super::*;
 
     const ALIAS: &str = "\

@@ -86,9 +86,10 @@ struct Status {
 pub struct Graphics(Arc<Mutex<Status>>, Arc<Mutex<()>>);
 
 pub fn start() -> Graphics {
+    let init_said = fs::read_to_string(STATE).unwrap_or_default();
     let graphics = Graphics(
         Arc::new(Mutex::new(Status {
-            state: "idle".to_string(),
+            state: first_state(&init_said).to_string(),
         })),
         Arc::new(Mutex::new(())),
     );
@@ -104,6 +105,16 @@ pub fn start() -> Graphics {
         });
     }
     graphics
+}
+
+/// `stopped` when the last start stopped as NVIDIA's driver started, and
+/// init chose the open driver in its place (`init/src/graphics/mod.rs`).
+fn first_state(init_said: &str) -> &'static str {
+    if init_said.lines().any(|line| line.starts_with("stopped ")) {
+        "stopped"
+    } else {
+        "idle"
+    }
 }
 
 fn choice() -> String {
@@ -270,6 +281,12 @@ fn said_by(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_stopped_by_the_driver_is_said() {
+        assert_eq!(first_state("choice open\nstopped nvidia-580\nchip 0000:02:00.0 10de:139b none"), "stopped");
+        assert_eq!(first_state("choice nvidia\nchip 0000:02:00.0 10de:139b nvidia"), "idle");
+    }
 
     #[test]
     fn how_far_and_why_are_said() {

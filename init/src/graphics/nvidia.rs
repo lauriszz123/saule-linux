@@ -37,7 +37,7 @@ pub fn start(
             Some(("kernel", name)) => modules.load(name, "", done)?,
             Some(("own", name)) => {
                 let params = params(name, off, saved);
-                load::insert(
+                load::insert_apart(
                     &folder.join("modules").join(format!("{name}.ko.zst")),
                     &params,
                 )

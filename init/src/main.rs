@@ -74,6 +74,9 @@ fn main() {
         if mode == "zone" {
             zone::answer(name, at);
         }
+        if mode == "module" {
+            graphics::load::answer(std::path::Path::new(name), at);
+        }
     }
 
     if std::process::id() != 1 {
