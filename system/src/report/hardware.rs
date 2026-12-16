@@ -144,9 +144,31 @@ pub(super) fn graphics_chips(root: &Path, ids: &str) -> String {
         let driver = link_name(&path.join("driver"));
         let driver = if driver.is_empty() { "(no driver)".to_string() } else { driver };
         let power = value("power/runtime_status");
-        let _ = writeln!(text, "{address} {vendor}:{device} {name} | {driver} | power {power}");
+        let _ = writeln!(
+            text,
+            "{address} {vendor}:{device} {name} | {driver} | power {power} | {}",
+            interrupt(&path)
+        );
     }
     text
+}
+
+/// How a PCI device at `path` is interrupted, for a driver that wants a
+/// line (NVIDIA's: "Can't find an IRQ for your NVIDIA card"): the IRQ the
+/// kernel gave it, its pin (`config` byte 0x3D, A to D, `none`), and how
+/// much of its configuration space can be read: 4096 bytes with PCIe's
+/// extended space (MMCONFIG), 256 without.
+fn interrupt(path: &Path) -> String {
+    let irq = first_line(&path.join("irq").to_string_lossy());
+    let config = fs::read(path.join("config")).unwrap_or_default();
+    let pin = match config.get(0x3D) {
+        Some(0) => "none".to_string(),
+        Some(n @ 1..=4) => ((b'A' + n - 1) as char).to_string(),
+        Some(n) => format!("{n}"),
+        None => "?".to_string(),
+    };
+    let space = fs::metadata(path.join("config")).map(|m| m.len()).unwrap_or(0);
+    format!("irq {irq} pin {pin} config {space}")
 }
 
 /// A device's name in pci.ids: under its vendor's line, a tab in.
@@ -347,6 +369,18 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_chips_interrupt_is_said() {
+        let at = folder("interrupt");
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join("irq"), "0\n").unwrap();
+        let mut config = vec![0u8; 256];
+        config[0x3D] = 1;
+        fs::write(at.join("config"), &config).unwrap();
+        assert_eq!(interrupt(&at), "irq 0 pin A config 256");
+        fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]
