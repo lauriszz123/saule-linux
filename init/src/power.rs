@@ -53,6 +53,10 @@ pub fn requested() -> Option<Request> {
     }
 }
 
+/// How long a power-off after a driver crashed is given before the machine
+/// is restarted instead.
+const STUCK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Stop every process, flush the disks, and turn the machine off or restart
 /// it. Never returns.
 pub fn shutdown(request: Request) -> ! {
@@ -75,6 +79,27 @@ pub fn shutdown(request: Request) -> ! {
     crate::swap::stop();
     crate::storage::unmount();
     crate::disk::detach();
+
+    // A driver that crashed as it started left the kernel's lock on its
+    // chip held, and the kernel's shutdown of each device would wait for
+    // it for ever (an Inspiron's GeForce under NVIDIA's driver, #123): the
+    // disks flushed and let go of above, the machine is restarted at once,
+    // as SysRq's `b` does, with no device shut down. A power-off is tried
+    // as ever, and restarts the same way if it has not happened after
+    // `STUCK`.
+    if crate::graphics::CRASHED.load(std::sync::atomic::Ordering::SeqCst) {
+        // SAFETY: a plain system call.
+        unsafe { libc::sync() };
+        if matches!(request, Request::PowerOff) {
+            std::thread::spawn(|| {
+                // SAFETY: as above.
+                unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF) };
+            });
+            std::thread::sleep(STUCK);
+            crate::log::warn("power-off stuck after a driver crashed: restarting");
+        }
+        let _ = std::fs::write("/proc/sysrq-trigger", "b");
+    }
 
     // SAFETY: as above.
     unsafe {

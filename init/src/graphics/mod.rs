@@ -69,6 +69,12 @@ pub const CHOICE: &str = "/data/system/graphics";
 /// it starts. Found at the next start, it says the machine stopped as the
 /// driver started, and the open driver is chosen in its place.
 const TRYING: &str = "/data/system/graphics-trying";
+
+/// Whether a driver crashed as it started, this start. The process that
+/// loaded it died holding the kernel's lock on the chip, and the kernel's
+/// shutdown of each device waits for that lock for ever: a restart or
+/// power-off after such a crash skips it (`power.rs`).
+pub static CRASHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const FIRMWARE: &str = "/lib/firmware";
 const BUS: &str = "/sys/bus/pci/devices";
 const RELEASE: &str = "/etc/saule-release";
@@ -169,6 +175,7 @@ pub fn start() {
                     let _ = fs::remove_file(TRYING);
                 }
                 if result.as_ref().is_err_and(|error| error.ends_with(load::CRASHED)) {
+                    CRASHED.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = fs::write(CHOICE, "open\n");
                     state.push_str(&format!("stopped {name}\n"));
                 }
