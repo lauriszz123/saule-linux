@@ -66,6 +66,13 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
+use smithay::delegate_kde_decoration;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
+    Mode as KdeSurfaceMode, OrgKdeKwinServerDecoration,
+};
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
+use smithay::reexports::wayland_server::WEnum;
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
@@ -134,6 +141,9 @@ pub struct Window {
     /// that drew its first frame at a size of its own and let the one it
     /// was told go by (RetroArch) is told once more (`configure_due`).
     wanted: Option<((i32, i32), std::time::Instant)>,
+    /// Whether the window manager was told the app draws the window's
+    /// whole frame (`draws_own_frame`), as last told.
+    own_frame: Option<bool>,
 }
 
 impl Window {
@@ -160,8 +170,43 @@ impl Window {
             title: String::new(),
             waiting: None,
             wanted: None,
+            own_frame: None,
         }
     }
+}
+
+/// What an app said of its window's frame (`xdg-decoration`, or KDE's
+/// protocol, on its surface): `true` when it draws its own.
+#[derive(Default)]
+struct FrameSaid(std::sync::Mutex<Option<bool>>);
+
+fn frame_said(surface: &WlSurface, own: bool) {
+    with_states(surface, |states| {
+        states.data_map.insert_if_missing_threadsafe(FrameSaid::default);
+        if let Some(said) = states.data_map.get::<FrameSaid>() {
+            *said.0.lock().unwrap() = Some(own);
+        }
+    });
+}
+
+/// Whether an app draws its window's whole frame, its own buttons among
+/// it, so the window manager draws none: a Wayland app that asked to
+/// (`said` true), or said nothing of it, speaking neither protocol (GTK
+/// with a header bar, GNOME's apps); an X11 app that asked for no frame
+/// (`_MOTIF_WM_HINTS`, an Electron app's own). Any other has the window
+/// manager's title bar.
+pub(crate) fn draws_own_frame(x11: bool, said: Option<bool>, x11_frameless: bool) -> bool {
+    if x11 {
+        return x11_frameless;
+    }
+    said.unwrap_or(true)
+}
+
+/// What an app asks of its window with its own buttons (`State::asked`).
+pub(crate) enum Asked {
+    Minimise,
+    Zoom,
+    Move,
 }
 
 /// What a window is to its app.
@@ -225,6 +270,10 @@ pub struct State {
     pub outputs: OutputManagerState,
     #[allow(dead_code)]
     pub decorations: XdgDecorationState,
+    /// KDE's older protocol for the same, which GTK speaks: a GTK app
+    /// with a plain title bar leaves it to the window manager, one with
+    /// its own (a header bar) says so.
+    pub kde_decorations: KdeDecorationState,
     /// Held while the bridge runs: no handler of ours reads it.
     #[allow(dead_code)]
     pub viewporter: ViewporterState,
@@ -293,6 +342,7 @@ impl State {
         let data_device = DataDeviceState::new::<State>(dh);
         let outputs = OutputManagerState::new_with_xdg_output::<State>(dh);
         let decorations = XdgDecorationState::new::<State>(dh);
+        let kde_decorations = KdeDecorationState::new::<State>(dh, KdeMode::Server);
         // Surfaces cropped and scaled (`compose.rs`): what a video player
         // (mpv) will not open a window without.
         let viewporter = ViewporterState::new::<State>(dh);
@@ -333,6 +383,7 @@ impl State {
             data_device,
             outputs,
             decorations,
+            kde_decorations,
             viewporter,
             dmabuf,
             dmabuf_global,
@@ -451,6 +502,35 @@ impl State {
         }
         let key = self.windows[at].key;
         self.display.set_fullscreen(key, on);
+    }
+
+    /// An X11 app asked for a frame, or for none: looked at again as its
+    /// window is next drawn.
+    pub(crate) fn x11_reframed(&mut self, surface: &WlSurface) {
+        self.frame_changed(surface);
+    }
+
+    /// An app changed its mind about its frame: looked at again as its
+    /// window is next drawn.
+    fn frame_changed(&mut self, surface: &WlSurface) {
+        if let Some(at) = self.window_of(surface) {
+            self.windows[at].dirty = true;
+        }
+    }
+
+    /// The app's own buttons and title bar, where it draws its frame: its
+    /// minimise, its maximise (the window manager's zoom, either way) and a
+    /// drag on its title bar, passed to the window manager.
+    pub(crate) fn asked(&mut self, shell: &Shell, what: Asked) {
+        let Some(at) = self.windows.iter().position(|w| &w.toplevel == shell) else {
+            return;
+        };
+        let key = self.windows[at].key;
+        match what {
+            Asked::Minimise => self.display.minimise(key),
+            Asked::Zoom => self.display.zoom(key),
+            Asked::Move => self.display.start_move(key),
+        }
     }
 
     fn window_of(&self, surface: &WlSurface) -> Option<usize> {
@@ -1013,6 +1093,21 @@ impl State {
                 continue;
             }
             let (w, h) = (g.size.w as usize, g.size.h as usize);
+            // Its frame, the app's or the window manager's, as it is shown.
+            let own = match &self.windows[at].toplevel {
+                Shell::Xdg(_) => {
+                    let said = with_states(&root, |states| {
+                        states.data_map.get::<FrameSaid>().and_then(|said| *said.0.lock().unwrap())
+                    });
+                    draws_own_frame(false, said, false)
+                }
+                Shell::X11(window) => draws_own_frame(true, None, window.is_decorated()),
+            };
+            if self.windows[at].own_frame != Some(own) {
+                self.windows[at].own_frame = Some(own);
+                let key = self.windows[at].key;
+                self.display.set_own_frame(key, own);
+            }
             let mut drawn = compose::placed(&root, (-g.loc.x, -g.loc.y).into());
             // The popups, each from where its parent's window is.
             let mut placed: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)> = Vec::new();
@@ -1426,6 +1521,24 @@ impl XdgShellHandler for State {
         self.fullscreen(Shell::Xdg(surface), false);
     }
 
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        self.asked(&Shell::Xdg(surface), Asked::Minimise);
+    }
+
+    // Never told it is maximised, an app asks the same each time: the
+    // window manager's zoom, in and out.
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.asked(&Shell::Xdg(surface), Asked::Zoom);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.asked(&Shell::Xdg(surface), Asked::Zoom);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
+        self.asked(&Shell::Xdg(surface), Asked::Move);
+    }
+
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         if let Some(at) = self.windows.iter().position(|w| w.toplevel == Shell::Xdg(surface.clone())) {
             let window = self.windows.remove(at);
@@ -1583,12 +1696,20 @@ impl ServerDndGrabHandler for State {}
 impl OutputHandler for State {}
 
 impl XdgDecorationHandler for State {
+    // The window manager's frame, unless the app asks to draw its own
+    // (an Electron app with a frame of its own): then the app's alone,
+    // never both.
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+        frame_said(toplevel.wl_surface(), false);
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        let own = mode == DecorationMode::ClientSide;
+        let mode = if own { DecorationMode::ClientSide } else { DecorationMode::ServerSide };
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
+        frame_said(toplevel.wl_surface(), own);
+        self.frame_changed(toplevel.wl_surface());
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
@@ -1596,9 +1717,24 @@ impl XdgDecorationHandler for State {
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+        frame_said(toplevel.wl_surface(), false);
+        self.frame_changed(toplevel.wl_surface());
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+    }
+}
+
+impl KdeDecorationHandler for State {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decorations
+    }
+
+    fn request_mode(&mut self, surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, mode: WEnum<KdeSurfaceMode>) {
+        let own = matches!(mode, WEnum::Value(KdeSurfaceMode::Client));
+        decoration.mode(if own { KdeSurfaceMode::Client } else { KdeSurfaceMode::Server });
+        frame_said(surface, own);
+        self.frame_changed(surface);
     }
 }
 
@@ -1612,6 +1748,7 @@ delegate_seat!(State);
 delegate_data_device!(State);
 delegate_output!(State);
 delegate_xdg_decoration!(State);
+delegate_kde_decoration!(State);
 delegate_viewporter!(State);
 delegate_dmabuf!(State);
 delegate_pointer_gestures!(State);

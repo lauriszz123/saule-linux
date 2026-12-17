@@ -407,6 +407,29 @@ impl Display {
         self.tell(key, "setFullscreen", vec![Wire::Bool(on)]);
     }
 
+    /// Say whether window `key`'s app draws its whole frame, its own
+    /// buttons among it: the window manager then draws none of its own.
+    pub fn set_own_frame(&mut self, key: u64, on: bool) {
+        self.tell(key, "setOwnFrame", vec![Wire::Bool(on)]);
+    }
+
+    /// Window `key`'s own minimise button was pressed.
+    pub fn minimise(&mut self, key: u64) {
+        self.tell(key, "minimise", Vec::new());
+    }
+
+    /// Window `key`'s own maximise button was pressed (or its title bar
+    /// double-clicked): zoomed, or back.
+    pub fn zoom(&mut self, key: u64) {
+        self.tell(key, "zoom", Vec::new());
+    }
+
+    /// Window `key`'s own title bar was pressed to drag: moved with the
+    /// pointer until the button is let go.
+    pub fn start_move(&mut self, key: u64) {
+        self.tell(key, "startMove", Vec::new());
+    }
+
     pub fn set_cursor(&mut self, key: u64, name: &str) {
         self.tell(key, "setCursor", vec![Wire::Str(name.to_string())]);
     }

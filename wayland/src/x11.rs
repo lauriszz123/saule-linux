@@ -31,7 +31,7 @@ use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState}
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
-use crate::state::State;
+use crate::state::{Asked, Shell, State};
 
 /// The X display apps are told (`DISPLAY`), once Xwayland is started.
 static DISPLAY: OnceLock<String> = OnceLock::new();
@@ -227,6 +227,12 @@ impl XwmHandler for State {
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
             self.x11_named(&window);
         }
+        // Its frame asked for, or no longer (`draws_own_frame`).
+        if property == WmWindowProperty::MotifHints {
+            if let Some(surface) = window.wl_surface() {
+                self.x11_reframed(&surface);
+            }
+        }
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -237,10 +243,27 @@ impl XwmHandler for State {
         self.x11_fullscreen(window, false);
     }
 
-    // Windows are placed and sized by the window manager alone.
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.asked(&Shell::X11(window), Asked::Minimise);
+    }
+
+    // Never told it is maximised, an app asks the same each time: the
+    // window manager's zoom, in and out.
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.asked(&Shell::X11(window), Asked::Zoom);
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.asked(&Shell::X11(window), Asked::Zoom);
+    }
+
+    // Windows are sized by the window manager alone; one is moved when
+    // its app's own title bar is dragged (one drawing its frame).
     fn resize_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32, _edge: ResizeEdge) {}
 
-    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        self.asked(&Shell::X11(window), Asked::Move);
+    }
 }
 
 impl XWaylandShellHandler for State {
@@ -279,6 +302,20 @@ mod tests {
         // There already: left as it is.
         sockets_folder(&at).unwrap();
         let _ = std::fs::remove_dir_all(at.parent().unwrap());
+    }
+
+    #[test]
+    fn a_window_has_one_frame_the_window_manager_s_where_the_app_lets_it() {
+        use crate::state::draws_own_frame;
+        // Wayland: one that asks for the window manager's, or takes it
+        // when told, has it; one that asks to draw its own (an Electron
+        // app's), or speaks of neither (GTK with a header bar), draws it.
+        assert!(!draws_own_frame(false, Some(false), false));
+        assert!(draws_own_frame(false, Some(true), false));
+        assert!(draws_own_frame(false, None, false));
+        // X11: the window manager's, unless the app asked for none.
+        assert!(!draws_own_frame(true, None, false));
+        assert!(draws_own_frame(true, None, true));
     }
 
     #[test]
