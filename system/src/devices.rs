@@ -286,9 +286,11 @@ fn controllers(inputs: &Path) -> Vec<Device> {
         let Ok(input) = fs::canonicalize(path.join("device")) else {
             continue;
         };
-        // One drawn on the touchscreen: nobody connected it.
+        // One drawn on the touchscreen: nobody connected it. And a pointer
+        // that gives places (a VM's tablet, a KVM switch's), which the
+        // kernel makes a joystick of too.
         let name = line(&input.join("name"));
-        if name == TOUCH_CONTROLLER {
+        if name == TOUCH_CONTROLLER || !has_buttons(&line(&input.join("capabilities/key"))) {
             continue;
         }
         found.push(Device {
@@ -301,6 +303,21 @@ fn controllers(inputs: &Path) -> Vec<Device> {
         });
     }
     found
+}
+
+/// Whether an input device's buttons (`capabilities/key`: hex words, the
+/// highest first) are a controller's: a joystick's or a gamepad's, with no
+/// mouse button or touch.
+fn has_buttons(keys: &str) -> bool {
+    let words: Vec<u64> = keys.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect();
+    let has = |bit: usize| {
+        let at = bit / 64;
+        at < words.len() && (words[words.len() - 1 - at] >> (bit % 64)) & 1 == 1
+    };
+    const BTN_LEFT: usize = 0x110;
+    const BTN_TOUCH: usize = 0x14a;
+    // From a joystick's first button to just before a pen's.
+    (0x120..0x140).any(has) && !has(BTN_LEFT) && !has(BTN_TOUCH)
 }
 
 /// The Bluetooth devices connected, as `bluetooth.rs` says them.
@@ -482,9 +499,14 @@ mod tests {
         }
     }
 
+    /// The buttons an input device has, as the kernel lists them.
+    fn buttons(input: &Path, keys: &str) {
+        put(&input.join("capabilities"), &[("key", keys)]);
+    }
+
     /// A machine with its own battery, a DualSense over Bluetooth (a
-    /// battery, a joystick, a touchpad), an Xbox pad on a cable and
-    /// Bluetooth earbuds.
+    /// battery, a joystick, a touchpad), an Xbox pad on a cable, Bluetooth
+    /// earbuds, and a VM's pointer (a USB tablet: a joystick to the kernel).
     fn machine(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("saule-devices-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -493,6 +515,7 @@ mod tests {
 
         let pad = sys.join("0005:054C:0CE6.0005");
         put(&pad.join("input/input20"), &[("name", "DualSense Wireless Controller"), ("uniq", "50:ee:32:03:d9:07")]);
+        buttons(&pad.join("input/input20"), "7fdb000000000000 0 0 0 0");
         fs::create_dir_all(pad.join("input/input20/js0")).unwrap();
         fs::create_dir_all(pad.join("input/input20/event20")).unwrap();
         put(&pad.join("input/input21"), &[("name", "DualSense Wireless Controller Touchpad")]);
@@ -505,8 +528,15 @@ mod tests {
 
         let xbox = sys.join("usb1/1-2/1-2:1.0");
         put(&xbox.join("input/input30"), &[("name", "Microsoft X-Box 360 pad"), ("uniq", "")]);
+        buttons(&xbox.join("input/input30"), "7cdb000000000000 0 0 0 0");
         fs::create_dir_all(inputs.join("js1")).unwrap();
         symlink(xbox.join("input/input30"), inputs.join("js1/device")).unwrap();
+
+        let tablet = sys.join("usb2/2-1/2-1:1.0");
+        put(&tablet.join("input/input40"), &[("name", "QEMU QEMU USB Tablet"), ("uniq", "")]);
+        buttons(&tablet.join("input/input40"), "70000 0 0 0 0");
+        fs::create_dir_all(inputs.join("js2")).unwrap();
+        symlink(tablet.join("input/input40"), inputs.join("js2/device")).unwrap();
         (root, supplies, inputs)
     }
 

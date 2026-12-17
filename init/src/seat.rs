@@ -139,8 +139,10 @@ fn fix(relative: &str) {
     }
     // A game controller is the games' to read; a keyboard, a mouse or a
     // screen only the display server's, so no app reads what is typed.
+    // A pointer that gives places (a VM's tablet) has a joystick too.
     let group = match relative.strip_prefix("input/") {
         Some(event) if event.starts_with("event") && is_controller(event) => "gamepad",
+        Some(js) if js.starts_with("js") && !is_controller(js) => "input",
         _ => rule.group,
     };
     let Some(gid) = group_id(group) else {
@@ -381,8 +383,8 @@ mod tests {
     }
 
     /// As the kernel lists them for a DualShock 4 on hid-playstation, its
-    /// motion sensors, an Xbox controller on xpad, a mouse, a keyboard and
-    /// a touchpad.
+    /// motion sensors, an Xbox controller on xpad, a mouse, a keyboard, a
+    /// touchpad and a VM's pointer.
     #[test]
     fn game_controllers_are_told_apart() {
         let dualshock = "3fff000000000000 0 0 0 0";
@@ -397,6 +399,8 @@ mod tests {
         assert!(!controller(mouse, "0"));
         assert!(!controller(keyboard, "0"));
         assert!(!controller(touchpad, "5"));
+        // A VM's USB tablet: a joystick to the kernel, a pointer to us.
+        assert!(!controller("70000 0 0 0 0", "0"));
         assert!(!controller("", ""));
     }
 
