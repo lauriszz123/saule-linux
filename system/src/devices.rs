@@ -355,16 +355,22 @@ fn from_icon(icon: &str) -> &'static str {
 }
 
 /// What the HID device at `node` is, by the inputs the kernel made of it:
-/// a joystick is a controller, else a pointer a mouse, else a keyboard.
+/// a joystick with a controller's buttons is a controller (a pointer that
+/// gives places has a joystick too), else a pointer a mouse, else a
+/// keyboard.
 fn kind_of(node: &Path) -> String {
     let mut handlers = Vec::new();
+    let mut controls = false;
     for (_, input) in folders(&node.join("input")) {
         for (handler, _) in folders(&input) {
+            if handler.starts_with("js") && has_buttons(&line(&input.join("capabilities/key"))) {
+                controls = true;
+            }
             handlers.push(handler);
         }
     }
     let has = |prefix: &str| handlers.iter().any(|h| h.starts_with(prefix));
-    if has("js") {
+    if controls {
         "controller"
     } else if has("mouse") {
         "mouse"
@@ -627,6 +633,14 @@ mod tests {
         hid(&touch.join("1-8:1.0/0003:04F3:2494.0008"), "ELAN Touchscreen", "event9");
         usb_device(&usb, &sys, "1-9", &[("product", "Apple Internal Keyboard / Trackpad"), ("removable", "unknown")], &[("1-9:1.0", "03", "01", "01")]);
         usb_device(&usb, &sys, "1-10", &[("product", "Webcam"), ("removable", "fixed")], &[("1-10:1.0", "03", "01", "02")]);
+        // A pointer that gives places, as a VM's: a joystick to the
+        // kernel, with a mouse's buttons.
+        let tablet = usb_device(&usb, &sys, "1-11", &[("product", "QEMU USB Tablet"), ("removable", "unknown")], &[("1-11:1.0", "03", "00", "00")]);
+        let pointer = tablet.join("1-11:1.0/0003:0627:0001.0009");
+        hid(&pointer, "QEMU QEMU USB Tablet", "mouse3");
+        let input = pointer.join("input/input0");
+        fs::create_dir_all(input.join("js0")).unwrap();
+        buttons(&input, "1f0000 0 0 0 0");
         fs::create_dir_all(usb.join("usb1")).unwrap();
         fs::create_dir_all(usb.join("1-1:1.0")).unwrap();
 
@@ -636,6 +650,7 @@ mod tests {
             said,
             vec![
                 ("mouse", 55, "MX Master 3"),
+                ("mouse", -1, "QEMU USB Tablet"),
                 ("keyboard", -1, "USB Keyboard"),
                 ("headphones", -1, "Jabra Evolve2 Headset"),
                 ("phone", -1, "Pixel 7"),
