@@ -90,6 +90,7 @@ mod tools;
 mod send;
 mod update;
 mod microphone;
+mod motion;
 mod watch;
 mod wifi;
 
@@ -130,6 +131,7 @@ fn main() {
     power::watch_lid();
     power::watch_supply();
     form::watch();
+    motion::watch();
     watch::start();
     devices::start();
 
