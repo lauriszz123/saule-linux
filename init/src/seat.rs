@@ -222,12 +222,33 @@ fn watch() {
 
         if let Some(devname) = added_device(&buffer[..read as usize]) {
             fix(&devname);
+            if let Some(event) = devname.strip_prefix("input/") {
+                for hidraw in own_hidraws(Path::new("/sys"), event) {
+                    fix(&hidraw);
+                }
+            }
             // A disk plugged in (a stick): its request order.
             if is_disk(&devname) {
                 crate::standing::disk_order(Path::new("/sys/block"));
             }
         }
     }
+}
+
+/// The hidraw nodes of the HID device that input device `event` is made of.
+/// The kernel makes them before its input devices, by which a controller
+/// is known: announced, one was not the games' yet, and stayed root's. So
+/// each is looked at again as an input device of its own comes. Under
+/// `sys`.
+fn own_hidraws(sys: &Path, event: &str) -> Vec<String> {
+    // event7 → its input device → the HID device.
+    let all = sys.join("class/input").join(event).join("device/device/hidraw");
+    std::fs::read_dir(all)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Whether `devname` is a whole disk (`sdb`, `mmcblk0`), not a partition
@@ -290,6 +311,26 @@ fn added_device(message: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_and_the_person_may_open_what_is_theirs() {
+        let groups = include_str!("../../rootfs/etc/group");
+        let has = |group: &str, account: &str| {
+            groups
+                .lines()
+                .filter(|line| line.split(':').next() == Some(group))
+                .any(|line| line.rsplit(':').next().unwrap_or("").split(',').any(|member| member == account))
+        };
+        // The display server in every group a rule gives devices to: out of
+        // `gamepad`, it saw no controller.
+        for rule in RULES {
+            assert!(has(rule.group, "display"), "display in {}", rule.group);
+        }
+        for group in ["render", "audio", "gamepad"] {
+            assert!(has(group, "user"), "user in {group}");
+        }
+        assert!(!has("input", "user"), "no app reads what is typed");
+    }
 
     #[test]
     fn reads_the_device_of_an_add_event() {
@@ -369,6 +410,10 @@ mod tests {
         assert!(hid_controller(&sys, "hidraw2"));
         assert!(!hid_controller(&sys, "hidraw0"));
         assert!(!hid_controller(&sys, "hidraw9"), "gone");
+        // Looked at again as its event12 comes.
+        std::fs::create_dir_all(sys.join("class/input/event12/device/device/hidraw/hidraw2")).unwrap();
+        assert_eq!(own_hidraws(&sys, "event12"), ["hidraw2"]);
+        assert!(own_hidraws(&sys, "js0").is_empty());
         let _ = std::fs::remove_dir_all(&sys);
     }
 }
