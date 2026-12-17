@@ -9,6 +9,11 @@
 //!                                   chip, to nowhere anybody sees)
 //!   /dev/input/event*, mice, …    → `input`  (keyboard, mouse, touchpad)
 //!   a game controller's event*, js* → `gamepad` (read by games)
+//!   a game controller's hidraw*     → `gamepad` (its own reports, which
+//!                                   SDL's drivers for PlayStation's,
+//!                                   Nintendo's and Valve's read, as on
+//!                                   any Linux with Steam's device rules;
+//!                                   a keyboard's stays root's alone)
 //!   /dev/snd/*                    → `audio`  (playing sound)
 //!
 //! and the accounts in those groups can open them: the session's,
@@ -55,6 +60,11 @@ const RULES: &[Rule] = &[
     Rule {
         prefix: "snd/",
         group: "audio",
+    },
+    // Only a controller's: see `fix`.
+    Rule {
+        prefix: "hidraw",
+        group: "gamepad",
     },
 ];
 
@@ -113,6 +123,12 @@ fn fix(relative: &str) {
     let Some(rule) = RULES.iter().find(|rule| relative.starts_with(rule.prefix)) else {
         return;
     };
+    // A HID device's own reports: a game controller's are the games', and
+    // nothing else's is anyone's but root's (a keyboard's are what is
+    // typed).
+    if relative.starts_with("hidraw") && !hid_controller(Path::new("/sys"), relative) {
+        return;
+    }
     // A game controller is the games' to read; a keyboard, a mouse or a
     // screen only the display server's, so no app reads what is typed.
     let group = match relative.strip_prefix("input/") {
@@ -138,6 +154,19 @@ fn fix(relative: &str) {
 fn is_controller(event: &str) -> bool {
     let read = |what: &str| std::fs::read_to_string(format!("/sys/class/input/{event}/device/{what}")).unwrap_or_default();
     controller(&read("capabilities/key"), &read("properties"))
+}
+
+/// Whether `hidraw` (`hidraw3`) is a game controller's: one of the input
+/// devices its HID device makes is (see [`controller`]). Under `sys`.
+fn hid_controller(sys: &Path, hidraw: &str) -> bool {
+    let inputs = sys.join("class/hidraw").join(hidraw).join("device/input");
+    let Ok(entries) = std::fs::read_dir(inputs) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let read = |what: &str| std::fs::read_to_string(entry.path().join(what)).unwrap_or_default();
+        controller(&read("capabilities/key"), &read("properties"))
+    })
 }
 
 /// A game controller (PlayStation's, Xbox's), by its buttons as the kernel
@@ -318,5 +347,28 @@ mod tests {
         assert!(!controller(keyboard, "0"));
         assert!(!controller(touchpad, "5"));
         assert!(!controller("", ""));
+    }
+
+    #[test]
+    fn a_controller_s_hidraw_is_the_games_and_a_keyboard_s_is_nobody_s() {
+        let sys = std::env::temp_dir().join(format!("saule-seat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        let input = |hidraw: &str, name: &str, keys: &str| {
+            let dir = sys.join("class/hidraw").join(hidraw).join("device/input").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir.join("capabilities")).unwrap();
+            std::fs::write(dir.join("capabilities/key"), keys).unwrap();
+            std::fs::write(dir.join("properties"), "0").unwrap();
+        };
+        // A DualSense: its gamepad's buttons (BTN_SOUTH… 0x130–0x13e), and
+        // its touchpad, which has BTN_LEFT and BTN_TOUCH.
+        input("hidraw2", "input20", "7fdb000000000000 0 0 0 0");
+        input("hidraw2", "input22", "2420 0 0 0 0 10000 0 0 0 0 0 0 0");
+        // A keyboard: letters.
+        input("hidraw0", "input3", "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe");
+        assert!(hid_controller(&sys, "hidraw2"));
+        assert!(!hid_controller(&sys, "hidraw0"));
+        assert!(!hid_controller(&sys, "hidraw9"), "gone");
+        let _ = std::fs::remove_dir_all(&sys);
     }
 }
