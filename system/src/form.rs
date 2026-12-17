@@ -13,11 +13,12 @@
 //!
 //! A tablet is what the firmware says is one (DMI chassis type 30, a
 //! tablet, or 32, a detachable with its keyboard off), or a machine with a
-//! touchscreen and no keyboard of its own. A mouse or touchpad plugged in,
-//! by USB or Bluetooth, makes a tablet a laptop (windows to point at)
-//! until it is taken out again; a keyboard alone is for typing, and leaves
-//! it a tablet, as an iPad's does. So does a game controller, whatever
-//! else it says it is: a PlayStation one's touchpad is not a touchpad
+//! touchscreen and no keyboard of its own. A mouse (or touchpad) and a
+//! keyboard plugged in together, by USB or Bluetooth, make a tablet a
+//! laptop (windows to point at) until one is taken out again. One of them
+//! alone is an accessory, and leaves it a tablet, as an iPad's does: a
+//! keyboard to type on, a mouse to point with. So is a game controller,
+//! whatever else it says it is: a PlayStation one's touchpad is not one
 //! plugged in, nor is the mouse and keyboard a Steam one can be. The devices are looked at again every
 //! few seconds. `SAULE_FORM=tablet` (or `laptop`), in
 //! this program's environment, says which whatever the machine is, for
@@ -97,15 +98,15 @@ fn device_of(asked: Option<&str>, chassis: Option<u32>, found: &Inputs) -> &'sta
     }
 }
 
-/// How it is used: a tablet, unless a mouse or touchpad is there to
-/// point with. Asked for, it is what is asked, mouse or not.
+/// How it is used: a tablet, unless a mouse or touchpad and a keyboard
+/// are both there. Asked for, it is what is asked, whatever is there.
 fn form_of(asked: Option<&str>, device: &str, found: &Inputs) -> &'static str {
     match asked {
         Some("tablet") => return "tablet",
         Some("laptop") => return "laptop",
         _ => {}
     }
-    if device == "tablet" && !found.pointer {
+    if device == "tablet" && !(found.pointer && found.plugged_keyboard) {
         "tablet"
     } else {
         "laptop"
@@ -118,9 +119,10 @@ fn form_of(asked: Option<&str>, device: &str, found: &Inputs) -> &'static str {
 fn inputs(devices: &str) -> Inputs {
     let mut found = Inputs::default();
     // The vendor and product of each mouse, and of each keyboard not
-    // the machine's own: a keyboard that is a mouse's is not one.
-    let mut mice: Vec<String> = Vec::new();
-    let mut keyboards: Vec<String> = Vec::new();
+    // the machine's own, with which part of its USB device it is: a
+    // keyboard that is a mouse's is not one.
+    let mut mice: Vec<(String, u32)> = Vec::new();
+    let mut keyboards: Vec<(String, u32)> = Vec::new();
     // Those of each mouse and touchpad, and of each game controller,
     // which lists its touchpad as a device beside its buttons.
     let mut pointers: Vec<String> = Vec::new();
@@ -132,6 +134,14 @@ fn inputs(devices: &str) -> Inputs {
             .filter(|w| w.starts_with("Vendor=") || w.starts_with("Product="))
             .collect::<Vec<_>>()
             .join(" ");
+        // Which of its USB device's parts (interfaces) it is, as
+        // `Phys=usb-0000:00:14.0-1/input0` ends; 0 where it says nothing.
+        let part = device
+            .lines()
+            .find_map(|l| l.strip_prefix("P: Phys="))
+            .and_then(|phys| phys.rsplit_once("/input"))
+            .and_then(|(_, n)| n.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         let bits = |name: &str| -> Vec<u64> {
             device
                 .lines()
@@ -172,7 +182,7 @@ fn inputs(devices: &str) -> Inputs {
             if first.contains("Bus=0011") {
                 found.built_in_keyboard = true;
             } else {
-                keyboards.push(maker.clone());
+                keyboards.push((maker.clone(), part));
             }
         }
         // A mouse moves by steps and has a left button; a touchpad is
@@ -185,14 +195,17 @@ fn inputs(devices: &str) -> Inputs {
             controllers.push(maker.clone());
         }
         if mouse {
-            mice.push(maker);
+            mice.push((maker, part));
         }
     }
     let of_controller = |maker: &String| !maker.is_empty() && controllers.contains(maker);
     found.pointer = pointers.iter().any(|p| !of_controller(p));
+    // A keyboard and a mouse on one receiver list the keyboard first; a
+    // mouse whose side buttons are a keyboard's keys lists itself first.
+    let of_mouse = |maker: &String, part: u32| mice.iter().any(|(m, at)| m == maker && *at <= part);
     found.plugged_keyboard = keyboards
         .iter()
-        .any(|k| k.is_empty() || !(mice.contains(k) || of_controller(k)));
+        .any(|(k, part)| k.is_empty() || !(of_mouse(k, *part) || of_controller(k)));
     found
 }
 
@@ -302,11 +315,35 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
         assert_eq!(form(Some(10), &format!("{TABLET}\n{USB_KEYBOARD}")), ("tablet", "tablet"));
     }
 
+    /// A keyboard of its own, not a mouse's side buttons.
+    fn keyboard() -> String {
+        USB_KEYBOARD.replace("Vendor=331a Product=5030", "Vendor=046d Product=c31c")
+    }
+
     #[test]
-    fn a_mouse_makes_a_tablet_a_laptop_still_a_tablet_device() {
-        let found = inputs(MOUSE);
-        assert!(found.pointer && !found.keyboard);
-        assert_eq!(form(Some(10), &format!("{TABLET}\n{MOUSE}\n{USB_KEYBOARD}")), ("tablet", "laptop"));
+    fn a_mouse_or_a_touchpad_alone_leaves_a_tablet_a_tablet() {
+        for pointer in [MOUSE.to_string(), TOUCHPAD.to_string(), format!("{MOUSE}\n{USB_KEYBOARD}")] {
+            assert!(inputs(&pointer).pointer);
+            assert_eq!(form(Some(10), &format!("{TABLET}\n{pointer}")), ("tablet", "tablet"));
+        }
+    }
+
+    #[test]
+    fn a_mouse_and_a_keyboard_make_a_tablet_a_laptop_still_a_tablet_device() {
+        for pointer in [MOUSE, TOUCHPAD] {
+            let both = format!("{TABLET}\n{pointer}\n{}", keyboard());
+            assert_eq!(form(Some(10), &both), ("tablet", "laptop"));
+        }
+    }
+
+    #[test]
+    fn a_keyboard_and_mouse_on_one_receiver_are_both() {
+        let at = |t: &str, part: u32| t.replace("\nB: PROP", &format!("\nP: Phys=usb-0000:00:14.0-1/input{part}\nB: PROP"));
+        let set = format!("{TABLET}\n{}\n{}", at(USB_KEYBOARD, 0), at(MOUSE, 1));
+        assert_eq!(form(Some(10), &set), ("tablet", "laptop"));
+        // A mouse with keys on its side.
+        let gaming = format!("{TABLET}\n{}\n{}", at(MOUSE, 0), at(USB_KEYBOARD, 1));
+        assert_eq!(form(Some(10), &gaming), ("tablet", "tablet"));
     }
 
     #[test]
@@ -332,13 +369,13 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
     }
 
     #[test]
-    fn a_mouse_or_touchpad_beside_a_controller_still_makes_a_laptop() {
-        for pointer in [MOUSE, TOUCHPAD] {
-            for pad in [DUALSHOCK, XBOX] {
-                assert_eq!(form(Some(10), &format!("{TABLET}\n{pad}\n{pointer}")), ("tablet", "laptop"));
-            }
+    fn a_controller_counts_for_neither_beside_a_mouse_or_a_keyboard() {
+        for pad in [DUALSHOCK, XBOX] {
+            let with = |rest: &str| form(Some(10), &format!("{TABLET}\n{pad}\n{rest}"));
+            assert_eq!(with(MOUSE), ("tablet", "tablet"));
+            assert_eq!(with(&keyboard()), ("tablet", "tablet"));
+            assert_eq!(with(&format!("{MOUSE}\n{}", keyboard())), ("tablet", "laptop"));
         }
-        assert_eq!(form(Some(10), &format!("{TABLET}\n{TOUCHPAD}")), ("tablet", "laptop"));
     }
 
     #[test]
