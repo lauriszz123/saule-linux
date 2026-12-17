@@ -32,12 +32,16 @@ use state::{ClientState, State};
 
 /// What apps started from here are told, so they come here and draw as
 /// Wayland apps do rather than looking for X11.
-const APP_ENV: [(&str, &str); 9] = [
+const APP_ENV: [(&str, &str); 10] = [
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("QT_QPA_PLATFORM", "wayland"),
     ("MOZ_ENABLE_WAYLAND", "1"),
     ("SDL_VIDEODRIVER", "wayland"),
+    // No udev here to say that a game controller was connected: SDL's
+    // games look in /dev/input themselves, as they do in a Flatpak, and
+    // find one connected while they run.
+    ("SDL_JOYSTICK_DISABLE_UDEV", "1"),
     ("CLUTTER_BACKEND", "wayland"),
     ("ELECTRON_OZONE_PLATFORM_HINT", "wayland"),
     // No accessibility bus to find: without this GTK waits for one.

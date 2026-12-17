@@ -82,13 +82,15 @@ const SEARCH: &str = "/bin/saule-search";
 const BRIDGE: &str = "/bin/saule-wayland";
 
 /// What an app is told while the bridge runs.
-const BRIDGE_ENV: [(&str, &str); 8] = [
+const BRIDGE_ENV: [(&str, &str); 9] = [
     ("WAYLAND_DISPLAY", "wayland-0"),
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("QT_QPA_PLATFORM", "wayland"),
     ("MOZ_ENABLE_WAYLAND", "1"),
     ("SDL_VIDEODRIVER", "wayland"),
+    // As the bridge tells the apps it starts (wayland/src/main.rs).
+    ("SDL_JOYSTICK_DISABLE_UDEV", "1"),
     ("NO_AT_BRIDGE", "1"),
     ("GTK_A11Y", "none"),
 ];
