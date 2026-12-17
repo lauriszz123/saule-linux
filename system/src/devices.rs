@@ -309,15 +309,17 @@ fn controllers(inputs: &Path) -> Vec<Device> {
 /// highest first) are a controller's: a joystick's or a gamepad's, with no
 /// mouse button or touch.
 fn has_buttons(keys: &str) -> bool {
-    let words: Vec<u64> = keys.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect();
-    let has = |bit: usize| {
-        let at = bit / 64;
-        at < words.len() && (words[words.len() - 1 - at] >> (bit % 64)) & 1 == 1
-    };
     const BTN_LEFT: usize = 0x110;
     const BTN_TOUCH: usize = 0x14a;
     // From a joystick's first button to just before a pen's.
-    (0x120..0x140).any(has) && !has(BTN_LEFT) && !has(BTN_TOUCH)
+    (0x120..0x140).any(|bit| has_key(keys, bit)) && !has_key(keys, BTN_LEFT) && !has_key(keys, BTN_TOUCH)
+}
+
+/// Whether `keys` (`capabilities/key`) has key or button `bit`.
+fn has_key(keys: &str, bit: usize) -> bool {
+    let words: Vec<u64> = keys.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect();
+    let at = bit / 64;
+    at < words.len() && (words[words.len() - 1 - at] >> (bit % 64)) & 1 == 1
 }
 
 /// The Bluetooth devices connected, as `bluetooth.rs` says them.
@@ -354,25 +356,29 @@ fn from_icon(icon: &str) -> &'static str {
     }
 }
 
-/// What the HID device at `node` is, by the inputs the kernel made of it:
-/// a joystick with a controller's buttons is a controller (a pointer that
-/// gives places has a joystick too), else a pointer a mouse, else a
-/// keyboard.
+/// What the HID device at `node` is, by the inputs the kernel made of it
+/// and their buttons: a joystick with a controller's buttons is a
+/// controller (a pointer that gives places has a joystick too), else one
+/// with a mouse's left button a mouse (the kernel makes no `mouseN` here:
+/// `CONFIG_INPUT_MOUSEDEV` is off), else a keyboard.
 fn kind_of(node: &Path) -> String {
+    const BTN_LEFT: usize = 0x110;
     let mut handlers = Vec::new();
-    let mut controls = false;
+    let (mut controls, mut points) = (false, false);
     for (_, input) in folders(&node.join("input")) {
+        let keys = line(&input.join("capabilities/key"));
         for (handler, _) in folders(&input) {
-            if handler.starts_with("js") && has_buttons(&line(&input.join("capabilities/key"))) {
+            if handler.starts_with("js") && has_buttons(&keys) {
                 controls = true;
             }
             handlers.push(handler);
         }
+        points |= has_key(&keys, BTN_LEFT);
     }
     let has = |prefix: &str| handlers.iter().any(|h| h.starts_with(prefix));
     if controls {
         "controller"
-    } else if has("mouse") {
+    } else if points || has("mouse") {
         "mouse"
     } else if has("event") {
         "keyboard"
@@ -637,10 +643,16 @@ mod tests {
         // kernel, with a mouse's buttons.
         let tablet = usb_device(&usb, &sys, "1-11", &[("product", "QEMU USB Tablet"), ("removable", "unknown")], &[("1-11:1.0", "03", "00", "00")]);
         let pointer = tablet.join("1-11:1.0/0003:0627:0001.0009");
-        hid(&pointer, "QEMU QEMU USB Tablet", "mouse3");
-        let input = pointer.join("input/input0");
+        // Without a `mouseN`: the kernel here makes none.
+        hid(&pointer, "QEMU QEMU USB Tablet", "event12");
+        let input = pointer.join("input/input-event12");
         fs::create_dir_all(input.join("js0")).unwrap();
         buttons(&input, "1f0000 0 0 0 0");
+        // A mouse on a cable, likewise.
+        let wired = usb_device(&usb, &sys, "1-12", &[("product", "USB Optical Mouse"), ("removable", "removable")], &[("1-12:1.0", "03", "01", "02")]);
+        let wired = wired.join("1-12:1.0/0003:046D:C077.000A");
+        hid(&wired, "Logitech USB Optical Mouse", "event13");
+        buttons(&wired.join("input/input-event13"), "1f0000 0 0 0 0");
         fs::create_dir_all(usb.join("usb1")).unwrap();
         fs::create_dir_all(usb.join("1-1:1.0")).unwrap();
 
@@ -651,6 +663,7 @@ mod tests {
             vec![
                 ("mouse", 55, "MX Master 3"),
                 ("mouse", -1, "QEMU USB Tablet"),
+                ("mouse", -1, "USB Optical Mouse"),
                 ("keyboard", -1, "USB Keyboard"),
                 ("headphones", -1, "Jabra Evolve2 Headset"),
                 ("phone", -1, "Pixel 7"),
