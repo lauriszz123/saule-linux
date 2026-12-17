@@ -118,11 +118,11 @@ fn form_of(asked: Option<&str>, device: &str, found: &Inputs) -> &'static str {
 /// absolute positions), and a keyboard (keys A, Z and the space bar).
 fn inputs(devices: &str) -> Inputs {
     let mut found = Inputs::default();
-    // The vendor and product of each mouse, and of each keyboard not
-    // the machine's own, with which part of its USB device it is: a
-    // keyboard that is a mouse's is not one.
+    // Which device each mouse is, and each keyboard not the machine's
+    // own, with which part of its USB device it is: a keyboard that is a
+    // mouse's is not one.
     let mut mice: Vec<(String, u32)> = Vec::new();
-    let mut keyboards: Vec<(String, u32)> = Vec::new();
+    let mut keyboards: Vec<(String, String, u32)> = Vec::new();
     // Those of each mouse and touchpad, and of each game controller,
     // which lists its touchpad as a device beside its buttons.
     let mut pointers: Vec<String> = Vec::new();
@@ -134,14 +134,15 @@ fn inputs(devices: &str) -> Inputs {
             .filter(|w| w.starts_with("Vendor=") || w.starts_with("Product="))
             .collect::<Vec<_>>()
             .join(" ");
-        // Which of its USB device's parts (interfaces) it is, as
-        // `Phys=usb-0000:00:14.0-1/input0` ends; 0 where it says nothing.
-        let part = device
-            .lines()
-            .find_map(|l| l.strip_prefix("P: Phys="))
-            .and_then(|phys| phys.rsplit_once("/input"))
-            .and_then(|(_, n)| n.trim().parse::<u32>().ok())
-            .unwrap_or(0);
+        // Where it is plugged in, and which of its USB device's parts
+        // (interfaces) it is, as `Phys=usb-0000:00:14.0-1/input0` ends; 0
+        // where it says nothing. One over Bluetooth says the radio there,
+        // and its own address as `Uniq`.
+        let line = |name: &str| device.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim();
+        let phys = line("P: Phys=");
+        let (socket, part) = phys.rsplit_once("/input").unwrap_or((phys, "0"));
+        let part = part.parse::<u32>().unwrap_or(0);
+        let one = format!("{maker} {socket} {}", line("U: Uniq="));
         let bits = |name: &str| -> Vec<u64> {
             device
                 .lines()
@@ -182,7 +183,7 @@ fn inputs(devices: &str) -> Inputs {
             if first.contains("Bus=0011") {
                 found.built_in_keyboard = true;
             } else {
-                keyboards.push((maker.clone(), part));
+                keyboards.push((maker.clone(), one.clone(), part));
             }
         }
         // A mouse moves by steps and has a left button; a touchpad is
@@ -195,17 +196,17 @@ fn inputs(devices: &str) -> Inputs {
             controllers.push(maker.clone());
         }
         if mouse {
-            mice.push((maker, part));
+            mice.push((one, part));
         }
     }
     let of_controller = |maker: &String| !maker.is_empty() && controllers.contains(maker);
     found.pointer = pointers.iter().any(|p| !of_controller(p));
     // A keyboard and a mouse on one receiver list the keyboard first; a
     // mouse whose side buttons are a keyboard's keys lists itself first.
-    let of_mouse = |maker: &String, part: u32| mice.iter().any(|(m, at)| m == maker && *at <= part);
+    let of_mouse = |one: &String, part: u32| mice.iter().any(|(m, at)| m == one && *at <= part);
     found.plugged_keyboard = keyboards
         .iter()
-        .any(|(k, part)| k.is_empty() || !(of_mouse(k, *part) || of_controller(k)));
+        .any(|(maker, one, part)| maker.is_empty() || !(of_mouse(one, *part) || of_controller(maker)));
     found
 }
 
@@ -341,6 +342,9 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
         let at = |t: &str, part: u32| t.replace("\nB: PROP", &format!("\nP: Phys=usb-0000:00:14.0-1/input{part}\nB: PROP"));
         let set = format!("{TABLET}\n{}\n{}", at(USB_KEYBOARD, 0), at(MOUSE, 1));
         assert_eq!(form(Some(10), &set), ("tablet", "laptop"));
+        // Two of one make, each in its own socket.
+        let apart = set.replace("14.0-1/input1", "14.0-2/input0");
+        assert_eq!(form(Some(10), &apart), ("tablet", "laptop"));
         // A mouse with keys on its side.
         let gaming = format!("{TABLET}\n{}\n{}", at(MOUSE, 0), at(USB_KEYBOARD, 1));
         assert_eq!(form(Some(10), &gaming), ("tablet", "tablet"));
