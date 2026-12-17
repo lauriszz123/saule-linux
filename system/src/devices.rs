@@ -271,6 +271,10 @@ fn batteries(supplies: &Path) -> Vec<Device> {
     found
 }
 
+/// What Shine calls the controller it makes for a touchscreen
+/// (`saule-shine/src/touch_controller.rs`).
+const TOUCH_CONTROLLER: &str = "Saule Touch Controller";
+
 /// Controllers the kernel gave a joystick (`jsN`), with a battery or not.
 fn controllers(inputs: &Path) -> Vec<Device> {
     let mut found = Vec::new();
@@ -282,11 +286,16 @@ fn controllers(inputs: &Path) -> Vec<Device> {
         let Ok(input) = fs::canonicalize(path.join("device")) else {
             continue;
         };
+        // One drawn on the touchscreen: nobody connected it.
+        let name = line(&input.join("name"));
+        if name == TOUCH_CONTROLLER {
+            continue;
+        }
         found.push(Device {
             kind: "controller".into(),
             battery: -1,
             charging: false,
-            name: line(&input.join("name")),
+            name,
             address: address_in(&line(&input.join("uniq"))),
             node: input.parent().map(Path::to_path_buf),
         });

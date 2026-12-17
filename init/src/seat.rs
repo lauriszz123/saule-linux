@@ -14,6 +14,10 @@
 //!                                   Nintendo's and Valve's read, as on
 //!                                   any Linux with Steam's device rules;
 //!                                   a keyboard's stays root's alone)
+//!   /dev/uinput                   → `display` (a game controller drawn on
+//!                                   the touchscreen, made by the window
+//!                                   manager: whoever opens it can type
+//!                                   as a keyboard, so no app may)
 //!   /dev/snd/*                    → `audio`  (playing sound)
 //!
 //! and the accounts in those groups can open them: the session's,
@@ -60,6 +64,10 @@ const RULES: &[Rule] = &[
     Rule {
         prefix: "snd/",
         group: "audio",
+    },
+    Rule {
+        prefix: "uinput",
+        group: "display",
     },
     // Only a controller's: see `fix`.
     Rule {
@@ -323,9 +331,11 @@ mod tests {
         };
         // The display server in every group a rule gives devices to: out of
         // `gamepad`, it saw no controller.
-        for rule in RULES {
+        // Its own group is its account's, with no members listed.
+        for rule in RULES.iter().filter(|rule| rule.group != "display") {
             assert!(has(rule.group, "display"), "display in {}", rule.group);
         }
+        assert!(!has("display", "user"), "no app types as a keyboard");
         for group in ["render", "audio", "gamepad"] {
             assert!(has(group, "user"), "user in {group}");
         }
