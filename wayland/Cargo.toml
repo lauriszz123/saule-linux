@@ -15,7 +15,7 @@ saule-ipc = { path = "../../saule/crates/saule-ipc" }
 libc = "0.2"
 # The icons Linux apps ship with, rendered for the window manager (icons.rs);
 # SVG without its text, which app icons do not have.
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 [profile.release]
 opt-level = 2

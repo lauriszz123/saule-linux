@@ -33,15 +33,18 @@ const SIZES: [&str; 10] = [
 /// The rendered icon of the app `id`, whose entry names the icon `name`:
 /// rendered now where it is not yet, nil where there is none to be had.
 pub fn rendered(id: &str, name: &str) -> Option<PathBuf> {
-    let source = find(name)?;
+    let found = find(name);
+    let source = found.first()?;
     let out = Path::new(FOLDER).join(format!("{id}.png"));
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let (Some(made), Some(changed)) = (modified(&out), modified(&source)) {
+    if let (Some(made), Some(changed)) = (modified(&out), modified(source)) {
         if made >= changed {
             return Some(out);
         }
     }
-    let png = render(&source)?.encode_png().ok()?;
+    // The best that draws something: one whose text needs a font that is
+    // not here, say, is passed over for the next.
+    let png = found.iter().find_map(|source| render(source))?.encode_png().ok()?;
     if fs::create_dir_all(FOLDER).is_ok() {
         let _ = fs::set_permissions(FOLDER, fs::Permissions::from_mode(0o755));
     }
@@ -52,14 +55,19 @@ pub fn rendered(id: &str, name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The file of the icon called `name`: a path itself, or looked for.
-fn find(name: &str) -> Option<PathBuf> {
+/// The files of the icon called `name`, best first: a path itself, or
+/// looked for.
+fn find(name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     if name.is_empty() {
-        return None;
+        return found;
     }
     let given = Path::new(name);
     if given.is_absolute() {
-        return given.is_file().then(|| given.to_path_buf());
+        if given.is_file() {
+            found.push(given.to_path_buf());
+        }
+        return found;
     }
     let mut bases = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -73,7 +81,7 @@ fn find(name: &str) -> Option<PathBuf> {
             for kind in ["svg", "png"] {
                 let file = base.join("icons/hicolor").join(size).join("apps").join(format!("{name}.{kind}"));
                 if file.is_file() {
-                    return Some(file);
+                    found.push(file);
                 }
             }
         }
@@ -82,15 +90,15 @@ fn find(name: &str) -> Option<PathBuf> {
         for kind in ["svg", "png"] {
             let file = base.join("pixmaps").join(format!("{name}.{kind}"));
             if file.is_file() {
-                return Some(file);
+                found.push(file);
             }
         }
     }
-    None
+    found
 }
 
 /// The icon at `source`, an SVG or a PNG, in the middle of a square of
-/// [`SIZE`], as big as fits.
+/// [`SIZE`], as big as fits; nil where nothing of it shows.
 fn render(source: &Path) -> Option<Pixmap> {
     let mut canvas = Pixmap::new(SIZE, SIZE)?;
     let bytes = fs::read(source).ok()?;
@@ -100,7 +108,13 @@ fn render(source: &Path) -> Option<Pixmap> {
         Transform::from_scale(scale, scale).post_translate((side - w * scale) / 2.0, (side - h * scale) / 2.0)
     };
     if source.extension().is_some_and(|e| e == "svg") {
-        let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).ok()?;
+        let mut options = usvg::Options::default();
+        // Letters drawn as text (XTerm's "XT"): in this system's fonts.
+        // Read only for such an icon, as the fonts are many.
+        if bytes.windows(5).any(|w| w == b"<text") {
+            options.fontdb_mut().load_system_fonts();
+        }
+        let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
         let size = tree.size();
         resvg::render(&tree, fit(size.width(), size.height()), &mut canvas.as_mut());
     } else {
@@ -112,7 +126,7 @@ fn render(source: &Path) -> Option<Pixmap> {
         let at = fit(picture.width() as f32, picture.height() as f32);
         canvas.draw_pixmap(0, 0, picture.as_ref(), &paint, at, None);
     }
-    Some(canvas)
+    canvas.pixels().iter().any(|p| p.alpha() > 0).then_some(canvas)
 }
 
 #[cfg(test)]
@@ -141,7 +155,26 @@ mod tests {
 
     #[test]
     fn a_name_that_is_nowhere_has_none() {
-        assert!(find("no-such-icon-anywhere-at-all").is_none());
-        assert!(find("").is_none());
+        assert!(find("no-such-icon-anywhere-at-all").is_empty());
+        assert!(find("").is_empty());
+    }
+
+    /// An icon that is only letters, as XTerm's.
+    #[test]
+    fn letters_are_drawn_in_the_system_s_fonts_and_nothing_is_none() {
+        let dir = std::env::temp_dir().join(format!("saule-icons-text-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("t.svg");
+        fs::write(
+            &text,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><text x="2" y="44" style="font-size:52px;font-family:'DejaVu Serif';fill:#ff5e00">X</text></svg>"##,
+        )
+        .unwrap();
+        let empty = dir.join("e.svg");
+        fs::write(&empty, r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"></svg>"##).unwrap();
+        let drawn = render(&text).unwrap();
+        assert!(drawn.pixels().iter().filter(|p| p.alpha() > 0).count() > 100);
+        assert!(render(&empty).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
