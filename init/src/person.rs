@@ -211,8 +211,26 @@ pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
             let _ = account::chown(&pictures, person.uid, gid);
             let _ = account::chmod(&pictures, 0o2770);
         }
+        // The window manager reads what Settings keeps for it (the touch
+        // keyboard's layouts) by its path. A Linux app that made `.config`
+        // made it the person's alone; the home still lets nobody else by.
+        for folder in [".config", ".config/saule", ".config/saule/keyboards"] {
+            let folder = home.join(folder);
+            if fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+                let _ = passable(&folder);
+            }
+        }
     }
     home
+}
+
+/// Let others pass through `folder` and, for the last of a path, read what
+/// its own files allow; what it says otherwise is kept.
+fn passable(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(folder)?.permissions().mode() & 0o7777;
+    let list = if folder.ends_with("keyboards") { 0o005 } else { 0o001 };
+    account::chmod(folder, mode | list)
 }
 
 /// Written beside and renamed over: a reader sees the old list or the new.
@@ -351,6 +369,22 @@ mod tests {
     fn put(path: PathBuf, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn the_window_manager_passes_through_a_private_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("saule-passable-{}", std::process::id()));
+        let keyboards = root.join(".config/saule/keyboards");
+        fs::create_dir_all(&keyboards).unwrap();
+        for folder in [".config", ".config/saule/keyboards"] {
+            fs::set_permissions(root.join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+            passable(&root.join(folder)).unwrap();
+        }
+        let mode = |folder: &str| fs::metadata(root.join(folder)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(".config"), 0o701);
+        assert_eq!(mode(".config/saule/keyboards"), 0o705);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
