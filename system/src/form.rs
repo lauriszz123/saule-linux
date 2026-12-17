@@ -16,7 +16,9 @@
 //! touchscreen and no keyboard of its own. A mouse or touchpad plugged in,
 //! by USB or Bluetooth, makes a tablet a laptop (windows to point at)
 //! until it is taken out again; a keyboard alone is for typing, and leaves
-//! it a tablet, as an iPad's does. The devices are looked at again every
+//! it a tablet, as an iPad's does. So does a game controller, whatever
+//! else it says it is: a PlayStation one's touchpad is not a touchpad
+//! plugged in, nor is the mouse and keyboard a Steam one can be. The devices are looked at again every
 //! few seconds. `SAULE_FORM=tablet` (or `laptop`), in
 //! this program's environment, says which whatever the machine is, for
 //! trying the tablet's layout on a computer.
@@ -72,9 +74,10 @@ struct Inputs {
     built_in_keyboard: bool,
     /// A keyboard plugged in (USB, Bluetooth): not the machine's own, and
     /// not the keys a mouse's receiver says it has (a gaming mouse's
-    /// side buttons come as a keyboard of the same vendor and product).
+    /// side buttons come as a keyboard of the same vendor and product),
+    /// nor a game controller's.
     plugged_keyboard: bool,
-    /// A mouse or a touchpad.
+    /// A mouse or a touchpad, not a game controller's.
     pointer: bool,
 }
 
@@ -118,6 +121,10 @@ fn inputs(devices: &str) -> Inputs {
     // the machine's own: a keyboard that is a mouse's is not one.
     let mut mice: Vec<String> = Vec::new();
     let mut keyboards: Vec<String> = Vec::new();
+    // Those of each mouse and touchpad, and of each game controller,
+    // which lists its touchpad as a device beside its buttons.
+    let mut pointers: Vec<String> = Vec::new();
+    let mut controllers: Vec<String> = Vec::new();
     for device in devices.split("\n\n") {
         let first = device.lines().next().unwrap_or("");
         let maker = first
@@ -150,12 +157,16 @@ fn inputs(devices: &str) -> Inputs {
         const REL_Y: usize = 0x01;
         const BTN_LEFT: usize = 0x110;
         const BTN_TOOL_FINGER: usize = 0x145;
+        // A joystick's first button to a gamepad's last.
+        const BTN_JOYSTICK: usize = 0x120;
+        const BTN_GAMEPAD_END: usize = 0x140;
         let (prop, abs, key, rel) = (bits("PROP"), bits("ABS"), bits("KEY"), bits("REL"));
         let direct = has(&prop, PROP_DIRECT);
         if direct && (has(&abs, ABS_MT_POSITION_X) || has(&abs, ABS_X)) {
             found.touch = true;
         }
-        if has(&key, KEY_A) && has(&key, KEY_Z) && has(&key, KEY_SPACE) {
+        let types = has(&key, KEY_A) && has(&key, KEY_Z) && has(&key, KEY_SPACE);
+        if types {
             found.keyboard = true;
             // The i8042 port: a laptop's own keyboard.
             if first.contains("Bus=0011") {
@@ -169,13 +180,19 @@ fn inputs(devices: &str) -> Inputs {
         let mouse = has(&rel, REL_X) && has(&rel, REL_Y) && has(&key, BTN_LEFT);
         let touchpad = !direct && has(&abs, ABS_X) && has(&key, BTN_TOOL_FINGER);
         if mouse || touchpad {
-            found.pointer = true;
+            pointers.push(maker.clone());
+        } else if !direct && !types && (BTN_JOYSTICK..BTN_GAMEPAD_END).any(|b| has(&key, b)) {
+            controllers.push(maker.clone());
         }
         if mouse {
             mice.push(maker);
         }
     }
-    found.plugged_keyboard = keyboards.iter().any(|k| k.is_empty() || !mice.contains(k));
+    let of_controller = |maker: &String| !maker.is_empty() && controllers.contains(maker);
+    found.pointer = pointers.iter().any(|p| !of_controller(p));
+    found.plugged_keyboard = keyboards
+        .iter()
+        .any(|k| k.is_empty() || !(mice.contains(k) || of_controller(k)));
     found
 }
 
@@ -213,6 +230,53 @@ B: REL=1943
 B: MSC=10
 ";
 
+    // A DualShock 4 as hid-playstation lists it: its buttons and sticks,
+    // its motion sensors, its touchpad.
+    const DUALSHOCK: &str = "I: Bus=0005 Vendor=054c Product=05c4 Version=8100
+N: Name=\"Wireless Controller\"
+H: Handlers=event12 js0
+B: PROP=0
+B: EV=20000b
+B: KEY=7fdb000000000000 0 0 0 0
+B: ABS=3003f
+
+I: Bus=0005 Vendor=054c Product=05c4 Version=8100
+N: Name=\"Wireless Controller Motion Sensors\"
+H: Handlers=event13
+B: PROP=40
+B: EV=19
+B: ABS=3f
+B: MSC=20
+
+I: Bus=0005 Vendor=054c Product=05c4 Version=8100
+N: Name=\"Wireless Controller Touchpad\"
+H: Handlers=event14 mouse0
+B: PROP=5
+B: EV=b
+B: KEY=2420 10000 0 0 0 0
+B: ABS=260800000000003
+";
+
+    // An Xbox controller (xpad).
+    const XBOX: &str = "I: Bus=0003 Vendor=045e Product=028e Version=0114
+N: Name=\"Microsoft X-Box 360 pad\"
+H: Handlers=event12 js0
+B: PROP=0
+B: EV=20000b
+B: KEY=7cdb000000000000 0 0 0 0
+B: ABS=3003f
+";
+
+    // A touchpad of its own, plugged in.
+    const TOUCHPAD: &str = "I: Bus=0003 Vendor=046d Product=4011 Version=0111
+N: Name=\"Logitech Touchpad\"
+H: Handlers=event15 mouse1
+B: PROP=5
+B: EV=b
+B: KEY=e520 10000 0 0 0 0
+B: ABS=260800000000003
+";
+
     const USB_KEYBOARD: &str = "I: Bus=0003 Vendor=331a Product=5030 Version=0110
 N: Name=\"Telink Zircon 660 Keyboard\"
 B: PROP=0
@@ -243,6 +307,38 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
         let found = inputs(MOUSE);
         assert!(found.pointer && !found.keyboard);
         assert_eq!(form(Some(10), &format!("{TABLET}\n{MOUSE}\n{USB_KEYBOARD}")), ("tablet", "laptop"));
+    }
+
+    #[test]
+    fn a_controller_leaves_a_tablet_a_tablet() {
+        for pad in [DUALSHOCK, XBOX] {
+            assert_eq!(form(Some(10), &format!("{TABLET}\n{pad}")), ("tablet", "tablet"));
+        }
+        // The touchpad listed before its controller's buttons too.
+        let mut parts: Vec<&str> = DUALSHOCK.split("\n\n").collect();
+        parts.reverse();
+        assert_eq!(form(Some(10), &format!("{TABLET}\n{}", parts.join("\n\n"))), ("tablet", "tablet"));
+    }
+
+    #[test]
+    fn a_controller_that_is_a_mouse_and_a_keyboard_as_well_is_neither() {
+        let steam = |t: &str| {
+            t.replace("Vendor=331a Product=5030", "Vendor=28de Product=1142")
+                .replace("Vendor=045e Product=028e", "Vendor=28de Product=1142")
+        };
+        let all = format!("{TABLET}\n{}\n{}\n{}", steam(MOUSE), steam(USB_KEYBOARD), steam(XBOX));
+        assert_eq!(form(Some(10), &all), ("tablet", "tablet"));
+        assert!(!inputs(&all).plugged_keyboard);
+    }
+
+    #[test]
+    fn a_mouse_or_touchpad_beside_a_controller_still_makes_a_laptop() {
+        for pointer in [MOUSE, TOUCHPAD] {
+            for pad in [DUALSHOCK, XBOX] {
+                assert_eq!(form(Some(10), &format!("{TABLET}\n{pad}\n{pointer}")), ("tablet", "laptop"));
+            }
+        }
+        assert_eq!(form(Some(10), &format!("{TABLET}\n{TOUCHPAD}")), ("tablet", "laptop"));
     }
 
     #[test]
