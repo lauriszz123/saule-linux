@@ -227,6 +227,87 @@ pub fn powerful_chip(sys: &Path) -> Vec<(&'static str, &'static str)> {
     vec![("DRI_PRIME", "1")]
 }
 
+/// What starts the Vulkan games a launcher starts on the more powerful
+/// chip, its own window staying on the one that draws the screen: a web
+/// view on NVIDIA's chip copies every frame across to the other, and a
+/// launcher (RecompLauncher) answered clicks seconds late. NVIDIA's layer
+/// shows Vulkan its chip alone; Mesa's is told the chip by its maker and
+/// model, the one that does not start the screen (`boot_vga` 0). Nothing
+/// with one chip.
+pub fn vulkan_chip(sys: &Path) -> Vec<(&'static str, String)> {
+    let chip = powerful_chip(sys);
+    if chip.is_empty() {
+        return Vec::new();
+    }
+    if chip.contains(&("__VK_LAYER_NV_optimus", "NVIDIA_only")) {
+        return vec![("__VK_LAYER_NV_optimus", "NVIDIA_only".to_string())];
+    }
+    let read = |path: PathBuf| fs::read_to_string(path).ok().map(|t| t.trim().trim_start_matches("0x").to_string());
+    fs::read_dir(sys.join("class/drm"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("device"))
+        .find(|device| read(device.join("boot_vga")).as_deref() == Some("0"))
+        .and_then(|device| Some(format!("{}:{}", read(device.join("vendor"))?, read(device.join("device"))?)))
+        .map(|chip| vec![("MESA_VK_DEVICE_SELECT", chip)])
+        .unwrap_or_default()
+}
+
+/// What a program built on a web view names (Tauri's launchers): WebKitGTK.
+const WEB_VIEWS: [&[u8]; 2] = [b"libwebkit2gtk-", b"libwebkitgtk-6"];
+
+/// Whether `program` draws its window with a web view: the program itself,
+/// or, where it is a script that starts another (an AppImage's `AppRun`),
+/// the programs beside it in `usr/bin` and its `AppRun.wrapped`.
+fn web_view(program: &Path) -> bool {
+    let names = |path: &Path| {
+        needed_names(path).is_some_and(|bytes| WEB_VIEWS.iter().any(|name| bytes.windows(name.len()).any(|w| w == *name)))
+    };
+    if needed_names(program).is_some() {
+        return names(program);
+    }
+    let Some(folder) = program.parent() else {
+        return false;
+    };
+    let beside = fs::read_dir(folder.join("usr/bin")).into_iter().flatten().flatten().map(|e| e.path());
+    std::iter::once(folder.join("AppRun.wrapped"))
+        .chain(beside)
+        .any(|path| path.is_file() && names(&path))
+}
+
+/// The strings a 64-bit program's libraries are named by (the table its
+/// `.dynamic` section links to), read alone: a game's program can be
+/// hundreds of megabytes, and the bridge waits while it is read.
+fn needed_names(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let mut at = |offset: u64, length: usize| -> Option<Vec<u8>> {
+        let mut out = vec![0; length];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut out).ok()?;
+        Some(out)
+    };
+    let head = at(0, 64)?;
+    if !head.starts_with(b"\x7fELF") || head[4] != 2 {
+        return None;
+    }
+    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as usize;
+    let (offset, size, count) = (u64_at(&head, 0x28), u16_at(&head, 0x3a), u16_at(&head, 0x3c));
+    if size < 64 || count == 0 || count > 4096 {
+        return None;
+    }
+    let sections = at(offset, size * count)?;
+    let section = |i: usize| sections.get(i * size..i * size + 64);
+    // SHT_DYNAMIC, whose link is its string table.
+    let dynamic = (0..count).filter_map(section).find(|s| u32_at(s, 4) == 6)?;
+    let strings = section(u32_at(dynamic, 0x28) as usize)?;
+    let length = u64_at(strings, 0x20).min(16 << 20) as usize;
+    at(u64_at(strings, 0x18), length)
+}
+
 /// What a program that can open a window here is built with: Wayland
 /// itself, or a toolkit that speaks it.
 const WAYLAND_SPEAKERS: [&[u8]; 7] = [
@@ -338,8 +419,13 @@ pub fn open(id: &str) -> bool {
         return false;
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
-    // A game, and a launcher of games, on the more powerful chip.
-    let chip = if app.game { powerful_chip(Path::new("/sys")) } else { Vec::new() };
+    // A game, and a launcher of games, on the more powerful chip; a
+    // launcher drawn by a web view only for the Vulkan games it starts.
+    let chip = match (app.game, app.game && web_view(&program)) {
+        (true, true) => vulkan_chip(Path::new("/sys")),
+        (true, false) => powerful_chip(Path::new("/sys")).into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+        _ => Vec::new(),
+    };
     let start = move |program: PathBuf, args: Vec<String>| {
         Command::new(program)
             .args(args)
@@ -401,6 +487,75 @@ mod tests {
         assert!(chip.contains(&("__GLX_VENDOR_LIBRARY_NAME", "nvidia")));
         assert!(chip.contains(&("__VK_LAYER_NV_optimus", "NVIDIA_only")));
         let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn a_launcher_drawn_by_a_web_view_gives_the_powerful_chip_to_vulkan_alone() {
+        let sys = std::env::temp_dir().join(format!("saule-vulkan-chips-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sys);
+        let card = |name: &str, boot: &str, vendor: &str, device: &str| {
+            let at = sys.join("class/drm").join(name).join("device");
+            fs::create_dir_all(&at).unwrap();
+            fs::write(at.join("boot_vga"), format!("{boot}\n")).unwrap();
+            fs::write(at.join("vendor"), format!("0x{vendor}\n")).unwrap();
+            fs::write(at.join("device"), format!("0x{device}\n")).unwrap();
+        };
+        card("card0", "1", "8086", "191b");
+        assert!(vulkan_chip(&sys).is_empty(), "one chip");
+        card("card1", "0", "1002", "6900");
+        assert_eq!(vulkan_chip(&sys), vec![("MESA_VK_DEVICE_SELECT", "1002:6900".to_string())]);
+        fs::create_dir_all(sys.join("module/nvidia")).unwrap();
+        assert_eq!(vulkan_chip(&sys), vec![("__VK_LAYER_NV_optimus", "NVIDIA_only".to_string())]);
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    /// A 64-bit program as far as its libraries' names: a header, the
+    /// names, and three sections (none, `.dynamic`, the names), the
+    /// names put first and the sections last, as a linker puts them.
+    fn program_naming(library: &str) -> Vec<u8> {
+        let names = format!("\0{library}\0");
+        let mut out = vec![0u8; 64];
+        out[..5].copy_from_slice(b"\x7fELF\x02");
+        out.extend_from_slice(names.as_bytes());
+        out.resize(4096, 0);
+        let sections = out.len() as u64;
+        out[0x28..0x30].copy_from_slice(&sections.to_le_bytes());
+        out[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        out[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        let mut section = |kind: u32, link: u32, offset: u64, size: u64| {
+            let mut s = vec![0u8; 64];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[0x18..0x20].copy_from_slice(&offset.to_le_bytes());
+            s[0x20..0x28].copy_from_slice(&size.to_le_bytes());
+            s[0x28..0x2c].copy_from_slice(&link.to_le_bytes());
+            out.extend_from_slice(&s);
+        };
+        section(0, 0, 0, 0);
+        section(6, 2, 0, 0);
+        section(3, 0, 64, names.len() as u64);
+        out
+    }
+
+    #[test]
+    fn a_web_view_is_known_in_a_program_or_beside_an_appimage_s_script() {
+        let dir = std::env::temp_dir().join(format!("saule-web-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::write(dir.join("AppRun"), "#!/bin/sh\nexec \"$(dirname \"$0\")\"/AppRun.wrapped\n").unwrap();
+        fs::write(dir.join("usr/bin/game"), program_naming("libSDL2-2.0.so.0")).unwrap();
+        assert!(!web_view(&dir.join("AppRun")), "a game's own program");
+        // The name read from the table, not anywhere in the program.
+        let mut text = program_naming("libSDL2-2.0.so.0");
+        text.extend_from_slice(b"libwebkit2gtk-4.1.so.0");
+        fs::write(dir.join("usr/bin/game"), text).unwrap();
+        assert!(!web_view(&dir.join("usr/bin/game")));
+        fs::write(dir.join("usr/bin/launcher"), program_naming("libwebkit2gtk-4.1.so.0")).unwrap();
+        assert!(web_view(&dir.join("AppRun")));
+        assert!(web_view(&dir.join("usr/bin/launcher")));
+        // A program of its own is read alone, not what is beside it.
+        fs::write(dir.join("AppRun.wrapped"), program_naming("libSDL2-2.0.so.0")).unwrap();
+        assert!(!web_view(&dir.join("AppRun.wrapped")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
