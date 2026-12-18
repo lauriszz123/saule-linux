@@ -1,5 +1,5 @@
 """A server for downloads_test.c and blockers_test.c: /picture, a page
-showing /pic.png; /file.bin, 3 MB whose every byte is its
+showing /pic.png; /popups, a link and a script opening windows; /file.bin, 3 MB whose every byte is its
 offset's low byte, sent slowly (64 KB every 50 ms) so that a download is
 still going when the test pauses it, with Range answered (206) as a
 server that lets a download go on does. Prints its port, then serves."""
@@ -28,6 +28,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(PNG)))
             self.end_headers()
             self.wfile.write(PNG)
+            return
+        if self.path == "/popups":
+            # blockers_test.c's: a link opening in a new window on the
+            # left half, a script opening one on a click on the right.
+            page = (b"<body style='margin:0'><a href='/picture' target=_blank "
+                    b"style='position:fixed;left:0;top:0;width:400px;height:600px'>link</a>"
+                    b"<div style='position:fixed;left:400px;top:0;width:400px;height:600px' "
+                    b"onclick=\"window.open('http://ads.example/pop')\">ad</div></body>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
             return
         if self.path == "/picture":
             page = (b"<img id=i src='/pic.png' onload=\"window.pic='loaded'\" "

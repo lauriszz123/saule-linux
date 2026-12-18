@@ -174,6 +174,26 @@ int main(void)
     g_free(picture);
     sw_rules_remove("alone");
 
+    /* A window a link opens is told from one a script opens (popups.rs
+     * and Web's pop-up blocking go by it). */
+    char *popups = g_strdup_printf("http://127.0.0.1:%s/popups", port);
+    sw_page_show(page, 1);
+    sw_page_load(page, popups);
+    sw_free(outcome(page));
+    double xs[] = { 200, 600 };
+    const char *hows[] = { "\tlink", "\tscript" };
+    for (int i = 0; i < 2; i++) {
+        sw_page_pointer(page, SW_MOVE, xs[i], 300, 0, 0);
+        sw_page_pointer(page, SW_DOWN, xs[i], 300, 1, 0);
+        sw_page_pointer(page, SW_UP, xs[i], 300, 1, 0);
+        char *opened = wait_for(page, "open\t", 10);
+        check(opened && g_str_has_suffix(opened, hows[i]), i == 0 ? "a link's new window says link" : "a script's window says script");
+        if (opened)
+            printf("blockers_test: %s\n", opened);
+        sw_free(opened);
+    }
+    g_free(popups);
+
     /* The real lists, as filters.rs makes them. */
     GDir *lists = g_dir_open("/lists", 0, NULL);
     const char *name;

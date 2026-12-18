@@ -31,6 +31,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use saule_sdk::prelude::*;
 
 mod filters;
+mod popups;
 
 saule_sdk::saule_package! {
     name = "webengine",
@@ -417,6 +418,53 @@ fn blocker_off(id: String) {
 #[saule_export(class = "Web")]
 fn remove_blocker(id: String) {
     call_texts(c"sw_rules_remove", &[&id], None);
+}
+
+/// The pop-up rules (`$popup`) of each blocker on, by its id: the list
+/// they are read from, and once a page first opens a window, the rules
+/// (`blocksPopup`). Read then rather than as Web starts: a list is some
+/// 140,000 lines, a moment's work on a slow computer.
+static POPUPS: std::sync::Mutex<Vec<(String, String, Option<Vec<popups::Rule>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The blocker `id`'s pop-up rules to be read from its filter list at
+/// `path`, in place of those it had.
+#[saule_export(class = "Web")]
+fn popup_rules(id: String, path: String) {
+    let mut all = POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(kept, _, _)| *kept != id);
+    all.push((id, path, None));
+}
+
+/// The blocker `id`'s pop-up rules no longer checked: it is off.
+#[saule_export(class = "Web")]
+fn popup_rules_off(id: String) {
+    POPUPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(kept, _, _)| *kept != id);
+}
+
+/// Whether the window `address` a page at `opener` opens is one a
+/// blocker on blocks.
+#[saule_export(class = "Web")]
+fn blocks_popup(address: String, opener: String) -> bool {
+    let mut all = POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, path, rules) in all.iter_mut() {
+        if rules.is_none() {
+            *rules = Some(std::fs::read_to_string(&*path).map(|list| popups::rules(&list)).unwrap_or_default());
+        }
+    }
+    popups::blocks(all.iter().flat_map(|(_, _, rules)| rules.iter().flatten()), &address, &opener)
+}
+
+/// Whether two addresses are on one site, as a pop-up to another site is
+/// told: "www.example.com" and "accounts.example.com" are.
+#[saule_export(class = "Web")]
+fn same_site(one: String, other: String) -> bool {
+    let host = |a: &str| {
+        let rest = a.split_once("://").map_or(a, |(_, r)| r);
+        let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+        rest.rsplit_once('@').map_or(rest, |(_, r)| r).split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    let (a, b) = (host(&one), host(&other));
+    !a.is_empty() && popups::site(&a) == popups::site(&b)
 }
 
 /// What the blocker `id` is doing: "compiling", "on", "missing", "failed

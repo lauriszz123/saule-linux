@@ -947,14 +947,19 @@ static gboolean load_failed_tls(WebKitWebView *web, const char *uri, GTlsCertifi
 }
 
 /* A link or a script wants a new window: a new tab, which the app opens
- * with that address. The page that asked gets no handle to it. */
+ * with that address, or holds back as a pop-up. The page that asked gets
+ * no handle to it. Said as "open ADDRESS HOW": "link" for a link the
+ * person clicked that opens in a new window, "script" for a window a
+ * page's script opened (`window.open`), as ad pop-ups are, on a click or
+ * without one. */
 static WebKitWebView *create(WebKitWebView *web, WebKitNavigationAction *action, gpointer data)
 {
     (void)web;
     SwPage *page = data;
     WebKitURIRequest *request = webkit_navigation_action_get_request(action);
     char *where = one_line(request ? webkit_uri_request_get_uri(request) : "");
-    page_event(page, "open\t%s", where);
+    int link = webkit_navigation_action_get_navigation_type(action) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED;
+    page_event(page, "open\t%s\t%s", where, link ? "link" : "script");
     g_free(where);
     return NULL;
 }
