@@ -15,6 +15,11 @@
 //!   a page opened from an address an ad list names (a file host, a link
 //!   shortener) showed "content blocked" in its place, and a download
 //!   button opening such a window did nothing;
+//! - `*$script,3p,domain=host.example`: an address of any kind, where the
+//!   rule names its sites (uBlock Origin blocks every other site's
+//!   scripts so on a file host whose own pages draw a click trap over the
+//!   download button); `denyallow=google.com|gstatic.com`: those let
+//!   alone (the robot check the next page asks for);
 //! - `@@…`: an exception, the rules before it not applied (all exceptions
 //!   come after every block, as WebKit reads its list in order);
 //! - `##.ad-box`, `example.com##.banner`: parts of a page hidden;
@@ -145,7 +150,8 @@ pub fn convert(list: &str) -> (String, usize) {
     }
     rules.extend(blocks);
     rules.extend(exceptions);
-    let count = rules.len();
+    // A block with sites let alone after it (`denyallow`) is several.
+    let count = rules.iter().map(|rule| rule.matches("{\"trigger\":").count()).sum();
     (format!("[{}]", rules.join(",\n")), count)
 }
 
@@ -269,6 +275,8 @@ fn network(line: &str) -> Option<(String, bool)> {
     let mut kinds: Vec<&str> = Vec::new();
     let mut not_kinds: Vec<&str> = Vec::new();
     let mut whole_page = false;
+    let mut on_sites = false;
+    let mut allowed: Vec<&str> = Vec::new();
     for option in options.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         let (not, name) = match option.strip_prefix('~') {
             Some(name) => (true, name),
@@ -285,11 +293,15 @@ fn network(line: &str) -> Option<(String, bool)> {
             }
             "match-case" => trigger.push("\"url-filter-is-case-sensitive\":true".to_string()),
             "document" | "doc" if exception && !not => whole_page = true,
+            _ if name.starts_with("denyallow=") && !not => {
+                allowed.extend(name["denyallow=".len()..].split('|').filter(|d| !d.is_empty()));
+            }
             _ if name.starts_with("domain=") => {
                 let (on, off) = domains_of(&name["domain=".len()..])?;
                 // WebKit takes one or the other; where both are said,
                 // the sites it is on.
                 if !on.is_empty() {
+                    on_sites = true;
                     trigger.push(format!("\"if-domain\":{}", list_of(&on)));
                 } else if !off.is_empty() {
                     trigger.push(format!("\"unless-domain\":{}", list_of(&off)));
@@ -327,13 +339,28 @@ fn network(line: &str) -> Option<(String, bool)> {
             true,
         ));
     }
-    let filter = url_filter(pattern)?;
-    trigger.insert(0, format!("\"url-filter\":{}", quoted(&filter)));
-    let action = if exception { "ignore-previous-rules" } else { "block" };
-    Some((
-        format!("{{\"trigger\":{{{}}},\"action\":{{\"type\":\"{action}\"}}}}", trigger.join(",")),
-        exception,
-    ))
+    // Any address, on the sites it names alone: everywhere, it would
+    // block all.
+    let filter = match url_filter(pattern) {
+        Some(filter) => filter,
+        None if on_sites && pattern.trim_matches('*').is_empty() => ".*".to_string(),
+        None => return None,
+    };
+    let rule = |filter: &str, action: &str| {
+        let mut trigger = trigger.clone();
+        trigger.insert(0, format!("\"url-filter\":{}", quoted(filter)));
+        format!("{{\"trigger\":{{{}}},\"action\":{{\"type\":\"{action}\"}}}}", trigger.join(","))
+    };
+    if exception {
+        return (allowed.is_empty()).then(|| (rule(&filter, "ignore-previous-rules"), true));
+    }
+    // The sites `denyallow` names let alone right after it, on the same
+    // pages, for the same kinds.
+    let mut rules = vec![rule(&filter, "block")];
+    for site in allowed {
+        rules.push(rule(&url_filter(&format!("||{site}^"))?, "ignore-previous-rules"));
+    }
+    Some((rules.join(",\n"), false))
 }
 
 /// WebKit's kinds of thing a page loads: what a rule that names none
@@ -498,6 +525,24 @@ mod tests {
         assert!(network("/ads[0-9]+\\.js/").is_none());
         assert!(network("*").is_none());
         assert!(network("||ünicode.com^").is_none());
+    }
+
+    #[test]
+    fn a_file_host_has_other_sites_scripts_blocked_but_those_it_lets_alone() {
+        let (json, count) = convert("*$script,3p,denyallow=google.com|gstatic.com,domain=datanodes.to\n*$script\n$3p\n");
+        assert_eq!(count, 3);
+        let rules: Vec<&str> = json.trim_matches(|c| c == '[' || c == ']').split(",\n").collect();
+        assert_eq!(
+            rules[0],
+            "{\"trigger\":{\"url-filter\":\".*\",\"load-type\":[\"third-party\"],\"if-domain\":[\"*datanodes.to\"],\"resource-type\":[\"script\"]},\"action\":{\"type\":\"block\"}}"
+        );
+        assert_eq!(
+            rules[1],
+            "{\"trigger\":{\"url-filter\":\"^[^:]+://+([^:/]+\\\\.)?google\\\\.com[^a-zA-Z0-9_.%-]\",\"load-type\":[\"third-party\"],\"if-domain\":[\"*datanodes.to\"],\"resource-type\":[\"script\"]},\"action\":{\"type\":\"ignore-previous-rules\"}}"
+        );
+        assert!(rules[2].contains("gstatic"));
+        // An exception that lets sites alone is not one WebKit can say.
+        assert!(network("@@*$script,denyallow=x.com,domain=a.com").is_none());
     }
 
     #[test]
