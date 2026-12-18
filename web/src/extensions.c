@@ -8,14 +8,21 @@
  * compiled once into a store in the data folder (WebKit's
  * WebKitUserContentFilterStore), and loaded from there at each start
  * after: compiling a list as long as EasyList takes seconds.
+ *
+ * A blocker's scriptlets (scriptlets.rs's table) are a file of their own
+ * in the data folder's "scriptlets", ID.tsv while the blocker is on and
+ * ID.tsv.off while it is off, which every page's process reads
+ * (webprocess.c).
  */
 
 #include "extensions.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 static WebKitUserContentManager *content;
 static WebKitUserContentFilterStore *store;
+static char *scriptlets;
 
 /* What each blocker is doing, by its id: "compiling", "on", "missing"
  * (not in the store) or "failed WHY". */
@@ -38,6 +45,55 @@ void extensions_start(const char *data_dir)
     char *folder = g_build_filename(data_dir, "content-blockers", NULL);
     store = webkit_user_content_filter_store_new(folder);
     g_free(folder);
+    scriptlets = g_build_filename(data_dir, "scriptlets", NULL);
+    g_mkdir_with_parents(scriptlets, 0700);
+}
+
+const char *extensions_scriptlets(void)
+{
+    return scriptlets;
+}
+
+/* The blocker `id`'s scriptlet table, on (`ending` "") or off (".off"). */
+static char *scriptlets_file(const char *id, const char *ending)
+{
+    char *name = g_strdup_printf("%s.tsv%s", id, ending);
+    char *path = g_build_filename(scriptlets, name, NULL);
+    g_free(name);
+    return path;
+}
+
+/* The blocker `id`'s scriptlets on or off: its table moved to the name
+ * pages read, or away from it. A move, so a page's process never reads
+ * half a table, and the folder's time changes, by which they know to
+ * read it again. */
+static void scriptlets_on(const char *id, int on)
+{
+    if (!scriptlets)
+        return;
+    char *read = scriptlets_file(id, ""), *kept = scriptlets_file(id, ".off");
+    if (on)
+        g_rename(kept, read);
+    else
+        g_rename(read, kept);
+    g_free(read);
+    g_free(kept);
+}
+
+void sw_scriptlets_save(const char *id, const char *table)
+{
+    if (!scriptlets)
+        return;
+    char *path = scriptlets_file(id, ""), *off = scriptlets_file(id, ".off");
+    char *part = g_strdup_printf("%s.part", path);
+    g_unlink(off);
+    if (!*table)
+        g_unlink(path);
+    else if (g_file_set_contents(part, table, -1, NULL))
+        g_rename(part, path);
+    g_free(part);
+    g_free(off);
+    g_free(path);
 }
 
 static void set_state(const char *id, const char *state)
@@ -97,6 +153,7 @@ void sw_rules_load(const char *id)
         return;
     }
     set_state(id, "compiling");
+    scriptlets_on(id, 1);
     webkit_user_content_filter_store_load(store, id, NULL, rules_loaded, g_strdup(id));
 }
 
@@ -120,6 +177,7 @@ static void rules_removed(GObject *source, GAsyncResult *result, gpointer data)
 void sw_rules_remove(const char *id)
 {
     webkit_user_content_manager_remove_filter_by_id(extensions_content(), id);
+    sw_scriptlets_save(id, "");
     if (states)
         g_hash_table_remove(states, id);
     if (store)
@@ -129,6 +187,7 @@ void sw_rules_remove(const char *id)
 void sw_rules_off(const char *id)
 {
     webkit_user_content_manager_remove_filter_by_id(extensions_content(), id);
+    scriptlets_on(id, 0);
     if (states)
         g_hash_table_remove(states, id);
 }

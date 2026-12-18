@@ -1,5 +1,7 @@
 """A server for downloads_test.c and blockers_test.c: /picture, a page
-showing /pic.png; /popups, a link and a script opening windows; /file.bin, 3 MB whose every byte is its
+showing /pic.png; /popups, a link and a script opening windows;
+/scriptlets, a page whose scripts say what scriptlets_test.c's
+scriptlets changed for them; /file.bin, 3 MB whose every byte is its
 offset's low byte, sent slowly (64 KB every 50 ms) so that a download is
 still going when the test pauses it, with Range answered (206) as a
 server that lets a download go on does. Prints its port, then serves."""
@@ -17,6 +19,20 @@ PNG = bytes.fromhex(
     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082"
 )
 
+# Each script says what it saw in window.seen, as scriptlets_test.c reads
+# it: the page's own, run after the scriptlets.
+SCRIPTLETS_PAGE = b"""<!doctype html><html><body><div id=b disabled class=dl>x</div>
+<script>window.seen = {}; window.adBlock = true; seen.set = String(window.adBlock);</script>
+<script>seen.aopr = 'ran'; var x = window.adProbe; seen.aopr = 'not stopped';</script>
+<script>seen.acs = 'ran'; var y = atob(String.fromCharCode(89, 81, 61, 61)); seen.acs = 'not stopped';</script>
+<script>var w = window.open('https://ads.example/pop'); seen.nowoif = w === null ? 'null' : typeof w;</script>
+<script>document.addEventListener('click', function pop() { seen.aeld = 'listened'; });
+document.dispatchEvent(new Event('click')); seen.aeld = seen.aeld || 'defused';</script>
+<script>setTimeout(function adCheck() { seen.nostif = 'ran'; }, 10);</script>
+<script>seen.json = Object.keys(JSON.parse('{"ads": 1, "keep": 2}')).join(',');</script>
+<script>fetch('/ad-beacon').then(function (r) { return r.text(); }).then(function (t) { seen.fetch = 'got ' + t.length; });</script>
+</body></html>"""
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -28,6 +44,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(PNG)))
             self.end_headers()
             self.wfile.write(PNG)
+            return
+        if self.path == "/scriptlets":
+            # scriptlets_test.c's: what each scriptlet is to change, as the
+            # page's own scripts would see it.
+            page = SCRIPTLETS_PAGE
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
+        if self.path == "/ad-beacon":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"beacon")
             return
         if self.path == "/popups":
             # blockers_test.c's: a link opening in a new window on the

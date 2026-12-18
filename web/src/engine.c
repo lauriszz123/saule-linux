@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -1808,6 +1809,22 @@ int sw_start(const char *data_dir, const char *cache_dir, const char *downloads,
         NULL));
     if (pressure)
         webkit_memory_pressure_settings_free(pressure);
+    /* Web's process extension (webprocess.c) in "extensions" beside this
+     * library, and its scriptlets (scriptlets.js): it runs the blockers'
+     * scriptlets on the sites they name. */
+    Dl_info self;
+    if (dladdr((void *)sw_start, &self) && self.dli_fname) {
+        char *here = g_path_get_dirname(self.dli_fname);
+        char *extensions = g_build_filename(here, "extensions", NULL);
+        char *library = g_build_filename(here, "scriptlets.js", NULL);
+        const char *tables = extensions_scriptlets();
+        webkit_web_context_set_web_process_extensions_directory(the_context, extensions);
+        webkit_web_context_set_web_process_extensions_initialization_user_data(the_context,
+            g_variant_new("(ss)", tables ? tables : "", library));
+        g_free(library);
+        g_free(extensions);
+        g_free(here);
+    }
     /* Under 1.5 GB, no pages kept whole for Back and a small memory cache:
      * a page kept for Back is a whole page's memory more. */
     webkit_web_context_set_cache_model(the_context,

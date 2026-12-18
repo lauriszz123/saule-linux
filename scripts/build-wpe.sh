@@ -168,11 +168,27 @@ engine() {
             -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lsoup-3.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
             -Wl,-z,defs -Wl,--as-needed
     strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
+    # The process extension WebKit loads into each page's process, beside
+    # the engine (webprocess.c), and the scriptlets it runs.
+    mkdir -p "$out/usr/lib/x86_64-linux-gnu/saule-web/extensions"
+    bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
+        --bind "$root" / --dev /dev --proc /proc --tmpfs /tmp \
+        --ro-bind "$web" /web --bind "$out" /out \
+        --setenv PATH /usr/bin:/usr/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+        --chdir /tmp \
+        gcc -shared -fPIC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
+            -I/out/usr/include/wpe-webkit-2.0 -I/usr/include/libsoup-3.0 \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+            /web/webprocess.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/extensions/libsaule-web-scriptlets.so \
+            -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lgobject-2.0 -lglib-2.0 \
+            -Wl,-z,defs -Wl,--as-needed
+    strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/extensions/libsaule-web-scriptlets.so"
+    command install -m 0644 "$web/scriptlets.js" "$out/usr/lib/x86_64-linux-gnu/saule-web/scriptlets.js"
     echo "engine: $out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
 }
 
 # web/tests/video_test.c and memory_test.c, against the tree the engine is
-# built in; then files_test.c, downloads_test.c, blockers_test.c and cursor_test.c, on the engine and
+# built in; then files_test.c, downloads_test.c, blockers_test.c, scriptlets_test.c and cursor_test.c, on the engine and
 # WebKit as installed in $out (WebKit's processes where the library looks
 # for them).
 test_engine() {
@@ -216,6 +232,11 @@ test_engine() {
             /web/tests/blockers_test.c -o /tmp/blockers_test \
             /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
             /tmp/blockers_test &&
+            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
+            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+            /web/tests/scriptlets_test.c -o /tmp/scriptlets_test \
+            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
+            /tmp/scriptlets_test &&
             gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             /web/tests/cursor_test.c -o /tmp/cursor_test \

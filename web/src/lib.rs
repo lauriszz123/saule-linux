@@ -32,6 +32,7 @@ use saule_sdk::prelude::*;
 
 mod filters;
 mod popups;
+mod scriptlets;
 
 saule_sdk::saule_package! {
     name = "webengine",
@@ -398,7 +399,10 @@ fn add_blocker(id: String, path: String) -> i64 {
     if count > 0 {
         call_texts(c"sw_rules_save", &[&id, &json], None);
     }
-    count as i64
+    // Its scriptlets, for Web's process extension (scriptlets.rs).
+    let (table, scriptlets) = scriptlets::table(&list);
+    call_texts(c"sw_scriptlets_save", &[&id, &table], None);
+    (count + scriptlets) as i64
 }
 
 /// The blocker `id`, compiled before, on every page again (at a start).
