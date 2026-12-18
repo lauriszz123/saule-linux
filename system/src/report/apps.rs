@@ -166,7 +166,9 @@ const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600)
 /// each home in `homes`: Flatpak apps' own folders (`.var/app/ID/…`,
 /// Epic Games' launcher's `logs/`), and Proton's (`steam-ID.log` in the
 /// home, written with `PROTON_LOG=1`; the note Epic's umu shim leaves
-/// of each launch, in the app's cache folder).
+/// of each launch, in the app's cache folder), and RecompLauncher's: its
+/// trail, and what each game it starts writes in the game's folder
+/// under `~/Games`, a crash's last words among it.
 pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     for home in fs::read_dir(homes).into_iter().flatten().flatten() {
@@ -175,6 +177,8 @@ pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
         for app in fs::read_dir(home.join(".var/app")).into_iter().flatten().flatten() {
             logs_in(&app.path(), 0, 6, now, &mut found);
         }
+        logs_in(&home.join(".local/share/com.recomplauncher.app"), 0, 0, now, &mut found);
+        logs_in(&home.join("Games"), 0, 4, now, &mut found);
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut text = String::new();
@@ -289,6 +293,12 @@ mod tests {
         let cache = base.join("lrc/.var/app/com.epicgames.launcher/cache/com.epicgames.eglv2");
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("umu-shim.log"), "egl-umu-shim: umu-run PROTONPATH=UMU-Latest\n").unwrap();
+        let game = base.join("lrc/Games/Recomp Library/longshot/builds/default");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("game.log"), "renderer: device lost\n").unwrap();
+        let trail = base.join("lrc/.local/share/com.recomplauncher.app");
+        fs::create_dir_all(&trail).unwrap();
+        fs::write(trail.join("launcher-trail.log"), "Longshot closed unexpectedly\n").unwrap();
         fs::create_dir_all(base.join("lrc/.var/app/x/pfx")).unwrap();
         fs::write(base.join("lrc/.var/app/x/pfx/wine.log"), "inside the prefix\n").unwrap();
         let now = std::time::SystemTime::now();
@@ -298,6 +308,7 @@ mod tests {
         assert!(text.contains("could not load kernel32.dll"));
         assert!(text.contains("egl-umu-shim: umu-run PROTONPATH=UMU-Latest"));
         assert!(!text.contains("inside the prefix"));
+        assert!(text.contains("renderer: device lost") && text.contains("Longshot closed unexpectedly"));
         // A day later, none of them is recent.
         let later = now + std::time::Duration::from_secs(24 * 3600);
         assert_eq!(recent_logs(&base, later), "no app wrote a log lately\n");
