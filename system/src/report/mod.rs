@@ -361,6 +361,11 @@ fn gather(notes: &str) -> String {
             let _ = writeln!(text, "cpu0 {field} {value}");
         }
     }
+    // How hot it is, and what holds its speed back (`heat.rs`).
+    text.push_str(&crate::heat::report(
+        Path::new(crate::heat::THERMAL),
+        Path::new("/sys/devices/system/cpu"),
+    ));
     // Each disk's request order (the one in use is in brackets), and
     // whether the multi-generational LRU is on (init's `standing.rs` and
     // `swap.rs`).

@@ -25,7 +25,7 @@
 //! it.
 //!
 //!   2026-12-08 01:05 battery 25% discharging 1968 mA 3.52 V 6.9 W;
-//!     screen on 75%; processor 12% busy, disks 1%, 640 MHz; memory 420 MB
+//!     screen on 75%; processor 12% busy, disks 1%, 640 MHz, 54 °C; memory 420 MB
 //!     available, swap 181 MB; pressure cpu 3.1% memory 0.5% io 1.2%;
 //!     wakeups 812/s: GDIX1001:00 300, i915 200, LOC 150; busiest:
 //!     session 7.1%, saule-wayland 3.2%; usb 3
@@ -75,6 +75,10 @@ fn run() {
     let mut minute_irqs = interrupts(&read("/proc/interrupts"));
     let mut minute_procs = processes(Path::new("/proc"));
     let mut speeds: Vec<f64> = Vec::new();
+    // The hottest the processor was over the minute, and what held it
+    // back at any of its ticks (`heat.rs`).
+    let mut hottest_c: Option<f64> = None;
+    let mut held: u64 = 0;
     let mut ticks = 0;
     let mut wall = now();
     let mut battery_before = battery(Path::new(SUPPLIES));
@@ -136,6 +140,10 @@ fn run() {
         if let Some(speed) = speed(Path::new(CPUS)) {
             speeds.push(speed);
         }
+        if let Some(c) = crate::heat::processor(Path::new(crate::heat::THERMAL)) {
+            hottest_c = Some(hottest_c.map_or(c, |most| most.max(c)));
+        }
+        held |= crate::heat::limit_reasons().unwrap_or(0) & 0xFFFF;
         ticks += 1;
         if ticks < LINE_EVERY {
             continue;
@@ -153,6 +161,8 @@ fn run() {
             screen: &screen(Path::new(BACKLIGHT)),
             stat: shares(&minute_stat, &stat),
             speed: average(&speeds),
+            heat: hottest_c,
+            held,
             memory: &read("/proc/meminfo"),
             pressure: &pressure(),
             wakeups: &wakeups(&minute_irqs, &irqs, seconds),
@@ -181,6 +191,8 @@ fn run() {
         minute_procs = procs;
         battery_before = battery_now;
         speeds.clear();
+        hottest_c = None;
+        held = 0;
     }
 }
 
@@ -546,6 +558,8 @@ struct Minute<'a> {
     screen: &'a str,
     stat: (f64, f64),
     speed: f64,
+    heat: Option<f64>,
+    held: u64,
     memory: &'a str,
     pressure: &'a str,
     wakeups: &'a str,
@@ -562,6 +576,13 @@ fn minute(m: &Minute) -> String {
     let _ = write!(line, "; processor {:.0}% busy, disks {:.0}%", m.stat.0, m.stat.1);
     if m.speed > 0.0 {
         let _ = write!(line, ", {:.0} MHz", m.speed);
+    }
+    if let Some(c) = m.heat {
+        let _ = write!(line, ", {c:.0} °C");
+    }
+    let held = crate::heat::reasons(m.held, 0);
+    if !held.is_empty() {
+        let _ = write!(line, ", held back by {held}");
     }
     let kb = |name: &str| -> Option<u64> {
         m.memory

@@ -74,6 +74,7 @@ mod devices;
 mod disks;
 mod files;
 mod form;
+mod heat;
 mod graphics;
 mod login;
 mod network;
