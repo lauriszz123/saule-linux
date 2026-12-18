@@ -760,10 +760,14 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
     if let Some(zone) = system::zone() {
         command.env("TZ", zone);
     }
-    // Caches stay in memory when the home is on the disk: see
-    // `session::command_for`.
+    // With the home on the disk, caches are beside it, but for Saule apps'
+    // unpacked libraries: see `person::caches`.
     if home != person.home && person.home.is_dir() {
-        command.env("XDG_CACHE_HOME", person.home.join(".cache"));
+        let caches = person::caches(&home, &person.home, person.uid, person.gid);
+        command.env(
+            "XDG_CACHE_HOME",
+            caches.unwrap_or_else(|| person.home.join(".cache")),
+        );
     }
     // The bridge running: where Linux apps' windows go, for what is
     // started from this app (a terminal's shell, its commands).

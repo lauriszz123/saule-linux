@@ -224,6 +224,34 @@ pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
     home
 }
 
+/// Where the person's apps keep their caches (`XDG_CACHE_HOME`), with the
+/// home `home` on the data disk: beside it, where a cache outlasts a
+/// restart and takes no memory. A game's prepared shaders are an hour's
+/// work and gigabytes (#158). Saule apps unpack their libraries into
+/// `saule` there, which is linked to `memory`: one a power cut left
+/// half-written on the disk would be trusted on every start after.
+/// `None` when that can't be made: the caches then stay in memory.
+pub fn caches(home: &Path, memory: &Path, uid: libc::uid_t, gid: libc::gid_t) -> Option<PathBuf> {
+    let disk = home.join(".cache");
+    let unpacked = memory.join(".cache/saule");
+    for folder in [&disk, &memory.join(".cache"), &unpacked] {
+        fs::create_dir_all(folder).ok()?;
+        account::chown(folder, uid, gid).ok()?;
+    }
+    let link = disk.join("saule");
+    let linked = fs::read_link(&link).is_ok_and(|to| to == unpacked);
+    if !linked {
+        match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&link).ok()?,
+            Ok(_) => fs::remove_file(&link).ok()?,
+            Err(_) => {}
+        }
+        std::os::unix::fs::symlink(&unpacked, &link).ok()?;
+        std::os::unix::fs::lchown(&link, Some(uid), Some(gid)).ok()?;
+    }
+    Some(disk)
+}
+
 /// Let others pass through `folder` and, for the last of a path, read what
 /// its own files allow; what it says otherwise is kept.
 fn passable(folder: &Path) -> std::io::Result<()> {
@@ -369,6 +397,29 @@ mod tests {
     fn put(path: PathBuf, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn caches_are_kept_on_the_disk_but_saule_apps_unpack_into_memory() {
+        let (homes, uid) = homes("caches");
+        let gid = fs::metadata(&homes).unwrap().gid();
+        let (disk, memory) = (homes.join("data/ada"), homes.join("memory/ada"));
+        // Left from before: a folder where the link goes.
+        put(disk.join(".cache/saule/apps/old/x"), "x");
+        put(disk.join(".cache/mesa_shader_cache/a"), "a");
+
+        assert_eq!(caches(&disk, &memory, uid, gid), Some(disk.join(".cache")));
+        let link = disk.join(".cache/saule");
+        assert_eq!(fs::read_link(&link).unwrap(), memory.join(".cache/saule"));
+        assert!(memory.join(".cache/saule").is_dir());
+        assert!(!memory.join(".cache/saule/apps/old").exists());
+        assert!(disk.join(".cache/mesa_shader_cache/a").exists());
+
+        // Every start after: the same, and what was unpacked is kept.
+        put(memory.join(".cache/saule/apps/new/x"), "x");
+        assert_eq!(caches(&disk, &memory, uid, gid), Some(disk.join(".cache")));
+        assert!(link.join("apps/new/x").exists());
+        let _ = fs::remove_dir_all(&homes);
     }
 
     #[test]

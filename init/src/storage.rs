@@ -20,6 +20,8 @@
 //! The session gets `SAULE_DATA=/data`, and its home in `/data/home/<user>`:
 //! what it keeps there (its settings in `~/.config/saule`) is kept. Its
 //! caches are not: they stay in memory (`XDG_CACHE_HOME`, see `session.rs`).
+//! The person's apps keep theirs on the disk, but for Saule apps' unpacked
+//! libraries (`person::caches`).
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
