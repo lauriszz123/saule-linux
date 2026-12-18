@@ -168,7 +168,8 @@ const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600)
 /// home, written with `PROTON_LOG=1`; the note Epic's umu shim leaves
 /// of each launch, in the app's cache folder), and RecompLauncher's: its
 /// trail, and what each game it starts writes in the game's folder
-/// under `~/Games`, a crash's last words among it.
+/// under `~/Games` or its profile (Longshot's `longshot_log.txt`), a
+/// crash's last words among it.
 pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     for home in fs::read_dir(homes).into_iter().flatten().flatten() {
@@ -178,7 +179,9 @@ pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
             logs_in(&app.path(), 0, 6, now, &mut found);
         }
         logs_in(&home.join(".local/share/com.recomplauncher.app"), 0, 0, now, &mut found);
-        logs_in(&home.join("Games"), 0, 4, now, &mut found);
+        logs_in(&home.join("Games"), 0, 6, now, &mut found);
+        // Longshot (a game RecompLauncher builds) keeps longshot_log.txt in its profile.
+        logs_in(&home.join(".config/Longshot"), 0, 3, now, &mut found);
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut text = String::new();
@@ -213,7 +216,7 @@ fn logs_in(
             if depth < deepest && name != "pfx" && name != "drive_c" {
                 logs_in(&path, depth + 1, deepest, now, found);
             }
-        } else if kind.is_file() && path.extension().is_some_and(|e| e == "log") {
+        } else if kind.is_file() && is_log(&path) {
             let Ok(changed) = entry.metadata().and_then(|m| m.modified()) else { continue };
             let recent = now.duration_since(changed).map(|age| age <= LOG_WITHIN).unwrap_or(true);
             if recent {
@@ -221,6 +224,12 @@ fn logs_in(
             }
         }
     }
+}
+
+/// A log by its name: `game.log`, or `longshot_log.txt` and the like.
+fn is_log(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name.ends_with(".log") || name.ends_with("log.txt")
 }
 
 #[cfg(test)]
@@ -296,6 +305,13 @@ mod tests {
         let game = base.join("lrc/Games/Recomp Library/longshot/builds/default");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join("game.log"), "renderer: device lost\n").unwrap();
+        let diagnostics = base.join("lrc/Games/Recomp Library/longshot/builds/default/diagnostics/logs");
+        fs::create_dir_all(&diagnostics).unwrap();
+        fs::write(diagnostics.join("longshot_log.txt"), "vk: status: 3900 of 4096 MB\n").unwrap();
+        let profile = base.join("lrc/.config/Longshot/logs");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("longshot_log.txt"), "boot: started\n").unwrap();
+        fs::write(profile.join("notes.txt"), "not a log\n").unwrap();
         let trail = base.join("lrc/.local/share/com.recomplauncher.app");
         fs::create_dir_all(&trail).unwrap();
         fs::write(trail.join("launcher-trail.log"), "Longshot closed unexpectedly\n").unwrap();
@@ -309,6 +325,8 @@ mod tests {
         assert!(text.contains("egl-umu-shim: umu-run PROTONPATH=UMU-Latest"));
         assert!(!text.contains("inside the prefix"));
         assert!(text.contains("renderer: device lost") && text.contains("Longshot closed unexpectedly"));
+        assert!(text.contains("vk: status: 3900 of 4096 MB") && text.contains("boot: started"));
+        assert!(!text.contains("not a log"));
         // A day later, none of them is recent.
         let later = now + std::time::Duration::from_secs(24 * 3600);
         assert_eq!(recent_logs(&base, later), "no app wrote a log lately\n");
