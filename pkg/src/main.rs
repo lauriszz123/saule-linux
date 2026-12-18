@@ -53,7 +53,10 @@ use layout::Layout;
 
 const RELEASE: &str = "resolute";
 const SUITES: [&str; 3] = ["resolute", "resolute-updates", "resolute-security"];
-const COMPONENTS: [&str; 2] = ["main", "universe"];
+/// Ubuntu's sections, as its own installs have them: multiverse among
+/// them for what is free to give but not free software (RAR's unpacker,
+/// which 7-Zip and Files need for a .rar).
+const COMPONENTS: [&str; 3] = ["main", "universe", "multiverse"];
 
 struct Options {
     root: Option<PathBuf>,

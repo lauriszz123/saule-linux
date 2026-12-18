@@ -25,8 +25,9 @@ ca-certificates gnupg
 # Seeing what the computer is doing
 htop lsof strace pciutils usbutils lm-sensors dmidecode
 
-# Files, archives and disks
-file tree zip unzip 7zip zstd ripgrep fd-find jq bsdextrautils
+# Files, archives and disks (7zip-rar: RAR for 7-Zip, which Files unpacks
+# with; unrar for apps such as xarchiver; both from multiverse)
+file tree zip unzip 7zip 7zip-rar unrar zstd ripgrep fd-find jq bsdextrautils
 exfatprogs dosfstools ntfs-3g parted
 
 # Programming
