@@ -17,6 +17,10 @@ libc = "0.2"
 # SVG without its text, which app icons do not have.
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
+[dev-dependencies]
+# The X11 app of the end-to-end tests (tests/).
+x11rb = "0.13"
+
 [profile.release]
 opt-level = 2
 lto = "thin"

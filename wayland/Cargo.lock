@@ -716,6 +716,7 @@ dependencies = [
  "resvg",
  "saule-ipc",
  "smithay",
+ "x11rb",
 ]
 
 [[package]]

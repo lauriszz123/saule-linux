@@ -443,12 +443,7 @@ impl Display {
     /// ("lt,us"), from its settings (`saule.wm`); else the one the system
     /// was installed with; else none ("").
     pub fn layouts(&mut self) -> String {
-        let asked = self.looper.connect("saule.wm").ok().and_then(|wm| {
-            let reply = self.looper.call(&mut self.inbox, wm, ROOT, "options", Vec::new()).ok();
-            self.looper.close(wm);
-            let Some(Wire::Record { fields, .. }) = reply?.into_iter().next() else {
-                return None;
-            };
+        let asked = self.ask_wm("options").and_then(|fields| {
             fields.into_iter().find_map(|(name, value)| match (name.as_str(), value) {
                 ("keyboardLayouts", Wire::Str(text)) if !text.trim().is_empty() => Some(text),
                 _ => None,
@@ -458,6 +453,30 @@ impl Display {
             .or_else(|| std::fs::read_to_string("/data/system/keyboard").ok())
             .map(|text| text.trim().to_string())
             .unwrap_or_default()
+    }
+
+    /// The screen's size in its own pixels, which windows' sizes are in
+    /// too, from the window manager (`saule.wm`). None where it does not
+    /// say.
+    pub fn screen(&mut self) -> Option<(i32, i32)> {
+        let fields = self.ask_wm("about")?;
+        let side = |wanted: &str| {
+            let (_, value) = fields.iter().find(|(name, _)| name == wanted)?;
+            int(value).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0)
+        };
+        Some((side("screenWidth")?, side("screenHeight")?))
+    }
+
+    /// The record the window manager's own service answers `method` with,
+    /// by field.
+    fn ask_wm(&mut self, method: &str) -> Option<Vec<(String, Wire)>> {
+        let wm = self.looper.connect("saule.wm").ok()?;
+        let reply = self.looper.call(&mut self.inbox, wm, ROOT, method, Vec::new()).ok();
+        self.looper.close(wm);
+        match reply?.into_iter().next() {
+            Some(Wire::Record { fields, .. }) => Some(fields),
+            _ => None,
+        }
     }
 
     /// The display server's clipboard: what every Saule app copied last.

@@ -92,6 +92,9 @@ const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/
 /// draws at it until then.
 const FIRST_SIZE: (i32, i32) = (800, 560);
 
+/// The screen apps are told of until the window manager says its size.
+const SCREEN: (i32, i32) = (1920, 1080);
+
 pub struct Window {
     pub key: u64,
     pub toplevel: Shell,
@@ -285,6 +288,8 @@ pub struct State {
     gpu_on: bool,
     #[allow(dead_code)]
     pub output: Output,
+    /// The screen's own size, as the window manager last said (`fit_screen`).
+    screen: (i32, i32),
     pub display: saule::Display,
     pub windows: Vec<Window>,
     /// X11 apps' windows (`x11.rs`).
@@ -316,10 +321,20 @@ pub struct State {
 /// How long after the last of a pinch it is over.
 const PINCH_OVER: std::time::Duration = std::time::Duration::from_millis(150);
 
+fn screen_mode(size: (i32, i32)) -> smithay::output::Mode {
+    smithay::output::Mode { size: size.into(), refresh: 60_000 }
+}
+
+/// The size of the screen X11 apps are told of: the real one's, larger
+/// where a window is.
+fn screen_for(screen: (i32, i32), windows: impl Iterator<Item = (i32, i32)>) -> (i32, i32) {
+    windows.fold(screen, |(w, h), (ww, wh)| (w.max(ww), h.max(wh)))
+}
+
 impl State {
     /// `gpu`: the render device apps are to draw on, where they draw on
     /// the chip (`gpu::decide`); None where they draw on the processor.
-    pub fn new(dh: &DisplayHandle, display: saule::Display, layout: &str, gpu: Option<libc::dev_t>) -> State {
+    pub fn new(dh: &DisplayHandle, mut display: saule::Display, layout: &str, gpu: Option<libc::dev_t>) -> State {
         let compositor = CompositorState::new::<State>(dh);
         let xdg = XdgShellState::new::<State>(dh);
         let shm = ShmState::new::<State>(dh, vec![]);
@@ -365,10 +380,8 @@ impl State {
             },
         );
         let _ = output.create_global::<State>(dh);
-        let mode = smithay::output::Mode {
-            size: (1024, 600).into(),
-            refresh: 60_000,
-        };
+        let screen = display.screen().unwrap_or(SCREEN);
+        let mode = screen_mode(screen);
         output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
         output.set_preferred(mode);
         State {
@@ -389,6 +402,7 @@ impl State {
             dmabuf_global,
             gpu_on,
             output,
+            screen,
             display,
             windows: Vec::new(),
             x11: crate::x11::X11::default(),
@@ -568,6 +582,7 @@ impl State {
                         Shell::Xdg(toplevel) => toplevel,
                         Shell::X11(window) => {
                             let _ = window.configure(Rectangle::new((0, 0).into(), (w as i32, h as i32).into()));
+                            self.fit_screen();
                             return;
                         }
                     };
@@ -974,6 +989,33 @@ impl State {
         shown.title = title;
         self.windows.push(shown);
         self.x11_named(&window);
+        // Asked again with each window: the screen may have been turned,
+        // or be another by now.
+        if let Some(screen) = self.display.screen() {
+            self.screen = screen;
+        }
+        self.fit_screen();
+    }
+
+    /// Tell apps of a screen as large as the real one, or as the largest
+    /// X11 window where that is larger. X keeps the pointer within its
+    /// screen, and every X11 window is at that screen's corner: in one
+    /// reaching past it, all beyond would be clicked at the screen's edge.
+    fn fit_screen(&mut self) {
+        let windows = self.windows.iter().filter_map(|w| match &w.toplevel {
+            Shell::X11(window) => Some(window.geometry().size),
+            Shell::Xdg(_) => None,
+        });
+        let mode = screen_mode(screen_for(self.screen, windows.map(|size| (size.w, size.h))));
+        let before = self.output.current_mode();
+        if before == Some(mode) {
+            return;
+        }
+        self.output.change_current_state(Some(mode), None, None, None);
+        self.output.set_preferred(mode);
+        if let Some(before) = before {
+            self.output.delete_mode(before);
+        }
     }
 
     /// The window an X11 window over another (a menu, a tooltip) is drawn
@@ -1013,6 +1055,7 @@ impl State {
         if let Some(at) = self.x11_at(window) {
             let gone = self.windows.remove(at);
             self.display.close(gone.key);
+            self.fit_screen();
             return;
         }
         for w in &mut self.windows {
