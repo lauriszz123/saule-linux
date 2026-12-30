@@ -601,3 +601,33 @@ mod tests {
         assert_eq!(words("printf 100%%"), ["printf", "100%"]);
     }
 }
+
+/// What an app that has no entry is called, from what its window says it is:
+/// the last part of a name such as `com.mojang.minecraft`, which a game
+/// opened by its launcher gives; anything else as it is.
+pub fn name_from(said: &str) -> String {
+    let parts: Vec<&str> = said.split('.').collect();
+    let part = |p: &&str| {
+        p.starts_with(|c: char| c.is_ascii_alphabetic())
+            && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if parts.len() < 3 || !parts.iter().all(part) {
+        return said.to_string();
+    }
+    let last = parts[parts.len() - 1];
+    last[..1].to_uppercase() + &last[1..]
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name_from;
+
+    #[test]
+    fn an_app_without_an_entry_is_called_by_the_end_of_its_identifier() {
+        assert_eq!(name_from("com.mojang.minecraft"), "Minecraft");
+        assert_eq!(name_from("Minecraft* 1.20.1"), "Minecraft* 1.20.1");
+        assert_eq!(name_from("game.x86_64"), "game.x86_64");
+        assert_eq!(name_from("Launcher"), "Launcher");
+        assert_eq!(name_from(""), "");
+    }
+}

@@ -301,13 +301,15 @@ pub struct State {
     /// X11 apps' windows (`x11.rs`).
     pub x11: crate::x11::X11,
     pub xwayland_shell: XWaylandShellState,
-    start: Instant,
+    pub(crate) start: Instant,
     /// Copied text on its way from an app, read as it comes.
     reading: Vec<(std::fs::File, Vec<u8>)>,
     /// The text last on both sides' clipboards.
     clipboard: String,
     /// The window the pointer is over, for its cursor.
-    under: Option<u64>,
+    pub(crate) under: Option<u64>,
+    /// The pointer held in place for a game (`hold.rs`).
+    pub(crate) hold: crate::hold::Hold,
     /// Pinches as touchpads give them (`pointer-gestures`), which browsers
     /// zoom by. Held for its global.
     #[allow(dead_code)]
@@ -418,6 +420,7 @@ impl State {
             reading: Vec::new(),
             clipboard: String::new(),
             under: None,
+            hold: crate::hold::Hold::new(dh),
             gestures: PointerGesturesState::new::<State>(dh),
             _cursor_shapes: CursorShapeManagerState::new::<State>(dh),
             pinch: None,
@@ -606,7 +609,13 @@ impl State {
             Said::Focus(focused) => self.focus(at, focused),
             Said::Key(name, down) => self.key(at, &name, down),
             Said::Text(text) => self.text(at, &text),
-            Said::Pointer(x, y) => self.motion(at, x, y),
+            Said::Pointer(x, y) => {
+                if !self.turned_to(at, x, y) {
+                    self.motion(at, x, y);
+                }
+            }
+            Said::Moved(by, raw) => self.turned(at, by, raw),
+            Said::Touch(touching) => self.hold.touching = touching,
             Said::Leave => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = self.time();
@@ -617,6 +626,7 @@ impl State {
             }
             Said::Button(button, down) => {
                 self.end_pinch();
+                self.hold.pressed = down;
                 self.button(at, button, down)
             }
             Said::Zoom(by, x, y) => {
@@ -865,6 +875,7 @@ impl State {
             .under(at, x, y)
             .map(|(surface, origin)| (surface, origin.to_f64()));
         self.under = Some(self.windows[at].key);
+        self.hold.at = (x, y);
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.time();
         let pointer = self.pointer.clone();
@@ -1150,7 +1161,7 @@ impl State {
             .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
         match app {
             Some(app) => self.display.set_app(key, &app.id, &app.name),
-            None if !class.is_empty() => self.display.set_app(key, &class, &class),
+            None if !class.is_empty() => self.display.set_app(key, &class, &crate::apps::name_from(&class)),
             None => {}
         }
     }
@@ -1685,7 +1696,7 @@ impl XdgShellHandler for State {
             .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
         match app {
             Some(app) => self.display.set_app(key, &app.id, &app.name),
-            None if !app_id.is_empty() => self.display.set_app(key, &app_id, &app_id),
+            None if !app_id.is_empty() => self.display.set_app(key, &app_id, &crate::apps::name_from(&app_id)),
             None => {}
         }
     }

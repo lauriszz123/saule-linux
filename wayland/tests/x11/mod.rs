@@ -41,6 +41,8 @@ pub struct Desk {
     pub screen: (i64, i64),
     pub scale: f64,
     pub windows: HashMap<i64, Shown>,
+    /// The window the pointer is held for (`holdPointer`).
+    pub holding: Option<i64>,
     /// How many it has opened, the last one's number.
     opened: i64,
 }
@@ -65,6 +67,10 @@ impl Handler for Desk {
                 let id = self.opened;
                 self.windows.insert(id, Shown { conn: from, events: *events, size: (*w, *h), resizable: *resizable });
                 Ok(vec![Wire::Int(id)])
+            }
+            (DISPLAY, "holdPointer", [Wire::Int(id), Wire::Bool(on)]) => {
+                self.holding = on.then_some(*id);
+                Ok(Vec::new())
             }
             (DISPLAY, "close", [Wire::Int(id)]) => {
                 self.windows.remove(id);
@@ -135,7 +141,7 @@ impl Bridge {
         let lines = lines_of(child.stderr.take().unwrap());
         let mut started = Bridge {
             looper,
-            desk: Desk { screen, scale: 1.0, windows: HashMap::new(), opened: 0 },
+            desk: Desk { screen, scale: 1.0, windows: HashMap::new(), holding: None, opened: 0 },
             child,
             folder: folder.clone(),
             display: String::new(),

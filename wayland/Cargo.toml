@@ -19,7 +19,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 
 [dev-dependencies]
 # The X11 app of the end-to-end tests (tests/).
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["xfixes"] }
 
 [profile.release]
 opt-level = 2

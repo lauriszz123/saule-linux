@@ -77,3 +77,61 @@ fn a_screen_turned_is_told_to_x11_apps_with_the_next_window() {
     let _next = App::open(&mut bridge, (300, 200));
     bridge.until("the screen turned", |_| (app.screen() == (800, 1280)).then_some(()));
 }
+
+/// A game as X11 games turn their view with the mouse (GLFW, SDL): the
+/// pointer hidden and taken, put back in the middle after each movement.
+#[test]
+fn a_game_that_takes_the_pointer_hears_the_mouse_past_the_window_s_edge() {
+    use x11rb::protocol::xfixes::ConnectionExt as _;
+    use x11rb::protocol::xproto::{EventMask, GrabMode};
+
+    let Some(mut bridge) = Bridge::start("turning", (1920, 1080)) else {
+        return;
+    };
+    let (app, id) = App::open(&mut bridge, (640, 400));
+    app.clicked(&mut bridge, id, 320, 200);
+    assert_eq!(bridge.desk.holding, None, "nothing asked for it yet");
+
+    let middle = |app: &App| {
+        app.x.warp_pointer(x11rb::NONE, app.window, 0, 0, 0, 0, 320, 200).unwrap();
+        app.x.flush().unwrap();
+    };
+    app.x.xfixes_query_version(5, 0).unwrap().reply().unwrap();
+    app.x.xfixes_hide_cursor(app.window).unwrap();
+    let events = EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS;
+    app.x
+        .grab_pointer(true, app.window, events, GrabMode::ASYNC, GrabMode::ASYNC, app.window, x11rb::NONE, x11rb::CURRENT_TIME)
+        .unwrap()
+        .reply()
+        .unwrap();
+    middle(&app);
+    bridge.until("the pointer held", |bridge| (bridge.desk.holding == Some(id)).then_some(()));
+
+    // Much further than the window is wide.
+    let mut turned = 0;
+    for _ in 0..30 {
+        app.drain();
+        bridge.say(id, "moved", Vec::from([50.0, 0.0, 50.0, 0.0].map(Wire::Float)));
+        turned += bridge.until("the mouse moving", |_| match app.x.poll_for_event() {
+            Ok(Some(x11rb::protocol::Event::MotionNotify(e))) if e.event_x != 320 => Some(e.event_x - 320),
+            _ => None,
+        });
+        middle(&app);
+        for _ in 0..3 {
+            bridge.serve();
+        }
+    }
+    assert_eq!(turned, 30 * 50);
+
+    // Another window, or a search, has the keyboard: the pointer is free,
+    // and held again when the game is back.
+    bridge.say(id, "focus", vec![Wire::Bool(false)]);
+    bridge.until("the pointer free", |bridge| bridge.desk.holding.is_none().then_some(()));
+    bridge.say(id, "focus", vec![Wire::Bool(true)]);
+    bridge.until("the pointer held again", |bridge| (bridge.desk.holding == Some(id)).then_some(()));
+
+    app.x.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+    app.x.xfixes_show_cursor(app.window).unwrap();
+    app.x.flush().unwrap();
+    bridge.until("the pointer let go", |bridge| bridge.desk.holding.is_none().then_some(()));
+}

@@ -67,6 +67,11 @@ pub enum Said {
     Key(String, bool),
     Text(String),
     Pointer(f64, f64),
+    /// The pointer, held in place (`hold_pointer`), would have moved so
+    /// far, the mouse itself having gone so far.
+    Moved((f64, f64), (f64, f64)),
+    /// Whether the pointer is a finger, from now on.
+    Touch(bool),
     Leave,
     Button(i64, bool),
     Wheel(f64, f64),
@@ -131,6 +136,11 @@ impl Handler for Inbox {
             ("key", [Wire::Str(name), down, ..]) => Said::Key(name.clone(), boolean(down)),
             ("text", [Wire::Str(text)]) => Said::Text(text.clone()),
             ("pointer", [x, y]) => Said::Pointer(float(x).unwrap_or(0.0), float(y).unwrap_or(0.0)),
+            ("moved", [dx, dy, raw_x, raw_y]) => {
+                let by = |w: &Wire| float(w).unwrap_or(0.0);
+                Said::Moved((by(dx), by(dy)), (by(raw_x), by(raw_y)))
+            }
+            ("touch", [touching]) => Said::Touch(boolean(touching)),
             ("leave", []) => Said::Leave,
             ("button", [b, down]) => Said::Button(int(b).unwrap_or(0), boolean(down)),
             ("wheel", [dx, dy]) => Said::Wheel(float(dx).unwrap_or(0.0), float(dy).unwrap_or(0.0)),
@@ -432,6 +442,12 @@ impl Display {
 
     pub fn set_cursor(&mut self, key: u64, name: &str) {
         self.tell(key, "setCursor", vec![Wire::Str(name.to_string())]);
+    }
+
+    /// Window `key`'s app wants the pointer held in place while the window
+    /// has the keyboard, and told how it would have moved; or no longer.
+    pub fn hold_pointer(&mut self, key: u64, on: bool) {
+        self.tell(key, "holdPointer", vec![Wire::Bool(on)]);
     }
 
     pub fn close(&mut self, key: u64) {

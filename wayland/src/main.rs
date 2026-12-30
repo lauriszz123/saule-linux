@@ -14,6 +14,7 @@
 
 mod apps;
 mod gpu;
+mod hold;
 mod icons;
 mod compose;
 mod ending;
@@ -226,6 +227,7 @@ fn run() -> Result<(), String> {
         }
         state.pinch_due();
         state.configure_due();
+        state.hold_due();
         let windows = state.windows.len();
         for id in state.display.service(windows).opened {
             // X11 apps' server, with the first app: it may be one.
