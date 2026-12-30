@@ -27,7 +27,16 @@ pub const NEVER: [&str; 7] = [
 ///   an Atom cannot keep up with. `i965-va-driver` is Intel's for the
 ///   chips from the GMA X4500 to Coffee Lake, these computers' (Bay
 ///   Trail's, Skylake's).
-pub const COMPANIONS: [(&str, &str); 1] = [("libva2", "i965-va-driver")];
+/// - Qt's Wayland platform plugin, with Qt: without it a Qt app says
+///   "Could not find the Qt platform plugin wayland" and ends. With the
+///   library rather than after an app is installed, so that it is there
+///   before the app is first opened, however it was installed.
+pub const COMPANIONS: [(&str, &str); 4] = [
+    ("libva2", "i965-va-driver"),
+    ("libqt5gui5t64", "qtwayland5"),
+    ("libqt5gui5-gles", "qtwayland5"),
+    ("libqt6gui6", "qt6-wayland"),
+];
 
 pub struct Plan {
     pub order: Vec<String>,
@@ -250,5 +259,22 @@ mod tests {
         let has: HashSet<String> = ["libc6".to_string(), "libva2".to_string()].into();
         let plan = super::plan(&index, &has, &["nano".into()]);
         assert_eq!(plan.order, ["nano", "i965-va-driver"]);
+    }
+
+    #[test]
+    fn qts_wayland_plugin_comes_with_qt() {
+        let index = Index::from([
+            p("libqt5gui5t64", "", &[]),
+            p("libqt6gui6", "", &[]),
+            p("qtwayland5", "libqt5gui5t64", &[]),
+            p("qt6-wayland", "libqt6gui6", &[]),
+            p("fceux", "libqt5gui5t64 | libqt5gui5-gles", &[]),
+            p("kate", "libqt6gui6", &[]),
+        ]);
+        let none = HashSet::new();
+        let plan = plan(&index, &none, &["fceux".into()]);
+        assert_eq!(plan.order, ["libqt5gui5t64", "qtwayland5", "fceux"]);
+        let plan = super::plan(&index, &none, &["kate".into()]);
+        assert_eq!(plan.order, ["libqt6gui6", "qt6-wayland", "kate"]);
     }
 }
