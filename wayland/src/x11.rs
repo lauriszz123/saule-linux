@@ -24,9 +24,11 @@ use smithay::delegate_xwayland_shell;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::x11rb::connection::Connection;
-use smithay::reexports::x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+use smithay::reexports::x11rb::errors::ReplyError;
+use smithay::reexports::x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, InputFocus};
 use smithay::reexports::x11rb::rust_connection::RustConnection;
-use smithay::utils::{Logical, Rectangle};
+use smithay::reexports::x11rb::{self, CURRENT_TIME};
+use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
@@ -46,6 +48,25 @@ pub fn installed() -> bool {
     crate::apps::found("Xwayland").is_some_and(|path| path.is_file())
 }
 
+/// How an X11 window is to have the keyboard (ICCCM 4.1.7), from its two
+/// hints: whether it wants to be given it (`WM_HINTS`), and whether it is
+/// to be offered it (`WM_TAKE_FOCUS`).
+///
+/// An app that only takes offers puts the keyboard on a window of its own
+/// (Java's do, TLauncher): given it too, that window lost it, and what was
+/// typed went nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Focusing {
+    given: bool,
+    offered: bool,
+}
+
+impl Focusing {
+    fn of(input: bool, takes: bool) -> Focusing {
+        Focusing { given: input, offered: takes }
+    }
+}
+
 /// Xwayland's side of the bridge.
 #[derive(Default)]
 pub struct X11 {
@@ -56,11 +77,47 @@ pub struct X11 {
     /// X11 window the keyboard: Smithay does so only for a focus of its own
     /// kind, and the bridge's is a surface.
     focus: Option<RustConnection>,
+    /// The window X's keyboard was last given or offered to.
+    had: Option<u32>,
 }
 
 impl X11 {
-    /// X's keyboard to the window `id`, which has it here.
-    pub fn focus(&mut self, id: u32) {
+    /// X's keyboard to `window`, which has it here: given it, or offered
+    /// it, as its app asks (`Focusing`).
+    pub fn focus(&mut self, window: &X11Surface) {
+        let id = window.window_id();
+        self.had = Some(id);
+        self.on_x(|x| {
+            let atom = |name: &[u8]| -> Result<u32, ReplyError> { Ok(x.intern_atom(false, name)?.reply()?.atom) };
+            let (protocols, take) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_TAKE_FOCUS")?);
+            let asked = x.get_property(false, id, protocols, AtomEnum::ATOM, 0, 32)?.reply()?;
+            let takes = asked.value32().is_some_and(|mut atoms| atoms.any(|a| a == take));
+            let input = window.hints().and_then(|hints| hints.input).unwrap_or(true);
+            let how = Focusing::of(input, takes);
+            if how.given {
+                x.set_input_focus(InputFocus::POINTER_ROOT, id, CURRENT_TIME)?;
+            }
+            if how.offered {
+                let offer = ClientMessageEvent::new(32, id, protocols, [take, CURRENT_TIME, 0, 0, 0]);
+                x.send_event(false, id, EventMask::NO_EVENT, offer)?;
+            }
+            Ok(())
+        });
+    }
+
+    /// X's keyboard taken from `window`, which no longer has it here.
+    /// Nothing where another X11 window has been given it since.
+    pub fn unfocus(&mut self, window: &X11Surface) {
+        if self.had == Some(window.window_id()) {
+            self.had = None;
+            self.on_x(|x| Ok(x.set_input_focus(InputFocus::NONE, x11rb::NONE, CURRENT_TIME).map(|_| ())?));
+        }
+    }
+
+    /// `what` done on the bridge's own connection to X, made where there
+    /// is none. A window gone meanwhile is an answer like another; a
+    /// connection that fails is made again the next time.
+    fn on_x(&mut self, what: impl FnOnce(&RustConnection) -> Result<(), ReplyError>) {
         if self.focus.is_none() {
             let Some(display) = display() else {
                 return;
@@ -70,10 +127,8 @@ impl X11 {
         let Some(connection) = &self.focus else {
             return;
         };
-        let given = connection
-            .set_input_focus(InputFocus::POINTER_ROOT, id, smithay::reexports::x11rb::CURRENT_TIME)
-            .is_ok();
-        if !given || connection.flush().is_err() {
+        let done = what(connection);
+        if matches!(done, Err(ReplyError::ConnectionError(_))) || connection.flush().is_err() {
             self.focus = None;
         }
     }
@@ -159,6 +214,31 @@ pub fn first_size(asked: Rectangle<i32, Logical>, otherwise: (i32, i32)) -> (i32
     }
 }
 
+/// Whether an X11 window may be resized: not one whose app fixes its size,
+/// the least and the most it may be being the same (a loading screen).
+pub fn resizable(window: &X11Surface) -> bool {
+    !fixed(window.min_size(), window.max_size())
+}
+
+fn fixed(least: Option<Size<i32, Logical>>, most: Option<Size<i32, Logical>>) -> bool {
+    least.is_some_and(|size| size.w > 0 && size.h > 0) && least == most
+}
+
+/// `size` pixels in points of `scale` pixels, whole ones, as a window is
+/// asked for in.
+pub fn points(size: (i32, i32), scale: f64) -> (i32, i32) {
+    let side = |pixels: i32| ((f64::from(pixels) / scale).round() as i32).max(1);
+    (side(size.0), side(size.1))
+}
+
+/// The size a window is, given `size` by the window manager: the one its
+/// app fixed where that is as good as it, whole points being a pixel or
+/// two off, and otherwise the one given (the whole screen's).
+pub fn given(size: (i32, i32), fixed: Option<(i32, i32)>) -> (i32, i32) {
+    let near = |a: i32, b: i32| (a - b).abs() <= 2;
+    fixed.filter(|own| near(own.0, size.0) && near(own.1, size.1)).unwrap_or(size)
+}
+
 impl XwmHandler for State {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         self.x11.wm.as_mut().expect("X asks only once its window manager is there")
@@ -187,7 +267,8 @@ impl XwmHandler for State {
     }
 
     /// Before it is shown, a window has the size it asks for; after, the
-    /// one the window manager gives it, told it again.
+    /// one the window manager gives it, told it again, unless its app
+    /// fixes its size (`x11_resized`).
     fn configure_request(
         &mut self,
         _xwm: XwmId,
@@ -199,7 +280,9 @@ impl XwmHandler for State {
         _reorder: Option<Reorder>,
     ) {
         if self.x11_has(&window) {
-            let _ = window.configure(None);
+            let now = window.geometry().size;
+            let size = (w.map_or(now.w, |w| w as i32), h.map_or(now.h, |h| h as i32));
+            self.x11_resized(&window, size);
             return;
         }
         let mut asked = window.geometry();
@@ -226,6 +309,12 @@ impl XwmHandler for State {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
             self.x11_named(&window);
+        }
+        // Its size no longer fixed, as when a game's window may be resized
+        // once the game is loaded.
+        if property == WmWindowProperty::NormalHints && resizable(&window) {
+            let size = window.geometry().size;
+            self.x11_resized(&window, (size.w, size.h));
         }
         // Its frame asked for, or no longer (`draws_own_frame`).
         if property == WmWindowProperty::MotifHints {
@@ -323,5 +412,37 @@ mod tests {
         let asked = Rectangle::new((40, 40).into(), (640, 528).into());
         assert_eq!(first_size(asked, (800, 560)), (640, 528));
         assert_eq!(first_size(Rectangle::default(), (800, 560)), (800, 560));
+    }
+
+    #[test]
+    fn a_fixed_window_is_as_many_pixels_as_its_app_draws() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for own in [(240, 114), (1050, 655), (622, 90)] {
+                let (w, h) = points(own, scale);
+                let told = |points: i32| (f64::from(points) * scale + 0.5).floor() as i32;
+                assert_eq!(given((told(w), told(h)), Some(own)), own, "at {scale}");
+            }
+        }
+        assert_eq!(given((1920, 1080), Some((240, 114))), (1920, 1080));
+        assert_eq!(given((300, 143), None), (300, 143));
+    }
+
+    #[test]
+    fn a_size_is_fixed_where_the_least_and_the_most_are_one() {
+        let size = |w: i32, h: i32| Some(Size::from((w, h)));
+        assert!(fixed(size(240, 114), size(240, 114)));
+        assert!(!fixed(size(240, 114), size(800, 600)));
+        assert!(!fixed(size(240, 114), None));
+        assert!(!fixed(None, None));
+        assert!(!fixed(size(0, 0), size(0, 0)));
+    }
+
+    #[test]
+    fn the_keyboard_is_given_or_offered_as_the_app_asks() {
+        // Java's windows, and Wine's.
+        assert_eq!(Focusing::of(false, true), Focusing { given: false, offered: true });
+        assert_eq!(Focusing::of(true, true), Focusing { given: true, offered: true });
+        assert_eq!(Focusing::of(true, false), Focusing { given: true, offered: false });
+        assert_eq!(Focusing::of(false, false), Focusing { given: false, offered: false });
     }
 }

@@ -263,9 +263,9 @@ impl Display {
         }
     }
 
-    /// A new window, `w`×`h` to start with: its key, by which what is said
-    /// about it comes back.
-    pub fn open(&mut self, title: &str, w: i64, h: i64) -> Option<u64> {
+    /// A new window, `w`×`h` to start with, or for good where it is not
+    /// `resizable`: its key, by which what is said about it comes back.
+    pub fn open(&mut self, title: &str, w: i64, h: i64, resizable: bool) -> Option<u64> {
         let key = self.next_key;
         self.next_key += 1;
         let reply = self.looper.call(
@@ -281,7 +281,7 @@ impl Display {
                     key,
                     interface: EVENTS_INTERFACE.into(),
                 }),
-                Wire::Bool(true),
+                Wire::Bool(resizable),
             ],
         );
         let id = reply.ok()?.first().and_then(int)?;
@@ -456,15 +456,19 @@ impl Display {
     }
 
     /// The screen's size in its own pixels, which windows' sizes are in
-    /// too, from the window manager (`saule.wm`). None where it does not
-    /// say.
-    pub fn screen(&mut self) -> Option<(i32, i32)> {
+    /// too, from the window manager (`saule.wm`), and how many of them a
+    /// point is, which is what a new window is asked for in. None where it
+    /// does not say.
+    pub fn screen(&mut self) -> Option<((i32, i32), f64)> {
         let fields = self.ask_wm("about")?;
         let side = |wanted: &str| {
             let (_, value) = fields.iter().find(|(name, _)| name == wanted)?;
             int(value).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0)
         };
-        Some((side("screenWidth")?, side("screenHeight")?))
+        // Said by none of the window managers before it was asked for here:
+        // one point a pixel.
+        let scale = fields.iter().find(|(name, _)| name == "screenScale").and_then(|(_, value)| float(value));
+        Some(((side("screenWidth")?, side("screenHeight")?), scale.filter(|s| *s > 0.0).unwrap_or(1.0)))
     }
 
     /// The record the window manager's own service answers `method` with,

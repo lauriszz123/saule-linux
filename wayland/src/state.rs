@@ -147,6 +147,9 @@ pub struct Window {
     /// Whether the window manager was told the app draws the window's
     /// whole frame (`draws_own_frame`), as last told.
     own_frame: Option<bool>,
+    /// The size in pixels its app fixed (`x11::resizable`): the size it is
+    /// shown at, where the window manager gives it as good as that.
+    fixed: Option<(i32, i32)>,
 }
 
 impl Window {
@@ -174,6 +177,7 @@ impl Window {
             waiting: None,
             wanted: None,
             own_frame: None,
+            fixed: None,
         }
     }
 }
@@ -290,6 +294,8 @@ pub struct State {
     pub output: Output,
     /// The screen's own size, as the window manager last said (`fit_screen`).
     screen: (i32, i32),
+    /// How many of its pixels a point is.
+    scale: f64,
     pub display: saule::Display,
     pub windows: Vec<Window>,
     /// X11 apps' windows (`x11.rs`).
@@ -380,7 +386,7 @@ impl State {
             },
         );
         let _ = output.create_global::<State>(dh);
-        let screen = display.screen().unwrap_or(SCREEN);
+        let (screen, scale) = display.screen().unwrap_or((SCREEN, 1.0));
         let mode = screen_mode(screen);
         output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
         output.set_preferred(mode);
@@ -403,6 +409,7 @@ impl State {
             gpu_on,
             output,
             screen,
+            scale,
             display,
             windows: Vec::new(),
             x11: crate::x11::X11::default(),
@@ -581,7 +588,8 @@ impl State {
                     let toplevel = match self.windows[at].toplevel.clone() {
                         Shell::Xdg(toplevel) => toplevel,
                         Shell::X11(window) => {
-                            let _ = window.configure(Rectangle::new((0, 0).into(), (w as i32, h as i32).into()));
+                            let size = crate::x11::given((w as i32, h as i32), self.windows[at].fixed);
+                            let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
                             self.fit_screen();
                             return;
                         }
@@ -690,7 +698,9 @@ impl State {
                 let _ = window.set_activated(focused);
                 if focused {
                     self.x11.raise(&window);
-                    self.x11.focus(window.window_id());
+                    self.x11.focus(&window);
+                } else {
+                    self.x11.unfocus(&window);
                 }
             }
         }
@@ -972,10 +982,16 @@ impl State {
             self.x11_popup(window);
             return;
         }
-        let (w, h) = crate::x11::first_size(window.geometry(), FIRST_SIZE);
-        let _ = window.configure(Rectangle::new((0, 0).into(), (w, h).into()));
+        // Asked again with each window: the screen may have been turned,
+        // or be another by now.
+        if let Some((screen, scale)) = self.display.screen() {
+            (self.screen, self.scale) = (screen, scale);
+        }
+        let size = crate::x11::first_size(window.geometry(), FIRST_SIZE);
+        let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
         let title = window.title();
-        let Some(key) = self.display.open(&title, w as i64, h as i64) else {
+        let fixed = (!crate::x11::resizable(&window)).then_some(size);
+        let Some(key) = self.open_x11(&title, size, fixed.is_some()) else {
             let _ = window.close();
             return;
         };
@@ -987,13 +1003,52 @@ impl State {
         }
         let mut shown = Window::new(key, Shell::X11(window.clone()), pid);
         shown.title = title;
+        shown.fixed = fixed;
         self.windows.push(shown);
         self.x11_named(&window);
-        // Asked again with each window: the screen may have been turned,
-        // or be another by now.
-        if let Some(screen) = self.display.screen() {
-            self.screen = screen;
+        self.fit_screen();
+    }
+
+    /// A window of the display server's for an X11 one of `size` pixels.
+    /// One of a `fixed` size is asked for in points, so that it is shown
+    /// in as many pixels as its app draws; another is as large as its
+    /// numbers say in points, the app being asked to fill it.
+    fn open_x11(&mut self, title: &str, size: (i32, i32), fixed: bool) -> Option<u64> {
+        let (w, h) = if fixed { crate::x11::points(size, self.scale) } else { size };
+        self.display.open(title, w as i64, h as i64, !fixed)
+    }
+
+    /// The app of an X11 window shown asks for `size`: given where its
+    /// size is fixed, or no longer is. A window here is resizable or not,
+    /// and as large as it was asked for, from when it is opened: the app's
+    /// is shown in another. Any other keeps the size it was given.
+    pub(crate) fn x11_resized(&mut self, window: &X11Surface, size: (i32, i32)) {
+        let Some(at) = self.x11_at(window) else {
+            return;
+        };
+        let fixed = (!crate::x11::resizable(window)).then_some(size);
+        let same = self.windows[at].fixed == fixed;
+        if self.windows[at].fixed.is_none() || same || window.is_fullscreen() || size.0 <= 0 || size.1 <= 0 {
+            let _ = window.configure(None);
+            return;
         }
+        let title = self.windows[at].title.clone();
+        let Some(key) = self.open_x11(&title, size, fixed.is_some()) else {
+            return;
+        };
+        let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
+        let shown = &mut self.windows[at];
+        let before = std::mem::replace(&mut shown.key, key);
+        shown.fixed = fixed;
+        // Said of the window before, or drawn for it.
+        shown.own_frame = None;
+        shown.frame = None;
+        shown.layout.clear();
+        shown.shared.clear();
+        shown.shared_on = false;
+        shown.dirty = true;
+        self.display.close(before);
+        self.x11_named(window);
         self.fit_screen();
     }
 
@@ -1509,7 +1564,7 @@ impl XdgShellHandler for State {
             }
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        let Some(key) = self.display.open("", FIRST_SIZE.0 as i64, FIRST_SIZE.1 as i64) else {
+        let Some(key) = self.display.open("", FIRST_SIZE.0 as i64, FIRST_SIZE.1 as i64, true) else {
             surface.send_close();
             return;
         };
