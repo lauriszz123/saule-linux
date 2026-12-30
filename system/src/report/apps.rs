@@ -157,7 +157,7 @@ pub(super) fn controller_files(dev: &Path, sys: &Path, groups: &str) -> String {
 }
 
 /// The most log files shown, newest first, and the lines of each.
-const LOGS_MOST: usize = 8;
+const LOGS_MOST: usize = 12;
 const LOG_LINES: usize = 60;
 /// How recent a log must be to be shown.
 const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
@@ -180,6 +180,10 @@ pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
         }
         logs_in(&home.join(".local/share/com.recomplauncher.app"), 0, 0, now, &mut found);
         logs_in(&home.join("Games"), 0, 6, now, &mut found);
+        // Minecraft's own (latest.log), and what it wrote as it crashed.
+        logs_in(&home.join(".minecraft"), 0, 0, now, &mut found);
+        logs_in(&home.join(".minecraft/logs"), 0, 0, now, &mut found);
+        logs_in(&home.join(".minecraft/crash-reports"), 0, 0, now, &mut found);
         // Longshot (a game RecompLauncher builds) keeps longshot_log.txt in its profile.
         logs_in(&home.join(".config/Longshot"), 0, 3, now, &mut found);
     }
@@ -188,8 +192,12 @@ pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     for (_, path) in found.into_iter().take(LOGS_MOST) {
         let body = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
         let lines: Vec<&str> = body.lines().collect();
-        let _ = writeln!(text, "{} (last {} of {} lines)", path.display(), lines.len().min(LOG_LINES), lines.len());
-        for line in &lines[lines.len().saturating_sub(LOG_LINES)..] {
+        // A crash report says what went wrong first; a log, last.
+        let count = lines.len().min(LOG_LINES);
+        let crash = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("crash-"));
+        let (which, shown) = if crash { ("first", &lines[..count]) } else { ("last", &lines[lines.len() - count..]) };
+        let _ = writeln!(text, "{} ({which} {count} of {} lines)", path.display(), lines.len());
+        for line in shown {
             let line: String = line.chars().take(300).collect();
             let _ = writeln!(text, "  {line}");
         }
@@ -226,10 +234,11 @@ fn logs_in(
     }
 }
 
-/// A log by its name: `game.log`, or `longshot_log.txt` and the like.
+/// A log by its name: `game.log`, or `longshot_log.txt` and the like, or
+/// Minecraft's `crash-2026-12-30_19.58.02-client.txt`.
 fn is_log(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name.ends_with(".log") || name.ends_with("log.txt")
+    name.ends_with(".log") || name.ends_with("log.txt") || (name.starts_with("crash-") && name.ends_with(".txt"))
 }
 
 #[cfg(test)]
@@ -318,7 +327,15 @@ mod tests {
         fs::create_dir_all(base.join("lrc/.var/app/x/pfx")).unwrap();
         fs::write(base.join("lrc/.var/app/x/pfx/wine.log"), "inside the prefix\n").unwrap();
         let now = std::time::SystemTime::now();
+        let minecraft = base.join("lrc/.minecraft");
+        fs::create_dir_all(minecraft.join("logs")).unwrap();
+        fs::create_dir_all(minecraft.join("crash-reports")).unwrap();
+        fs::write(minecraft.join("logs/latest.log"), "[Render thread/INFO]: Backend library: LWJGL\n").unwrap();
+        fs::write(minecraft.join("crash-reports/crash-2026-12-30_19.58.02-client.txt"), "GLFW error 65542\n").unwrap();
+
         let text = recent_logs(&base, now);
+        assert!(text.contains("Backend library: LWJGL"), "{text}");
+        assert!(text.contains("GLFW error 65542"), "{text}");
         assert!(text.contains("game.log (last 60 of 100 lines)"), "{text}");
         assert!(text.contains("  line 100\n") && !text.contains("  line 40\n"));
         assert!(text.contains("could not load kernel32.dll"));
