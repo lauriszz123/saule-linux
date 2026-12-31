@@ -44,3 +44,10 @@ only recommends (`pkg/src/resolve.rs`, `COMPANIONS`). Ubuntu's `firefox` package
 snap's stub and does not work. What is not there yet: popups reaching
 past their window are cut off at its edge, and an app's own cursor
 pictures are shown as the arrow.
+
+An app that is not in Ubuntu's archive (Claude, Chrome, Visual Studio Code)
+is kept up to date from its maker's own: the one its package registers, or
+one written into `/etc/apt/sources.list.d` as the maker's instructions say
+(`pkg/src/sources.rs`). Such an archive is read over HTTPS only, and gives
+only packages Ubuntu's does not have. New versions show in Software Update
+like any other. `apt` and `apt-get` pass the usual commands on to `pkg`.
