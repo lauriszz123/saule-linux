@@ -17,6 +17,11 @@ fn app(bridge: &mut Bridge) -> (App, i64) {
     app.x.change_window_attributes(app.window, &look).unwrap();
     app.x.flush().unwrap();
     bridge.until("the keyboard", |_| (app.x.get_input_focus().unwrap().reply().unwrap().focus == app.window).then_some(()));
+    assert_eq!(e_heard(bridge, &app, id), (18, 0));
+    for _ in 0..10 {
+        bridge.serve();
+    }
+    app.drain();
     (app, id)
 }
 
@@ -41,6 +46,25 @@ fn pressed(bridge: &mut Bridge, app: &App, count: usize) -> Vec<(u8, u16)> {
         (keys.len() >= count).then_some(())
     });
     keys
+}
+
+/// E typed in the window until its app hears one, as it is told of it: a
+/// window's surface is there a moment after it is shown, and what is typed
+/// before that is typed nowhere.
+fn e_heard(bridge: &mut Bridge, app: &App, id: i64) -> (u8, u16) {
+    bridge.until("an E", |bridge| {
+        key(bridge, id, "e", true);
+        key(bridge, id, "e", false);
+        for _ in 0..5 {
+            bridge.serve();
+            while let Ok(Some(event)) = app.x.poll_for_event() {
+                if let Event::KeyPress(e) = event {
+                    return Some((e.detail - 8, u16::from(e.state) & u16::from(KeyButMask::CONTROL | KeyButMask::SHIFT)));
+                }
+            }
+        }
+        None
+    })
 }
 
 #[test]
@@ -82,15 +106,11 @@ fn nothing_stays_down_as_the_keyboard_goes_to_another_window() {
     let (second, two) = app(&mut bridge);
     key(&mut bridge, two, "n", false);
     key(&mut bridge, two, "lgui", false);
-    key(&mut bridge, two, "e", true);
-    key(&mut bridge, two, "e", false);
-    assert_eq!(pressed(&mut bridge, &second, 1), [(18, 0)]);
+    assert_eq!(e_heard(&mut bridge, &second, two), (18, 0));
 
     // Nor is the first still told that Command is down.
     bridge.say(two, "focus", vec![Wire::Bool(false)]);
     bridge.say(one, "focus", vec![Wire::Bool(true)]);
     bridge.until("the keyboard", |_| (first.x.get_input_focus().unwrap().reply().unwrap().focus == first.window).then_some(()));
-    key(&mut bridge, one, "e", true);
-    key(&mut bridge, one, "e", false);
-    assert_eq!(pressed(&mut bridge, &first, 1), [(18, 0)]);
+    assert_eq!(e_heard(&mut bridge, &first, one), (18, 0));
 }

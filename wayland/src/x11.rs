@@ -243,7 +243,8 @@ pub fn resizable(window: &X11Surface) -> bool {
     !fixed(window.min_size(), window.max_size())
 }
 
-fn fixed(least: Option<Size<i32, Logical>>, most: Option<Size<i32, Logical>>) -> bool {
+/// Whether the least and the most a window may be are one size.
+pub fn fixed(least: Option<Size<i32, Logical>>, most: Option<Size<i32, Logical>>) -> bool {
     least.is_some_and(|size| size.w > 0 && size.h > 0) && least == most
 }
 

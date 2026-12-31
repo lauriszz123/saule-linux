@@ -72,7 +72,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
 use smithay::reexports::wayland_server::WEnum;
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
-use smithay::wayland::shell::xdg::{
+use smithay::wayland::shell::xdg::{SurfaceCachedState, 
     PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
 };
@@ -144,7 +144,7 @@ pub struct Window {
     /// Whether the window manager was told the app draws the window's
     /// whole frame (`draws_own_frame`), as last told.
     own_frame: Option<bool>,
-    /// The size in pixels its app fixed (`x11::resizable`): the size it is
+    /// The size in pixels its app fixed (`x11::fixed`): the size it is
     /// shown at, where the window manager gives it as good as that.
     fixed: Option<(i32, i32)>,
 }
@@ -204,6 +204,33 @@ pub(crate) fn draws_own_frame(x11: bool, said: Option<bool>, x11_frameless: bool
         return x11_frameless;
     }
     said.unwrap_or(true)
+}
+
+/// A Wayland app's window before its first commit: only then has it said
+/// what the window is, its size and whether that is fixed among it, and it
+/// is opened as that (`State::xdg_opened`).
+struct Coming {
+    surface: ToplevelSurface,
+    fullscreen: bool,
+    asked: Vec<Asked>,
+}
+
+fn title_of(surface: &ToplevelSurface) -> String {
+    with_states(surface.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>();
+        data.and_then(|d| d.lock().unwrap().title.clone()).unwrap_or_default()
+    })
+}
+
+/// The size in pixels a Wayland app fixed for its window (a dialog's): the
+/// least and the most it may be, where they are one.
+fn fixed_size(surface: &WlSurface) -> Option<(i32, i32)> {
+    let (least, most) = with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        let said = cached.current();
+        (said.min_size, said.max_size)
+    });
+    crate::x11::fixed(Some(least), Some(most)).then_some((least.w, least.h))
 }
 
 /// What an app asks of its window with its own buttons (`State::asked`).
@@ -295,6 +322,7 @@ pub struct State {
     scale: f64,
     pub display: saule::Display,
     pub windows: Vec<Window>,
+    coming: Vec<Coming>,
     /// X11 apps' windows (`x11.rs`).
     pub x11: crate::x11::X11,
     pub xwayland_shell: XWaylandShellState,
@@ -409,6 +437,7 @@ impl State {
             scale,
             display,
             windows: Vec::new(),
+            coming: Vec::new(),
             x11: crate::x11::X11::default(),
             xwayland_shell: XWaylandShellState::new::<State>(dh),
             start: Instant::now(),
@@ -500,6 +529,10 @@ impl State {
     /// Window `surface` to fill the screen (`on`) or not: said to the
     /// window manager, and to the app in its toplevel's state.
     fn fullscreen(&mut self, shell: Shell, on: bool) {
+        if let Some(coming) = self.coming_as(&shell) {
+            coming.fullscreen = on;
+            return;
+        }
         let Some(at) = self.windows.iter().position(|w| w.toplevel == shell) else {
             return;
         };
@@ -540,6 +573,10 @@ impl State {
     /// minimise, its maximise (the window manager's zoom, either way) and a
     /// drag on its title bar, passed to the window manager.
     pub(crate) fn asked(&mut self, shell: &Shell, what: Asked) {
+        if let Some(coming) = self.coming_as(shell) {
+            coming.asked.push(what);
+            return;
+        }
         let Some(at) = self.windows.iter().position(|w| &w.toplevel == shell) else {
             return;
         };
@@ -549,6 +586,10 @@ impl State {
             Asked::Zoom => self.display.zoom(key),
             Asked::Move => self.display.start_move(key),
         }
+    }
+
+    fn coming_as(&mut self, shell: &Shell) -> Option<&mut Coming> {
+        self.coming.iter_mut().find(|c| matches!(shell, Shell::Xdg(surface) if surface == &c.surface))
     }
 
     fn window_of(&self, surface: &WlSurface) -> Option<usize> {
@@ -591,8 +632,9 @@ impl State {
                             return;
                         }
                     };
-                    self.windows[at].wanted = Some(((w as i32, h as i32), std::time::Instant::now()));
-                    toplevel.with_pending_state(|state| state.size = Some((w as i32, h as i32).into()));
+                    let size = crate::x11::given((w as i32, h as i32), self.windows[at].fixed);
+                    self.windows[at].wanted = Some((size, std::time::Instant::now()));
+                    toplevel.with_pending_state(|state| state.size = Some(size.into()));
                     if toplevel.is_initial_configure_sent() {
                         toplevel.send_pending_configure();
                     } else if self.windows[at].waiting.take().is_some() {
@@ -973,7 +1015,7 @@ impl State {
         let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
         let title = window.title();
         let fixed = (!crate::x11::resizable(&window)).then_some(size);
-        let Some(key) = self.open_x11(&title, size, fixed.is_some()) else {
+        let Some(key) = self.open_sized(&title, size, fixed.is_some()) else {
             let _ = window.close();
             return;
         };
@@ -991,11 +1033,11 @@ impl State {
         self.fit_screen();
     }
 
-    /// A window of the display server's for an X11 one of `size` pixels.
+    /// A window of the display server's for an app's of `size` pixels.
     /// One of a `fixed` size is asked for in points, so that it is shown
     /// in as many pixels as its app draws; another is as large as its
     /// numbers say in points, the app being asked to fill it.
-    fn open_x11(&mut self, title: &str, size: (i32, i32), fixed: bool) -> Option<u64> {
+    fn open_sized(&mut self, title: &str, size: (i32, i32), fixed: bool) -> Option<u64> {
         let (w, h) = if fixed { crate::x11::points(size, self.scale) } else { size };
         self.display.open(title, w as i64, h as i64, !fixed)
     }
@@ -1014,11 +1056,21 @@ impl State {
             let _ = window.configure(None);
             return;
         }
-        let title = self.windows[at].title.clone();
-        let Some(key) = self.open_x11(&title, size, fixed.is_some()) else {
+        if !self.reopen(at, size, fixed) {
             return;
-        };
+        }
         let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
+        self.x11_named(window);
+        self.fit_screen();
+    }
+
+    /// Window `at` shown in another of the display server's, of `size`
+    /// pixels, `fixed` or not. False where it would give none.
+    fn reopen(&mut self, at: usize, size: (i32, i32), fixed: Option<(i32, i32)>) -> bool {
+        let title = self.windows[at].title.clone();
+        let Some(key) = self.open_sized(&title, size, fixed.is_some()) else {
+            return false;
+        };
         let shown = &mut self.windows[at];
         let before = std::mem::replace(&mut shown.key, key);
         shown.fixed = fixed;
@@ -1030,8 +1082,83 @@ impl State {
         shown.shared_on = false;
         shown.dirty = true;
         self.display.close(before);
-        self.x11_named(window);
-        self.fit_screen();
+        true
+    }
+
+    /// A Wayland app's window, its first commit made: opened at the size it
+    /// fixed, where it did, and otherwise at one the window manager then
+    /// says its own of.
+    fn xdg_opened(&mut self, coming: Coming) {
+        let surface = coming.surface;
+        if let Some((screen, scale)) = self.display.screen() {
+            (self.screen, self.scale) = (screen, scale);
+        }
+        let fixed = fixed_size(surface.wl_surface());
+        let title = title_of(&surface);
+        let Some(key) = self.open_sized(&title, fixed.unwrap_or(FIRST_SIZE), fixed.is_some()) else {
+            surface.send_close();
+            return;
+        };
+        let pid = surface
+            .wl_surface()
+            .client()
+            .and_then(|client| client.get_credentials(&self.dh).ok())
+            .map(|credentials| credentials.pid);
+        if let Some(pid) = pid {
+            self.ending.opened(pid);
+        }
+        let mut window = Window::new(key, Shell::Xdg(surface.clone()), pid);
+        window.title = title;
+        window.fixed = fixed;
+        self.windows.push(window);
+        self.app_id_changed(surface.clone());
+        if let Some(size) = fixed {
+            surface.with_pending_state(|state| state.size = Some(size.into()));
+        }
+        // Asked for before there was a window to ask it of.
+        let shell = Shell::Xdg(surface);
+        if coming.fullscreen {
+            self.fullscreen(shell.clone(), true);
+        }
+        for what in coming.asked {
+            self.asked(&shell, what);
+        }
+    }
+
+    /// A Wayland app that fixes its window's size only once it is open, or
+    /// another, or none any more: shown in another, as an X11 one is
+    /// (`x11_resized`).
+    fn xdg_refixed(&mut self, surface: &WlSurface) {
+        let Some(at) = self.windows.iter().position(|w| matches!(&w.toplevel, Shell::Xdg(t) if t.wl_surface() == surface))
+        else {
+            return;
+        };
+        let Shell::Xdg(toplevel) = self.windows[at].toplevel.clone() else {
+            return;
+        };
+        let (before, fixed) = (self.windows[at].fixed, fixed_size(surface));
+        let told = toplevel.with_pending_state(|state| {
+            (!state.states.contains(xdg_toplevel::State::Fullscreen)).then_some(state.size)
+        });
+        // Not while it fills the screen, nor for the size it has already.
+        let Some(told) = told.filter(|_| before != fixed) else {
+            return;
+        };
+        let told = told.map(|size| (size.w, size.h));
+        if before.is_none() && told == fixed {
+            return;
+        }
+        let Some(size) = fixed.or(told) else {
+            return;
+        };
+        if !self.reopen(at, size, fixed) {
+            return;
+        }
+        self.app_id_changed(toplevel.clone());
+        self.windows[at].waiting = None;
+        self.windows[at].wanted = None;
+        toplevel.with_pending_state(|state| state.size = Some(size.into()));
+        toplevel.send_configure();
     }
 
     /// Tell apps of a screen as large as the real one, or as the largest
@@ -1491,6 +1618,13 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         take_buffer(surface);
+        match self.coming.iter().position(|c| c.surface.wl_surface() == surface) {
+            Some(at) => {
+                let coming = self.coming.remove(at);
+                self.xdg_opened(coming);
+            }
+            None => self.xdg_refixed(surface),
+        }
         // A toplevel or popup is first configured once it has committed:
         // a toplevel with the size the window manager gives it, waited
         // for a moment where it hasn't said one yet.
@@ -1546,19 +1680,7 @@ impl XdgShellHandler for State {
             }
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        let Some(key) = self.display.open("", FIRST_SIZE.0 as i64, FIRST_SIZE.1 as i64, true) else {
-            surface.send_close();
-            return;
-        };
-        let pid = surface
-            .wl_surface()
-            .client()
-            .and_then(|client| client.get_credentials(&self.dh).ok())
-            .map(|credentials| credentials.pid);
-        if let Some(pid) = pid {
-            self.ending.opened(pid);
-        }
-        self.windows.push(Window::new(key, Shell::Xdg(surface), pid));
+        self.coming.push(Coming { surface, fullscreen: false, asked: Vec::new() });
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1620,6 +1742,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.coming.retain(|c| c.surface != surface);
         if let Some(at) = self.windows.iter().position(|w| w.toplevel == Shell::Xdg(surface.clone())) {
             let window = self.windows.remove(at);
             self.display.close(window.key);
@@ -1673,13 +1796,7 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        let title = with_states(surface.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|d| d.lock().unwrap().title.clone())
-                .unwrap_or_default()
-        });
+        let title = title_of(&surface);
         if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == Shell::Xdg(surface.clone())) {
             if window.title != title {
                 window.title = title.clone();
