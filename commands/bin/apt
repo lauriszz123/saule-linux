@@ -1,0 +1,41 @@
+#!/bin/sh
+# apt COMMAND …: what makers' instructions for Ubuntu ask of apt, done with
+# pkg, which installs the same packages here:
+#   apt update | upgrade | install NAME… | remove NAME… | autoremove
+#   apt search WORD… | show NAME | list [--installed | --upgradable]
+# (`apt-get` is this too.)
+me=$(basename "$0")
+command="" yes="" only="" list=""
+for word in "$@"; do
+    shift
+    case $word in
+        -y | --yes | --assume-yes | -qq) yes=-y ;;
+        --only-upgrade) only=1 ;;
+        --installed) list=installed ;;
+        --upgradable | --upgradeable) list=upgradable ;;
+        -*) ;; # Of how apt goes about it: nothing pkg has to be told.
+        *) if [ -z "$command" ]; then command=$word; else set -- "$@" "$word"; fi ;;
+    esac
+done
+case $command in
+    update) exec pkg update ;;
+    upgrade | full-upgrade | dist-upgrade) exec pkg upgrade $yes ;;
+    install)
+        if [ -n "$only" ]; then exec pkg upgrade $yes "$@"; fi
+        exec pkg install $yes "$@" ;;
+    remove | purge) exec pkg remove $yes "$@" ;;
+    autoremove | autopurge) exec pkg autoremove $yes ;;
+    clean | autoclean) exit 0 ;;
+    search | show) exec pkg "$command" "$@" ;;
+    list)
+        case $list in
+            installed) exec pkg list ;;
+            upgradable) exec pkg outdated ;;
+            *) echo "$me: say which: $me list --installed or --upgradable" >&2; exit 2 ;;
+        esac ;;
+    "")
+        echo "usage: $me update | upgrade | install NAME… | remove NAME… | autoremove | search WORD… | show NAME | list --installed" >&2
+        echo "Saule Linux installs with pkg; $me passes these on to it." >&2
+        exit 2 ;;
+    *) echo "$me: “$command” is not something pkg does. See “pkg help”." >&2; exit 2 ;;
+esac

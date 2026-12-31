@@ -1,0 +1,3 @@
+#!/bin/sh
+# As apt, by the name scripts and older instructions use.
+exec "$(dirname "$0")/apt" "$@"

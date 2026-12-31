@@ -70,6 +70,10 @@ pub fn attach() {
             }
         });
     }
+    // Where makers' instructions have the address of their archive and its
+    // key written (pkg reads the first): on the disk, so that they stay.
+    let _ = fs::create_dir_all(root.join("etc/apt/sources.list.d"));
+    let _ = fs::create_dir_all("/usr/share/keyrings");
     let _ = place_missing(&root.join("etc"), Path::new("/etc"));
     let _ = place_missing(&root.join("opt"), Path::new("/opt"));
     // What the programs keep (man's index of its pages, …): /var is in

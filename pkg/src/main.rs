@@ -27,6 +27,9 @@
 //!   --progress                  with install and upgrade: how it goes, as
 //!                               `progress …` lines (`Progress`)
 //!
+//! An app that is not in Ubuntu's archive (Claude, Chrome) is kept up to
+//! date from its maker's own (`sources.rs`).
+//!
 //! What is checked: the archive's lists against the hashes in its Release
 //! file, fetched over HTTPS from archive.ubuntu.com; each package against
 //! the SHA-256 its list gives. The packages' own install scripts are not
@@ -39,6 +42,7 @@ mod index;
 mod layout;
 mod net;
 mod resolve;
+mod sources;
 
 use std::collections::HashSet;
 use std::fs;
@@ -198,6 +202,8 @@ fn update(layout: &Layout, say: bool) -> io::Result<()> {
             }
         }
     }
+    let makers = sources::read(layout, &all, say);
+    all.push_str(&makers);
     let part = lists.join("index.part");
     fs::write(&part, all)?;
     fs::rename(part, lists.join("index"))?;
@@ -499,7 +505,7 @@ impl Source {
                     return Ok(cached);
                 }
                 fs::create_dir_all(layout.cache())?;
-                let hash = net::get_to(&format!("{}/{}", net::ARCHIVE, p.filename), &cached, &mut |done, _| on(done))?;
+                let hash = net::get_to(&address(p), &cached, &mut |done, _| on(done))?;
                 if hash != p.sha256 {
                     let _ = fs::remove_file(&cached);
                     return Err(wrong());
@@ -507,6 +513,15 @@ impl Source {
                 Ok(cached)
             }
         }
+    }
+}
+
+/// Where a package is downloaded from: Ubuntu's archive, or its maker's.
+fn address(p: &Package) -> String {
+    if sources::is_makers(p) {
+        p.filename.clone()
+    } else {
+        format!("{}/{}", net::ARCHIVE, p.filename)
     }
 }
 
@@ -567,6 +582,9 @@ fn put(layout: &Layout, file: &Path) -> io::Result<Vec<PathBuf>> {
             if let Some(at) = deb::alternative(layout, &link, &path) {
                 made.push(at);
             }
+        }
+        if let Some(p) = package_in(file) {
+            sources::keep(layout, &p.name, &script)?;
         }
     }
     if layout.live {
@@ -759,6 +777,7 @@ fn take_away(layout: &Layout, db: &mut Db, name: &str) -> io::Result<()> {
             }
         }
     }
+    sources::forget(layout, name);
     db.forget(name);
     db.save()
 }
@@ -802,7 +821,7 @@ fn outdated(layout: &Layout) -> io::Result<()> {
     let index = archive(layout)?;
     let db = Db::open(&layout.state());
     for (name, i) in &db.installed {
-        if let Some(p) = index.get(name).filter(|p| p.version != i.version) {
+        if let Some(p) = index.get(name).filter(|p| sources::replaces(p, &i.version)) {
             let summary = p.summary.replace(['\t', '\n'], " ");
             println!("{name}\t{}\t{}\t{}\t{summary}", i.version, p.version, p.size);
         }
@@ -843,7 +862,7 @@ fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::R
     let outdated: HashSet<String> = db
         .installed
         .iter()
-        .filter(|(n, i)| index.get(n).is_some_and(|p| p.version != i.version))
+        .filter(|(n, i)| index.get(n).is_some_and(|p| sources::replaces(p, &i.version)))
         .map(|(n, _)| n.clone())
         .collect();
     // Those chosen, with the upgrades they need; or all of them.
