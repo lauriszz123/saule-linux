@@ -15,6 +15,7 @@
 mod apps;
 mod gpu;
 mod hold;
+mod links;
 mod icons;
 mod compose;
 mod ending;
@@ -108,13 +109,14 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
 }
 
 fn main() {
-    // `saule-wayland --open ID`: the app ID opened by the bridge that is
-    // running, which gives it what it needs to come there. What the window
+    // `saule-wayland --open ID [LINK]`: the app ID opened by the bridge
+    // that is running, with a link of its own to open (`links.rs`), which gives it what it needs to come there. What the window
     // manager's search has init run, as the person, for a Linux app found.
     let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, id] = args.as_slice() {
+    if let [_, flag, id, link @ ..] = args.as_slice() {
         if flag == "--open" {
-            std::process::exit(if saule::open_in_running(id) { 0 } else { 1 });
+            let link = link.first().map(String::as_str);
+            std::process::exit(if saule::open_in_running(id, link) { 0 } else { 1 });
         }
     }
     // `saule-wayland --media BUS BUTTON`: a Linux app's play, pause, next
@@ -229,10 +231,10 @@ fn run() -> Result<(), String> {
         state.configure_due();
         state.hold_due();
         let windows = state.windows.len();
-        for id in state.display.service(windows).opened {
+        for (id, link) in state.display.service(windows).opened {
             // X11 apps' server, with the first app: it may be one.
             x11::start(&mut state, &events.handle(), drawing);
-            if !apps::open(&id) {
+            if !apps::open(&id, link.as_deref()) {
                 eprintln!("saule-wayland: could not open {id}");
             }
         }

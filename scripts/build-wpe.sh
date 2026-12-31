@@ -188,9 +188,9 @@ engine() {
 }
 
 # web/tests/video_test.c and memory_test.c, against the tree the engine is
-# built in; then files_test.c, downloads_test.c, blockers_test.c, scriptlets_test.c and cursor_test.c, on the engine and
-# WebKit as installed in $out (WebKit's processes where the library looks
-# for them).
+# built in; then those that need a page (TESTS names some of them:
+# TESTS="links" for links_test.c alone), on the engine and WebKit as
+# installed in $out (WebKit's processes where the library looks for them).
 test_engine() {
     local web=$here/web
     # LISTS: a folder of ad lists' rules (filters.rs's), compiled too.
@@ -217,31 +217,13 @@ test_engine() {
         --setenv WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS 1 \
         --setenv GIO_USE_PROXY_RESOLVER dummy \
         --chdir /tmp \
-        sh -c 'gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
-            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
-            /web/tests/files_test.c -o /tmp/files_test \
-            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/files_test &&
+        sh -ec 'for name in "$@"; do
             gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
-            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
-            /web/tests/downloads_test.c -o /tmp/downloads_test \
-            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/downloads_test &&
-            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
-            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
-            /web/tests/blockers_test.c -o /tmp/blockers_test \
-            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/blockers_test &&
-            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
-            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
-            /web/tests/scriptlets_test.c -o /tmp/scriptlets_test \
-            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/scriptlets_test &&
-            gcc -O2 -std=gnu11 -Wall -Wextra -Werror \
-            -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
-            /web/tests/cursor_test.c -o /tmp/cursor_test \
-            /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0 &&
-            /tmp/cursor_test'
+                -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
+                "/web/tests/${name}_test.c" -o "/tmp/${name}_test" \
+                /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0
+            "/tmp/${name}_test"
+        done' sh ${TESTS:-files downloads blockers scriptlets cursor links}
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with

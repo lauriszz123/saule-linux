@@ -21,6 +21,12 @@ pub struct App {
     /// Its entry says it is a game (`Categories=…Game…`): a launcher's
     /// (Epic Games', the Recomp launcher) or a game's own.
     pub game: bool,
+    /// The links it opens (`claude` for `claude://…`), as its entry says
+    /// (`MimeType=x-scheme-handler/claude;`).
+    pub links: Vec<String>,
+    /// Whether it is among the apps to find: an entry only for an app's
+    /// links (`code-url-handler`) says `NoDisplay`.
+    pub listed: bool,
 }
 
 /// The app whose windows say they are `app_id`: by its desktop entry's
@@ -114,6 +120,7 @@ pub fn tell(seen: &mut Vec<Option<std::time::SystemTime>>) {
         let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o644));
         let _ = fs::rename(&part, LIST);
     }
+    crate::links::tell();
 }
 
 /// Every app there is, by name, a later folder's entry over an earlier's:
@@ -123,6 +130,11 @@ pub fn installed() -> Vec<App> {
 }
 
 fn installed_all() -> Vec<App> {
+    entries().into_iter().filter(|app| app.listed).collect()
+}
+
+/// Those with an entry only for their links among them.
+pub fn entries() -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
     for folder in folders() {
         let Ok(entries) = fs::read_dir(&folder) else {
@@ -150,7 +162,7 @@ fn installed_all() -> Vec<App> {
 }
 
 /// The app a desktop entry describes, if it is one with a window.
-fn parse(id: &str, text: &str) -> Option<App> {
+pub fn parse(id: &str, text: &str) -> Option<App> {
     let mut in_entry = false;
     let mut name = None;
     let mut exec = None;
@@ -159,6 +171,8 @@ fn parse(id: &str, text: &str) -> Option<App> {
     let mut icon = String::new();
     let mut game = false;
     let mut hidden = false;
+    let mut listed = true;
+    let mut links = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -178,7 +192,12 @@ fn parse(id: &str, text: &str) -> Option<App> {
             "StartupWMClass" => class = value.trim().to_string(),
             "Icon" => icon = value.trim().to_string(),
             "Categories" => game = value.split(';').any(|category| category.trim() == "Game"),
-            "NoDisplay" | "Hidden" | "Terminal" if value.trim() == "true" => hidden = true,
+            "MimeType" => {
+                let kinds = value.split(';').filter_map(|kind| kind.trim().strip_prefix("x-scheme-handler/"));
+                links = kinds.map(str::to_ascii_lowercase).collect();
+            }
+            "NoDisplay" if value.trim() == "true" => listed = false,
+            "Hidden" | "Terminal" if value.trim() == "true" => hidden = true,
             _ => {}
         }
     }
@@ -192,6 +211,8 @@ fn parse(id: &str, text: &str) -> Option<App> {
         class,
         icon,
         game,
+        links,
+        listed,
     })
 }
 
@@ -324,8 +345,8 @@ const WAYLAND_SPEAKERS: [&[u8]; 7] = [
 /// program alone (ImageMagick's `display`) cannot, and is not offered. A
 /// program is read for the libraries it names; one that is not a program
 /// (a script that starts another) is given the benefit of the doubt.
-fn draws_here(exec: &str) -> bool {
-    let Some(program) = words(exec).into_iter().next() else {
+pub fn draws_here(exec: &str) -> bool {
+    let Some(program) = words(exec, None).into_iter().next() else {
         return false;
     };
     let Some(path) = found(&program) else {
@@ -362,9 +383,9 @@ pub(crate) fn found(program: &str) -> Option<PathBuf> {
         .find(|f| f.is_file())
 }
 
-/// The command an `Exec` line runs, as words: its field codes (`%U`, the
-/// files it is to open) left out, as nothing is given it to open.
-fn words(exec: &str) -> Vec<String> {
+/// The command an `Exec` line runs, as words: `link` where it takes what
+/// it is to open (`%U`), and its other field codes left out.
+fn words(exec: &str, link: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
@@ -392,6 +413,12 @@ fn words(exec: &str) -> Vec<String> {
                     word.push('%');
                     started = true;
                 }
+                Some('u' | 'U' | 'f' | 'F') => {
+                    if let Some(link) = link {
+                        word.push_str(link);
+                        started = true;
+                    }
+                }
                 _ => {}
             },
             _ => {
@@ -406,12 +433,21 @@ fn words(exec: &str) -> Vec<String> {
     out
 }
 
-/// Open the app `id`: false when there is none, or it could not start.
-pub fn open(id: &str) -> bool {
-    let Some(app) = installed().into_iter().find(|app| app.id == id) else {
+/// Whether there is an app `id` to open, or to open a link with.
+pub fn opens(id: &str, link: Option<&str>) -> bool {
+    entries().iter().any(|app| app.id == id && (app.listed || link.is_some()) && draws_here(&app.exec))
+}
+
+/// Open the app `id`, with `link` where it is to open one: false when
+/// there is none, or it could not start.
+pub fn open(id: &str, link: Option<&str>) -> bool {
+    if !opens(id, link) {
+        return false;
+    }
+    let Some(app) = entries().into_iter().find(|app| app.id == id) else {
         return false;
     };
-    let words = words(&app.exec);
+    let words = words(&app.exec, link);
     let Some((program, args)) = words.split_first() else {
         return false;
     };
@@ -576,7 +612,8 @@ mod tests {
         let app = parse("org.gnome.Epiphany", web).unwrap();
         assert_eq!((app.name.as_str(), app.exec.as_str()), ("Web", "epiphany %U"));
         assert!(parse("x", "[Desktop Entry]\nName=Top\nExec=htop\nType=Application\nTerminal=true\n").is_none());
-        assert!(parse("x", "[Desktop Entry]\nName=Hidden\nExec=x\nType=Application\nNoDisplay=true\n").is_none());
+        assert!(!parse("x", "[Desktop Entry]\nName=Hidden\nExec=x\nType=Application\nNoDisplay=true\n").unwrap().listed);
+        assert!(parse("x", "[Desktop Entry]\nName=Gone\nExec=x\nType=Application\nHidden=true\n").is_none());
     }
 
     #[test]
@@ -596,9 +633,17 @@ mod tests {
 
     #[test]
     fn field_codes_are_left_out_and_quotes_kept_together() {
-        assert_eq!(words("epiphany %U"), ["epiphany"]);
-        assert_eq!(words("\"/opt/my app/run\" --new-window %u"), ["/opt/my app/run", "--new-window"]);
-        assert_eq!(words("printf 100%%"), ["printf", "100%"]);
+        assert_eq!(words("epiphany %U", None), ["epiphany"]);
+        assert_eq!(words("\"/opt/my app/run\" --new-window %u", None), ["/opt/my app/run", "--new-window"]);
+        assert_eq!(words("printf 100%%", None), ["printf", "100%"]);
+    }
+
+    #[test]
+    fn a_link_goes_where_the_entry_takes_one_in_one_piece() {
+        let link = "claude://login?code=a b&c=\"%U\"";
+        assert_eq!(words("claude-desktop %U", Some(link)), ["claude-desktop", link]);
+        assert_eq!(words("code --open-url %u --uri=%u", Some(link)), ["code", "--open-url", link, &format!("--uri={link}")]);
+        assert_eq!(words("x %i %c", Some(link)), ["x"]);
     }
 }
 

@@ -19,8 +19,9 @@
 //!   linux-apps  on|off  [e:NAME=VALUE]…
 //!                               the bridge Linux apps' windows come
 //!                               through ([`BRIDGE`]) run, or not
-//!   linux-app   ID              the Linux app whose desktop entry is
-//!                               ID opened, by the bridge (Spotlight)
+//!   linux-app   ID  [LINK]      the Linux app whose desktop entry is
+//!                               ID opened, by the bridge (Spotlight),
+//!                               with a link of its own (claude://…)
 //!   linux-media BUS BUTTON      a Linux app's player (`org.mpris.…`)
 //!                               played, paused, skipped (Now Playing)
 //!   search                      the search agent ([`SEARCH`]) run, if it
@@ -462,6 +463,20 @@ fn fields(line: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `text` is a link: a scheme, a colon and what is meant for the
+/// app, no line ends or the like in it. Nothing an app could take for one
+/// of its options.
+fn is_link(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once(':') else {
+        return false;
+    };
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        && !rest.is_empty()
+        && text.len() <= 32 * 1024
+        && !text.contains(char::is_control)
+}
+
 /// A field as it is written in the answer: the other way.
 fn written(field: &str) -> String {
     field
@@ -574,7 +589,16 @@ fn act(request: &str) {
                 log::warn("Linux apps: an app asked for while the bridge is not running, or by no plain name");
                 return;
             }
-            let rest = [String::from("a:--open"), format!("a:{id}")];
+            let mut rest = vec![String::from("a:--open"), format!("a:{id}")];
+            // What the link holds may sign the person in: never logged.
+            match fields.get(2) {
+                Some(link) if is_link(link) => rest.push(format!("a:{link}")),
+                Some(_) => {
+                    log::warn(&format!("Linux apps: {id} not opened: what it is to open is no link"));
+                    return;
+                }
+                None => {}
+            }
             if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
                 log::warn(&format!("Linux apps: {id} not opened: {reason}"));
             }
@@ -915,6 +939,15 @@ mod tests {
         // And back, as an answer is written.
         for field in ["plain", "a\tb", "two\nlines", "back\\slash", ""] {
             assert_eq!(fields(&written(field)), [field]);
+        }
+    }
+
+    #[test]
+    fn an_app_is_given_a_link_and_nothing_else_to_open() {
+        assert!(super::is_link("claude://login/google-auth?code=a%20b&c=1"));
+        assert!(super::is_link("mailto:ada@example.com"));
+        for not in ["", "--no-sandbox", "/etc/passwd", "claude:", ":x", "-a:b", "a b:c", "claude://a\nb"] {
+            assert!(!super::is_link(not), "{not}");
         }
     }
 

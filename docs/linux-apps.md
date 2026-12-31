@@ -20,6 +20,12 @@ server: placed, decorated, focused and closed as a Saule app's is.
   runs beside it, which GTK and WebKit look for.
 - Spotlight finds the installed apps (their desktop entries) and opens
   them, through the bridge's own service, `saule.wayland`.
+- An app's own links (`claude://…`, which a sign-in in Web ends with) go
+  to the app whose desktop entry takes them
+  (`MimeType=x-scheme-handler/claude;`). The bridge says which there are
+  in `/tmp/saule-linux-links` (`links.rs`); Web asks before it opens one,
+  `open claude://…` in Terminal does not. The window manager passes the
+  link on through init and brings the app's window to the front.
 
 - Apps that draw only for X11 (Dolphin's Flatpak, Wine, older games) get
   an X server, Xwayland, started with the first app opened rather than at

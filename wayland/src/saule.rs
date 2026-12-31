@@ -33,9 +33,9 @@ pub const SOCKET: &str = "saule-wayland.sock";
 /// take the keys from 1 up.
 const SERVICE_KEY: u64 = 0;
 
-/// Ask the bridge that is running to open the app `id`: true when it
-/// would.
-pub fn open_in_running(id: &str) -> bool {
+/// Ask the bridge that is running to open the app `id`, with `link` where
+/// it is to open one: true when it would.
+pub fn open_in_running(id: &str, link: Option<&str>) -> bool {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
     let mut looper = Looper::new();
     // A bridge started just now for this (init's launcher, after it had
@@ -52,7 +52,8 @@ pub fn open_in_running(id: &str) -> bool {
             Err(_) => return false,
         }
     };
-    let reply = looper.call(&mut Inbox::default(), conn, ROOT, "open", vec![Wire::Str(id.to_string())]);
+    let said = std::iter::once(id).chain(link).map(|part| Wire::Str(part.to_string())).collect();
+    let reply = looper.call(&mut Inbox::default(), conn, ROOT, "open", said);
     // Waited for its answer, then a moment for it to be acted on, which
     // is on the bridge's next turn.
     let opened = matches!(reply.ok().and_then(|r| r.into_iter().next()), Some(Wire::Bool(true)));
@@ -85,14 +86,15 @@ pub enum Said {
 
 /// What Settings asked of the service that is the main loop's to do.
 pub struct Service {
-    pub opened: Vec<String>,
+    /// Apps, by their entry, each with the link it is to open.
+    pub opened: Vec<(String, Option<String>)>,
 }
 
 #[derive(Default)]
 struct Inbox {
     said: Vec<(u64, Said)>,
     windows: usize,
-    opened: Vec<String>,
+    opened: Vec<(String, Option<String>)>,
     gone: bool,
     /// The connection to the display server: the one whose closing is
     /// the end (Settings' come and go, as does the one to `saule.wm`).
@@ -176,8 +178,13 @@ impl Inbox {
                     .collect(),
             )]),
             ("open", [Wire::Str(id)]) => {
-                self.opened.push(id.clone());
-                Ok(vec![Wire::Bool(crate::apps::installed().iter().any(|app| &app.id == id))])
+                self.opened.push((id.clone(), None));
+                Ok(vec![Wire::Bool(crate::apps::opens(id, None))])
+            }
+            // The same, with a link for it.
+            ("open", [Wire::Str(id), Wire::Str(link)]) => {
+                self.opened.push((id.clone(), Some(link.clone())));
+                Ok(vec![Wire::Bool(crate::apps::opens(id, Some(link)))])
             }
             ("windows", []) => Ok(vec![Wire::Int(self.windows as i64)]),
             _ => Err(format!("{SERVICE} has no call `{method}`")),

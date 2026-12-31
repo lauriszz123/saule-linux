@@ -1192,10 +1192,35 @@ static void process_terminated(WebKitWebView *web, WebKitWebProcessTerminationRe
     page_event(data, "crashed\t%s", reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? "memory" : "crash");
 }
 
+/* Whether WebKit itself has something to show at `uri`; else it is an
+ * app's own link (claude://…, mailto:…). */
+static gboolean is_for_pages(const char *uri)
+{
+    static const char *const SCHEMES[] = { "http", "https", "about", "data", "blob", "file", "javascript" };
+    char *scheme = g_uri_parse_scheme(uri);
+    gboolean ours = !scheme;
+    for (guint i = 0; scheme && i < G_N_ELEMENTS(SCHEMES); i++)
+        ours = ours || g_ascii_strcasecmp(scheme, SCHEMES[i]) == 0;
+    g_free(scheme);
+    return ours;
+}
+
 static gboolean decide_policy(WebKitWebView *web, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data)
 {
     (void)web;
-    (void)data;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        /* An app's link, followed or gone to by a script or a server:
+         * the page stays, and the app asks whether to open it. */
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+        if (!uri || is_for_pages(uri))
+            return FALSE;
+        char *where = one_line(uri);
+        page_event(data, "app\t%s", where);
+        g_free(where);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE)
         return FALSE;
     WebKitResponsePolicyDecision *response = WEBKIT_RESPONSE_POLICY_DECISION(decision);

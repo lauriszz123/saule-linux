@@ -1,8 +1,9 @@
 #!/bin/sh
 # open [-a APP] [-e] [-R] [PATH …]: each opened in its app, as on a Mac:
 # a folder in Files, a picture, PDF or Markdown file in Preview, a link
-# in Web, anything else in Editor. -a opens them in APP (or APP alone), -e in Editor, -R
-# shows the file in Files.
+# in Web, an app's own link (claude://…) in that app, anything else in
+# Editor. -a opens them in APP (or APP alone), -e in Editor, -R shows the
+# file in Files.
 app="" reveal=0
 while getopts a:eRt opt; do
     case $opt in
@@ -28,6 +29,11 @@ for item in "$@"; do
             continue ;;
     esac
     if [ ! -e "$item" ]; then
+        # An app's link: the apps that open one, by the Wayland bridge.
+        id=$(awk -F '\t' -v "link=${item%%:*}" '$1 == tolower(link) { print $2; exit }' /tmp/saule-linux-links 2> /dev/null)
+        case $item in
+            *:*) if [ -n "$id" ]; then wmctl launch "$id" "$item" || status=1; continue; fi ;;
+        esac
         echo "open: there is no $item" >&2
         status=1; continue
     fi
