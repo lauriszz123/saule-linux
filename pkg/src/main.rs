@@ -208,9 +208,27 @@ fn update(layout: &Layout, say: bool) -> io::Result<()> {
     fs::write(&part, all)?;
     fs::rename(part, lists.join("index"))?;
     if say {
-        println!("Up to date.");
+        println!("{}", waiting_said(waiting(layout)?));
     }
     Ok(())
+}
+
+/// How many of the installed packages the lists have a newer version of.
+fn waiting(layout: &Layout) -> io::Result<usize> {
+    let index = archive(layout)?;
+    let db = Db::open(&layout.state());
+    let newer = |(name, i): &(&String, &Installed)| index.get(name.as_str()).is_some_and(|p| sources::replaces(p, &i.version));
+    Ok(db.installed.iter().filter(newer).count())
+}
+
+/// What `pkg update` ends with: the lists read are not the packages
+/// brought up to date, and "Up to date." was taken for that.
+fn waiting_said(count: usize) -> String {
+    match count {
+        0 => "Everything is up to date.".to_string(),
+        1 => "1 package can be upgraded: sudo pkg upgrade".to_string(),
+        n => format!("{n} packages can be upgraded: sudo pkg upgrade"),
+    }
 }
 
 /// One suite's packages, compacted (`index::compact`), a line each. A
@@ -1057,6 +1075,13 @@ fn fetch(layout: &Layout, words: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_of_the_lists_says_what_is_waiting() {
+        assert_eq!(waiting_said(0), "Everything is up to date.");
+        assert_eq!(waiting_said(1), "1 package can be upgraded: sudo pkg upgrade");
+        assert!(waiting_said(3).starts_with("3 packages can be upgraded"));
+    }
 
     /// A package file of `control`, as dpkg-deb makes one (an ar of
     /// debian-binary, control.tar.gz and data.tar).
