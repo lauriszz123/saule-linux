@@ -106,12 +106,12 @@ pub struct Window {
     /// Keys held down in it, as Linux numbers them.
     pub held: Vec<u32>,
     /// The Super key is down: what the window manager sends with it is
-    /// a Mac's Command shortcut (copy, paste, cut, undo, redo), which a
-    /// Linux app has on Ctrl (`key`). Super itself is not passed on.
+    /// a Mac's Command shortcut, which a Linux app mostly has on Ctrl
+    /// (`keys::command_as`). Super itself is not passed on.
     command: bool,
-    /// The keys pressed as such, and the modifiers each was sent with,
-    /// let go with it.
-    commanded: Vec<(u32, Vec<u32>)>,
+    /// The keys pressed as such, the key each was sent as, and the
+    /// modifiers it was sent with, let go with it.
+    commanded: Vec<(u32, u32, Vec<u32>)>,
     /// A terminal's app (`is_terminal`): its copy and paste take Shift
     /// as well, Ctrl+C being the shell's.
     terminal: bool,
@@ -717,7 +717,14 @@ impl State {
         } else {
             // Every key let go of: the window manager has the keyboard now,
             // and would never say so.
-            let held = std::mem::take(&mut self.windows[at].held);
+            // Those pressed as Command's were sent as others.
+            self.windows[at].command = false;
+            let mut held = std::mem::take(&mut self.windows[at].held);
+            for (code, key, with) in std::mem::take(&mut self.windows[at].commanded) {
+                held.retain(|&c| c != code);
+                held.push(key);
+                held.extend(with.into_iter().rev());
+            }
             let time = self.time();
             let keyboard = self.keyboard.clone();
             for code in held {
@@ -742,6 +749,16 @@ impl State {
         window.grabbing.last().cloned().or_else(|| window.toplevel.wl_surface())
     }
 
+    /// Those of the modifiers `with` that window `at`'s keyboard is not
+    /// holding already, pressed.
+    fn press_with(&mut self, at: usize, with: &[u32]) -> Vec<u32> {
+        let with: Vec<u32> = with.iter().copied().filter(|m| !self.windows[at].held.contains(m)).collect();
+        for &modifier in &with {
+            self.send_key(modifier, true);
+        }
+        with
+    }
+
     fn key(&mut self, at: usize, name: &str, down: bool) {
         let Some(code) = keys::code(name) else {
             return;
@@ -753,10 +770,10 @@ impl State {
         // Let go of a key pressed as Command's: with the modifiers it
         // was sent with.
         if !down {
-            if let Some(i) = self.windows[at].commanded.iter().position(|(c, _)| *c == code) {
-                let (_, with) = self.windows[at].commanded.remove(i);
+            if let Some(i) = self.windows[at].commanded.iter().position(|(c, ..)| *c == code) {
+                let (_, key, with) = self.windows[at].commanded.remove(i);
                 self.windows[at].held.retain(|&c| c != code);
-                self.send_key(code, false);
+                self.send_key(key, false);
                 for modifier in with.into_iter().rev() {
                     self.send_key(modifier, false);
                 }
@@ -764,14 +781,23 @@ impl State {
             }
         }
         if down && self.windows[at].command && !keys::is_modifier(code) {
-            if let Some(with) = keys::command_as(code, self.windows[at].terminal) {
-                let with: Vec<u32> = with.iter().copied().filter(|m| !self.windows[at].held.contains(m)).collect();
-                for &modifier in &with {
-                    self.send_key(modifier, true);
+            // Held down: the app repeats it itself.
+            if self.windows[at].held.contains(&code) {
+                return;
+            }
+            if let Some(chord) = keys::command_as(code, self.windows[at].terminal) {
+                if let Some((with, key)) = chord.first {
+                    let with = self.press_with(at, with);
+                    self.send_key(key, true);
+                    self.send_key(key, false);
+                    for modifier in with.into_iter().rev() {
+                        self.send_key(modifier, false);
+                    }
                 }
+                let with = self.press_with(at, chord.with);
                 self.windows[at].held.push(code);
-                self.send_key(code, true);
-                self.windows[at].commanded.push((code, with));
+                self.send_key(chord.key, true);
+                self.windows[at].commanded.push((code, chord.key, with));
                 return;
             }
         }

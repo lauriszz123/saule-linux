@@ -23,15 +23,44 @@ pub fn is_super(code: u32) -> bool {
 const LEFT_CTRL: u32 = 29;
 const LEFT_SHIFT: u32 = 42;
 
-/// A Mac's Command shortcut sent as Super with `code` (A, C, V, X, Z): the
-/// modifiers a Linux app has it on. Ctrl; in a terminal, select all, copy
-/// and paste with Shift as well (Ctrl+A and Ctrl+C are the shell's). None for any other key.
-pub fn command_as(code: u32, terminal: bool) -> Option<&'static [u32]> {
+/// What a Command shortcut is to a Linux app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chord {
+    /// Pressed and let go before it, with its modifiers.
+    pub first: Option<(&'static [u32], u32)>,
+    pub with: &'static [u32],
+    pub key: u32,
+}
+
+/// A Mac's Command shortcut, sent as Super with `code`, as a Linux app has
+/// it. With Ctrl, mostly; the ends of the line are Home and End. In a
+/// terminal, where Ctrl and a letter is the shell's, with Shift as well,
+/// and deleting to the ends of the line is Ctrl+U and Ctrl+K. None for a
+/// key that is nothing with Command: the function keys, Escape.
+pub fn command_as(code: u32, terminal: bool) -> Option<Chord> {
+    const NONE: &[u32] = &[];
     const CTRL: &[u32] = &[LEFT_CTRL];
+    const SHIFT_ONLY: &[u32] = &[LEFT_SHIFT];
     const CTRL_SHIFT: &[u32] = &[LEFT_CTRL, LEFT_SHIFT];
+    const BACKSPACE: u32 = 14;
+    const DELETE: u32 = 111;
+    const HOME: u32 = 102;
+    const END: u32 = 107;
+    let plain = |with, key| Some(Chord { first: None, with, key });
     match code {
-        30 | 46 | 47 if terminal => Some(CTRL_SHIFT),
-        30 | 46 | 47 | 45 | 44 => Some(CTRL),
+        105 => plain(NONE, HOME),
+        106 => plain(NONE, END),
+        BACKSPACE if terminal => plain(CTRL, 22),
+        DELETE if terminal => plain(CTRL, 37),
+        BACKSPACE => Some(Chord { first: Some((SHIFT_ONLY, HOME)), with: NONE, key: BACKSPACE }),
+        DELETE => Some(Chord { first: Some((SHIFT_ONLY, END)), with: NONE, key: DELETE }),
+        // Undo and cut, which a terminal has nothing for.
+        44 | 45 => plain(CTRL, code),
+        // The letters.
+        16..=25 | 30..=38 | 44..=50 if terminal => plain(CTRL_SHIFT, code),
+        16..=25 | 30..=38 | 44..=50 => plain(CTRL, code),
+        // 0 - = [ ] Return , /
+        11 | 12 | 13 | 26 | 27 | 28 | 51 | 53 => plain(CTRL, code),
         _ => None,
     }
 }
@@ -205,14 +234,39 @@ mod tests {
 
     #[test]
     fn a_command_shortcut_is_ctrl_s() {
-        let keys = |name: &str, terminal| command_as(code(name).unwrap(), terminal);
-        for name in ["a", "c", "v", "x", "z"] {
-            assert_eq!(keys(name, false), Some([LEFT_CTRL].as_slice()), "{name}");
+        let with = |name: &str, terminal| {
+            let chord = command_as(code(name).unwrap(), terminal).expect(name);
+            assert_eq!((chord.first, chord.key), (None, code(name).unwrap()), "{name}");
+            chord.with
+        };
+        for name in ["a", "c", "v", "x", "z", "t", "w", "n", "f", "g", "q", "p", "m", "0", "-", "=", ",", "["] {
+            assert_eq!(with(name, false), [LEFT_CTRL], "{name}");
         }
-        for name in ["a", "c", "v"] {
-            assert_eq!(keys(name, true), Some([LEFT_CTRL, LEFT_SHIFT].as_slice()), "{name}");
+        for name in ["a", "c", "v", "t", "w", "n", "f"] {
+            assert_eq!(with(name, true), [LEFT_CTRL, LEFT_SHIFT], "{name}");
         }
-        assert_eq!(keys("b", false), None);
+        for name in ["-", "0", ","] {
+            assert_eq!(with(name, true), [LEFT_CTRL], "{name}");
+        }
+        assert_eq!(command_as(code("escape").unwrap(), false), None);
+        assert_eq!(command_as(code("up").unwrap(), false), None);
+    }
+
+    #[test]
+    fn command_with_an_arrow_or_backspace_is_the_line_s() {
+        let of = |name: &str, terminal| command_as(code(name).unwrap(), terminal).unwrap();
+        let (home, end) = (code("home").unwrap(), code("end").unwrap());
+        for terminal in [false, true] {
+            assert_eq!(of("left", terminal), Chord { first: None, with: &[], key: home });
+            assert_eq!(of("right", terminal), Chord { first: None, with: &[], key: end });
+        }
+        // Selected to the start, and deleted.
+        let back = of("backspace", false);
+        assert_eq!((back.first, back.key), (Some(([LEFT_SHIFT].as_slice(), home)), code("backspace").unwrap()));
+        assert_eq!(of("delete", false).first, Some(([LEFT_SHIFT].as_slice(), end)));
+        // The shell's own.
+        assert_eq!(of("backspace", true), Chord { first: None, with: &[LEFT_CTRL], key: code("u").unwrap() });
+        assert_eq!(of("delete", true), Chord { first: None, with: &[LEFT_CTRL], key: code("k").unwrap() });
     }
 
     #[test]
