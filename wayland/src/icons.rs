@@ -97,36 +97,95 @@ fn find(name: &str) -> Vec<PathBuf> {
     found
 }
 
+/// The most a picture is enlarged for the margin it leaves round its icon.
+const MOST: f32 = 1.35;
+
+/// How solid a pixel is (of 255) to be the icon's own, not its shadow's.
+const SOLID: u8 = 200;
+
 /// The icon at `source`, an SVG or a PNG, in the middle of a square of
-/// [`SIZE`], as big as fits; nil where nothing of it shows.
+/// [`SIZE`], as big as fits; nil where nothing of it shows. A clear margin
+/// round it, which some pictures keep as a Mac's do (with a shadow in it),
+/// is left out: the icon itself fills the square, as those drawn here do.
 fn render(source: &Path) -> Option<Pixmap> {
-    let mut canvas = Pixmap::new(SIZE, SIZE)?;
     let bytes = fs::read(source).ok()?;
-    let side = SIZE as f32;
-    let fit = |w: f32, h: f32| {
-        let scale = side / w.max(h);
-        Transform::from_scale(scale, scale).post_translate((side - w * scale) / 2.0, (side - h * scale) / 2.0)
-    };
-    if source.extension().is_some_and(|e| e == "svg") {
+    let picture = if source.extension().is_some_and(|e| e == "svg") {
         let mut options = usvg::Options::default();
         // Letters drawn as text (XTerm's "XT"): in this system's fonts.
         // Read only for such an icon, as the fonts are many.
         if bytes.windows(5).any(|w| w == b"<text") {
             options.fontdb_mut().load_system_fonts();
         }
-        let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
-        let size = tree.size();
-        resvg::render(&tree, fit(size.width(), size.height()), &mut canvas.as_mut());
+        Picture::Drawn(Box::new(usvg::Tree::from_data(&bytes, &options).ok()?))
     } else {
-        let picture = Pixmap::decode_png(&bytes).ok()?;
-        let paint = PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..PixmapPaint::default()
-        };
-        let at = fit(picture.width() as f32, picture.height() as f32);
-        canvas.draw_pixmap(0, 0, picture.as_ref(), &paint, at, None);
+        Picture::Pixels(Pixmap::decode_png(&bytes).ok()?)
+    };
+    // Looked at larger than it is shown, for its edges to be exact.
+    let look = SIZE * 4;
+    let whole = picture.at(look, Transform::identity())?;
+    if !whole.pixels().iter().any(|p| p.alpha() > 0) {
+        return None;
     }
-    canvas.pixels().iter().any(|p| p.alpha() > 0).then_some(canvas)
+    let mut to = Transform::identity();
+    if let Some((left, top, right, bottom)) = solid(&whole) {
+        let side = look as f32;
+        let grow = (side / (right - left).max(bottom - top)).clamp(1.0, MOST);
+        if grow > 1.02 {
+            let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+            let small = SIZE as f32 / side;
+            to = Transform::from_translate(-x * small, -y * small)
+                .post_scale(grow, grow)
+                .post_translate(SIZE as f32 / 2.0, SIZE as f32 / 2.0);
+        }
+    }
+    picture.at(SIZE, to)
+}
+
+/// The box round the solid pixels of `canvas`: left, top, right, bottom.
+fn solid(canvas: &Pixmap) -> Option<(f32, f32, f32, f32)> {
+    let wide = canvas.width() as usize;
+    let mut found: Option<(usize, usize, usize, usize)> = None;
+    for (i, pixel) in canvas.pixels().iter().enumerate() {
+        if pixel.alpha() >= SOLID {
+            let (x, y) = (i % wide, i / wide);
+            let (l, t, r, b) = found.unwrap_or((x, y, x, y));
+            found = Some((l.min(x), t.min(y), r.max(x), b.max(y)));
+        }
+    }
+    found.map(|(l, t, r, b)| (l as f32, t as f32, r as f32 + 1.0, b as f32 + 1.0))
+}
+
+enum Picture {
+    Drawn(Box<usvg::Tree>),
+    Pixels(Pixmap),
+}
+
+impl Picture {
+    /// Drawn as big as fits in the middle of a square of `side` pixels,
+    /// then moved by `then`.
+    fn at(&self, side: u32, then: Transform) -> Option<Pixmap> {
+        let mut canvas = Pixmap::new(side, side)?;
+        let (w, h) = match self {
+            Picture::Drawn(tree) => (tree.size().width(), tree.size().height()),
+            Picture::Pixels(picture) => (picture.width() as f32, picture.height() as f32),
+        };
+        let side = side as f32;
+        let scale = side / w.max(h);
+        let at = Transform::from_scale(scale, scale)
+            .post_translate((side - w * scale) / 2.0, (side - h * scale) / 2.0)
+            .post_concat(then);
+        match self {
+            Picture::Drawn(tree) => resvg::render(tree, at, &mut canvas.as_mut()),
+            Picture::Pixels(picture) => {
+                let paint = PixmapPaint {
+                    quality: FilterQuality::Bicubic,
+                    ..PixmapPaint::default()
+                };
+                canvas.draw_pixmap(0, 0, picture.as_ref(), &paint, at, None);
+            }
+        }
+        Some(canvas)
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +210,33 @@ mod tests {
         assert_eq!((middle.red(), middle.green(), middle.blue()), (0x34, 0x78, 0xf6));
         let _ = fs::remove_file(&svg);
         let _ = fs::remove_dir(&dir);
+    }
+
+    /// The box of the solid part of `body` (an SVG of 100) as rendered.
+    fn box_of(name: &str, body: &str) -> (f32, f32, f32, f32) {
+        let file = std::env::temp_dir().join(format!("saule-icons-{name}-{}.svg", std::process::id()));
+        fs::write(&file, format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{body}</svg>"##)).unwrap();
+        let drawn = render(&file).unwrap();
+        let _ = fs::remove_file(&file);
+        solid(&drawn).unwrap()
+    }
+
+    #[test]
+    fn a_margin_round_the_icon_is_left_out() {
+        let side = SIZE as f32;
+        // As Claude's: a tenth clear on each side, a shadow in it.
+        let shadow = r##"<rect x="6" y="8" width="88" height="88" opacity="0.2"/>"##;
+        let mac = box_of("mac", &format!(r##"{shadow}<rect x="10" y="10" width="80" height="80" fill="#d97757"/>"##));
+        assert_eq!(mac, (0.0, 0.0, side, side));
+        // One that fills its picture is as it was.
+        assert_eq!(box_of("full", r##"<rect width="100" height="100"/>"##), (0.0, 0.0, side, side));
+        // Wide: it fills across, and stays in the middle.
+        let wide = box_of("wide", r##"<rect x="10" y="30" width="80" height="40"/>"##);
+        assert_eq!((wide.0, wide.2), (0.0, side));
+        assert_eq!(wide.1, side - wide.3);
+        // A small mark grows only so far.
+        let small = box_of("small", r##"<rect x="40" y="40" width="20" height="20"/>"##);
+        assert!(small.2 - small.0 < side * 0.2 * MOST + 2.0);
     }
 
     #[test]
