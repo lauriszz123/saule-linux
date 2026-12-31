@@ -204,6 +204,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_shortcut_is_ctrl_s() {
+        let keys = |name: &str, terminal| command_as(code(name).unwrap(), terminal);
+        for name in ["a", "c", "v", "x", "z"] {
+            assert_eq!(keys(name, false), Some([LEFT_CTRL].as_slice()), "{name}");
+        }
+        for name in ["a", "c", "v"] {
+            assert_eq!(keys(name, true), Some([LEFT_CTRL, LEFT_SHIFT].as_slice()), "{name}");
+        }
+        assert_eq!(keys("b", false), None);
+    }
+
+    #[test]
     fn letters_digits_and_modifiers_have_their_linux_codes() {
         assert_eq!(code("a"), Some(30));
         assert_eq!(code("0"), Some(11));
@@ -283,17 +295,5 @@ mod cursor_tests {
         assert_eq!(cursor_name(I::Grabbing), "grab");
         assert_eq!(cursor_name(I::EwResize), "resizeleftright");
         assert_eq!(cursor_name(I::Wait), "arrow");
-    }
-
-    #[test]
-    fn a_command_shortcut_is_ctrl_s() {
-        let keys = |name: &str, terminal| command_as(code(name).unwrap(), terminal);
-        for name in ["a", "c", "v", "x", "z"] {
-            assert_eq!(keys(name, false), Some([LEFT_CTRL].as_slice()), "{name}");
-        }
-        for name in ["a", "c", "v"] {
-            assert_eq!(keys(name, true), Some([LEFT_CTRL, LEFT_SHIFT].as_slice()), "{name}");
-        }
-        assert_eq!(keys("b", false), None);
     }
 }
