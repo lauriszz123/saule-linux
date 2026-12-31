@@ -20,6 +20,9 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 [dev-dependencies]
 # The X11 app of the end-to-end tests (tests/).
 x11rb = { version = "0.13", features = ["xfixes"] }
+# The Wayland app of the clipboard's.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [profile.release]
 opt-level = 2

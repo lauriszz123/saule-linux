@@ -16,7 +16,8 @@ server: placed, decorated, focused and closed as a Saule app's is.
   or with the keyboard (`state.rs`). The keymap is the window manager's
   layout, so apps type what the keyboard says. Apps are told they are
   tiled and to leave their title bars to the window manager.
-- The clipboard is the display server's, both ways. A D-Bus session bus
+- The clipboard is the display server's, both ways, for Wayland and X11
+  apps alike (`clipboard.rs`): text only. A D-Bus session bus
   runs beside it, which GTK and WebKit look for.
 - Spotlight finds the installed apps (their desktop entries) and opens
   them, through the bridge's own service, `saule.wayland`.

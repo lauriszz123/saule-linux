@@ -17,6 +17,7 @@
 //! drawn in a window of its own, so where it is in X's space only says
 //! where its menus are, against it.
 
+use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -29,10 +30,12 @@ use smithay::reexports::x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, 
 use smithay::reexports::x11rb::rust_connection::RustConnection;
 use smithay::reexports::x11rb::{self, CURRENT_TIME};
 use smithay::utils::{Logical, Rectangle, Size};
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
+use crate::clipboard;
 use crate::state::{Asked, Shell, State};
 
 /// The X display apps are told (`DISPLAY`), once Xwayland is started.
@@ -79,6 +82,8 @@ pub struct X11 {
     focus: Option<RustConnection>,
     /// The window X's keyboard was last given or offered to.
     had: Option<u32>,
+    /// The loop copied text comes through.
+    events: Option<LoopHandle<'static, State>>,
 }
 
 impl X11 {
@@ -133,6 +138,21 @@ impl X11 {
         }
     }
 
+    /// Text copied elsewhere offered to X11 apps, as `types`.
+    pub fn offer(&mut self, types: Vec<String>) {
+        if let Some(wm) = self.wm.as_mut() {
+            let _ = wm.new_selection(SelectionTarget::Clipboard, Some(types));
+        }
+    }
+
+    /// The X11 app that copied asked for it as `mime`, written to `to`.
+    pub fn ask(&mut self, mime: String, to: OwnedFd) -> bool {
+        match (self.wm.as_mut(), self.events.clone()) {
+            (Some(wm), Some(events)) => wm.send_selection(SelectionTarget::Clipboard, mime, to, events).is_ok(),
+            _ => false,
+        }
+    }
+
     /// The window `window` over the other X11 windows: what X tells
     /// apps that ask which of theirs is on top.
     pub fn raise(&mut self, window: &X11Surface) {
@@ -173,6 +193,9 @@ pub fn start(state: &mut State, handle: &LoopHandle<'static, State>, drawing: &[
             match X11Wm::start_wm(wm_handle.clone(), x11_socket, client.clone()) {
                 Ok(wm) => {
                     state.x11.wm = Some(wm);
+                    state.x11.events = Some(wm_handle.clone());
+                    // What was copied before X11 apps could be told.
+                    state.x11_copy_gone();
                     eprintln!("saule-wayland: X11 apps open at :{display_number} (Xwayland)");
                 }
                 Err(e) => eprintln!("saule-wayland: X11 apps have no window manager: {e}"),
@@ -242,6 +265,27 @@ pub fn given(size: (i32, i32), fixed: Option<(i32, i32)>) -> (i32, i32) {
 impl XwmHandler for State {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         self.x11.wm.as_mut().expect("X asks only once its window manager is there")
+    }
+
+    /// An X11 app pastes: one that has the keyboard may, as with Wayland's.
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        clipboard::is_clipboard(selection) && self.x11.had.is_some()
+    }
+
+    fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, _mime_type: String, fd: OwnedFd) {
+        clipboard::give(self.copied_text(), fd);
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if clipboard::is_clipboard(selection) {
+            self.copied(clipboard::From::X11, &mime_types);
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        if clipboard::is_clipboard(selection) {
+            self.x11_copy_gone();
+        }
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}

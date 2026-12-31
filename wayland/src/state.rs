@@ -14,8 +14,7 @@
 //! `xdg-decoration`), as each window's place and size are the window
 //! manager's to choose.
 
-use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::time::Instant;
 
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -61,7 +60,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::selection::data_device::{
-    request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+    set_data_device_focus,
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
@@ -82,11 +81,9 @@ use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, XWaylandClientData};
 
 use crate::compose::{self, Area, Frame, Pixels, SurfacePixels};
+use crate::clipboard;
 use crate::keys;
 use crate::saule::{self, Said};
-
-/// The text types copied text goes as, and is asked for as.
-const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT"];
 
 /// How big a window is made before the window manager has said: an app
 /// draws at it until then.
@@ -302,10 +299,8 @@ pub struct State {
     pub x11: crate::x11::X11,
     pub xwayland_shell: XWaylandShellState,
     pub(crate) start: Instant,
-    /// Copied text on its way from an app, read as it comes.
-    reading: Vec<(std::fs::File, Vec<u8>)>,
-    /// The text last on both sides' clipboards.
-    clipboard: String,
+    /// The clipboard (`clipboard.rs`).
+    pub(crate) copies: clipboard::Copies,
     /// The window the pointer is over, for its cursor.
     pub(crate) under: Option<u64>,
     /// The pointer held in place for a game (`hold.rs`).
@@ -417,8 +412,7 @@ impl State {
             x11: crate::x11::X11::default(),
             xwayland_shell: XWaylandShellState::new::<State>(dh),
             start: Instant::now(),
-            reading: Vec::new(),
-            clipboard: String::new(),
+            copies: clipboard::Copies::default(),
             under: None,
             hold: crate::hold::Hold::new(dh),
             gestures: PointerGesturesState::new::<State>(dh),
@@ -919,55 +913,6 @@ impl State {
         window.grabbing.clear();
         window.placed_popups.clear();
         window.dirty = true;
-    }
-
-    // ---- The clipboard -----------------------------------------------------
-
-    /// What the display server's clipboard has, offered to the apps here,
-    /// when it is new.
-    fn take_clipboard(&mut self) {
-        let text = self.display.clipboard();
-        if text.is_empty() || text == self.clipboard {
-            return;
-        }
-        self.clipboard = text.clone();
-        let types = TEXT_TYPES.iter().map(|t| t.to_string()).collect();
-        set_data_device_selection(&self.dh, &self.seat, types, text);
-    }
-
-    /// Copied text arriving from apps: what has come, and what is whole
-    /// put on the display server's clipboard.
-    pub fn read_copies(&mut self) {
-        let mut done = Vec::new();
-        for (i, (file, text)) in self.reading.iter_mut().enumerate() {
-            let mut buf = [0u8; 4096];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => {
-                        done.push(i);
-                        break;
-                    }
-                    Ok(n) => text.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        done.push(i);
-                        break;
-                    }
-                }
-            }
-        }
-        for i in done.into_iter().rev() {
-            let (_, bytes) = self.reading.remove(i);
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            if !text.is_empty() {
-                self.clipboard = text.clone();
-                self.display.set_clipboard(&text);
-            }
-        }
-    }
-
-    pub fn reading_fds(&self) -> Vec<i32> {
-        self.reading.iter().map(|(f, _)| f.as_raw_fd()).collect()
     }
 
     // ---- X11 windows (`x11.rs`) -------------------------------------------
@@ -1751,45 +1696,17 @@ impl SeatHandler for State {
 }
 
 impl SelectionHandler for State {
-    type SelectionUserData = String;
+    // The text is `Copies`' own, there when it is asked for.
+    type SelectionUserData = ();
 
-    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {
-        if ty != SelectionTarget::Clipboard {
-            return;
-        }
-        let Some(source) = source else {
-            return;
-        };
-        let types = source.mime_types();
-        let Some(mime) = TEXT_TYPES.iter().find(|t| types.iter().any(|m| m == *t)) else {
-            return;
-        };
-        let mut fds = [0; 2];
-        // SAFETY: a plain system call into an array of two.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return;
-        }
-        // SAFETY: both ends were just made, and are ours alone.
-        let (read, write) = unsafe {
-            use std::os::fd::FromRawFd;
-            (std::fs::File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
-        };
-        if request_data_device_client_selection::<State>(&seat, mime.to_string(), write).is_ok() {
-            self.reading.push((read, Vec::new()));
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        if let Some(source) = source.filter(|_| clipboard::is_clipboard(ty)) {
+            self.copied(clipboard::From::Wayland, &source.mime_types());
         }
     }
 
-    fn send_selection(
-        &mut self,
-        _ty: SelectionTarget,
-        _mime_type: String,
-        fd: OwnedFd,
-        _seat: Seat<Self>,
-        text: &String,
-    ) {
-        let mut file = std::fs::File::from(fd);
-        let _ = file.write_all(text.as_bytes());
-        let _ = file.as_fd();
+    fn send_selection(&mut self, _ty: SelectionTarget, _mime_type: String, fd: OwnedFd, _seat: Seat<Self>, _: &()) {
+        clipboard::give(self.copied_text(), fd);
     }
 }
 

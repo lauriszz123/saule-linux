@@ -23,15 +23,15 @@ pub fn is_super(code: u32) -> bool {
 const LEFT_CTRL: u32 = 29;
 const LEFT_SHIFT: u32 = 42;
 
-/// A Mac's Command shortcut sent as Super with `code` (C, V, X, Z): the
-/// modifiers a Linux app has it on. Ctrl; in a terminal, copy and paste
-/// with Shift as well (Ctrl+C is the shell's). None for any other key.
+/// A Mac's Command shortcut sent as Super with `code` (A, C, V, X, Z): the
+/// modifiers a Linux app has it on. Ctrl; in a terminal, select all, copy
+/// and paste with Shift as well (Ctrl+A and Ctrl+C are the shell's). None for any other key.
 pub fn command_as(code: u32, terminal: bool) -> Option<&'static [u32]> {
     const CTRL: &[u32] = &[LEFT_CTRL];
     const CTRL_SHIFT: &[u32] = &[LEFT_CTRL, LEFT_SHIFT];
     match code {
-        46 | 47 if terminal => Some(CTRL_SHIFT),
-        46 | 47 | 45 | 44 => Some(CTRL),
+        30 | 46 | 47 if terminal => Some(CTRL_SHIFT),
+        30 | 46 | 47 | 45 | 44 => Some(CTRL),
         _ => None,
     }
 }
@@ -283,5 +283,17 @@ mod cursor_tests {
         assert_eq!(cursor_name(I::Grabbing), "grab");
         assert_eq!(cursor_name(I::EwResize), "resizeleftright");
         assert_eq!(cursor_name(I::Wait), "arrow");
+    }
+
+    #[test]
+    fn a_command_shortcut_is_ctrl_s() {
+        let keys = |name: &str, terminal| command_as(code(name).unwrap(), terminal);
+        for name in ["a", "c", "v", "x", "z"] {
+            assert_eq!(keys(name, false), Some([LEFT_CTRL].as_slice()), "{name}");
+        }
+        for name in ["a", "c", "v"] {
+            assert_eq!(keys(name, true), Some([LEFT_CTRL, LEFT_SHIFT].as_slice()), "{name}");
+        }
+        assert_eq!(keys("b", false), None);
     }
 }

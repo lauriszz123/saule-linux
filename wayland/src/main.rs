@@ -13,6 +13,7 @@
 //! Settings finds it as `saule.wayland` (`saule::SERVICE`).
 
 mod apps;
+mod clipboard;
 mod gpu;
 mod hold;
 mod links;

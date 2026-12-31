@@ -43,8 +43,10 @@ pub struct Desk {
     pub windows: HashMap<i64, Shown>,
     /// The window the pointer is held for (`holdPointer`).
     pub holding: Option<i64>,
+    /// What was copied last, by any app.
+    pub clipboard: String,
     /// How many it has opened, the last one's number.
-    opened: i64,
+    pub opened: i64,
 }
 
 impl Handler for Desk {
@@ -61,7 +63,11 @@ impl Handler for Desk {
                 ("screenScale", Wire::Float(self.scale)),
             ]),
             (DISPLAY, "gpu", _) => Ok(vec![Wire::Bool(false), Wire::Int(2), Wire::Int(0), Wire::Bool(true)]),
-            (DISPLAY, "getClipboard", _) => Ok(vec![Wire::Str(String::new())]),
+            (DISPLAY, "getClipboard", _) => Ok(vec![Wire::Str(self.clipboard.clone())]),
+            (DISPLAY, "setClipboard", [Wire::Str(text)]) => {
+                self.clipboard = text.clone();
+                Ok(Vec::new())
+            }
             (DISPLAY, "createWindow", [_, Wire::Int(w), Wire::Int(h), Wire::Object(ObjRef::Remote { id: events, .. }), Wire::Bool(resizable)]) => {
                 self.opened += 1;
                 let id = self.opened;
@@ -86,7 +92,7 @@ pub struct Bridge {
     looper: Looper,
     pub desk: Desk,
     child: Child,
-    folder: PathBuf,
+    pub folder: PathBuf,
     pub display: String,
 }
 
@@ -141,7 +147,7 @@ impl Bridge {
         let lines = lines_of(child.stderr.take().unwrap());
         let mut started = Bridge {
             looper,
-            desk: Desk { screen, scale: 1.0, windows: HashMap::new(), holding: None, opened: 0 },
+            desk: Desk { screen, scale: 1.0, windows: HashMap::new(), holding: None, clipboard: String::new(), opened: 0 },
             child,
             folder: folder.clone(),
             display: String::new(),
