@@ -921,6 +921,21 @@ impl WebPage {
         unsafe { sw_page_drop_files(self.page, x, y, paths.as_ptr()) };
     }
 
+    /// A finger is held on the page at (`x`, `y`): what is there (a
+    /// picture, a link, chosen text) is made a file, told as the event
+    /// "dragged PATH NAME".
+    pub fn lift(&self, x: f64, y: f64) {
+        if self.page.is_null() {
+            return;
+        }
+        if let Some(at) = optional(c"sw_page_lift") {
+            // SAFETY: the engine's `void sw_page_lift(SwPage *, double, double)`,
+            // with a page of its own.
+            let lift = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut SwPage, f64, f64)>(at) };
+            unsafe { lift(self.page, x, y) };
+        }
+    }
+
     /// Find `text` in the page, the next match (or the one before); ""
     /// ends finding.
     pub fn find(&self, text: &str, backwards: bool) {

@@ -557,6 +557,8 @@ name = "saule-pdf"
 version = "0.1.0"
 dependencies = [
  "hayro",
+ "png",
+ "zune-jpeg",
 ]
 
 [[package]]

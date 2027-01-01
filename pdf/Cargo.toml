@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 hayro = "0.9"
+# What hayro reads pictures with already: photographs for Quick Look.
+png = "0.18"
+zune-jpeg = "0.5"
 
 [profile.release]
 opt-level = 3

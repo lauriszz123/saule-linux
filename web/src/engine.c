@@ -32,6 +32,7 @@
  */
 
 #define _GNU_SOURCE
+#include "drag.h"
 #include "engine.h"
 #include "extensions.h"
 #include "memory.h"
@@ -308,6 +309,12 @@ static void fullscreen_refused(WebKitUserContentManager *content, JSCValue *why,
     ask_fullscreen_again();
 }
 
+/* The page last pressed: what is dragged is dragged out of it. */
+static SwPage *pressed;
+
+static WebKitWebView *pressed_view(void);
+static void drag_told(WebKitWebView *web, const char *what, const char *first, const char *second);
+
 static WebKitUserContentManager *page_content(void)
 {
     static WebKitUserContentManager *content;
@@ -322,6 +329,7 @@ static WebKitUserContentManager *page_content(void)
     webkit_user_script_unref(fullscreen);
     webkit_user_content_manager_register_script_message_handler(content, "sauleFullscreen", NULL);
     g_signal_connect(content, "script-message-received::sauleFullscreen", G_CALLBACK(fullscreen_refused), NULL);
+    drag_content(content, pressed_view, drag_told);
     if (g_strcmp0(g_getenv("SAULE_WEB_TOUCH"), "1") == 0) {
         WebKitUserScript *script = webkit_user_script_new(
             "Object.defineProperty(Navigator.prototype, 'maxTouchPoints',"
@@ -1065,10 +1073,37 @@ void sw_page_choose_files(SwPage *page, const char *paths)
  * the page's own script, as text. */
 #define MAX_DROPPED (64 * 1024 * 1024)
 
+static WebKitWebView *pressed_view(void)
+{
+    return pressed ? pressed->web : NULL;
+}
+
+/* "dragged PATH NAME": something is dragged out of the page, or a finger
+ * held on it has it ready; "takes 1" and "takes 0": whether the page
+ * takes it itself where the pointer is. */
+static void drag_told(WebKitWebView *web, const char *what, const char *first, const char *second)
+{
+    SwPage *page = g_object_get_data(G_OBJECT(web), "saule-page");
+    if (page)
+        page_event(page, "%s\t%s\t%s", what, first, second);
+}
+
+void sw_page_lift(SwPage *page, double x, double y)
+{
+    double zoom = webkit_web_view_get_zoom_level(page->web);
+    if (zoom <= 0.0)
+        zoom = 1.0;
+    pressed = page;
+    drag_lift(page->web, x / zoom, y / zoom);
+}
+
 /* What the page is given for files dropped on it, at (x, y) in its CSS
  * pixels: as a browser gives files dragged from the desktop, a drag over
- * what is there and a drop, with the files. A file field there has them
- * chosen instead, as dropping on one does. */
+ * what is there and, where that takes it (it stops the browser's own way
+ * with a drag, as every place for files does), a drop with the files. A
+ * file field there has them chosen instead, as dropping on one does. A
+ * place that takes none is said to, and the app opens them as Safari
+ * does. */
 static const char DROP_SCRIPT[] =
     "const dt = new DataTransfer();\n"
     "const named = names.split('\\n'), typed = types.split('\\n'), held = contents.split('\\n');\n"
@@ -1078,30 +1113,61 @@ static const char DROP_SCRIPT[] =
     "  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);\n"
     "  dt.items.add(new File([bytes], named[n], {type: typed[n]}));\n"
     "}\n"
-    "const at = document.elementFromPoint(x, y) || document.body;\n"
-    "if (at instanceof HTMLInputElement && at.type === 'file' && !at.disabled) {\n"
-    "  at.files = dt.files;\n"
+    "const seen = window.visualViewport;\n"
+    "if (seen) { x = x / seen.scale + seen.offsetLeft; y = y / seen.scale + seen.offsetTop; }\n"
+    "let at = document.elementFromPoint(x, y) || document.body;\n"
+    /* Into a frame of the page's own site, and what a component holds. */
+    "for (let deeper = true; deeper;) {\n"
+    "  deeper = false;\n"
+    "  let held = null;\n"
+    "  try { held = at.localName === 'iframe' ? at.contentDocument : null; } catch (e) {}\n"
+    "  if (held) { const box = at.getBoundingClientRect(); x -= box.left + at.clientLeft; y -= box.top + at.clientTop; }\n"
+    "  const inner = (held || at.shadowRoot)?.elementFromPoint(x, y);\n"
+    "  if (inner && inner !== at) { at = inner; deeper = true; }\n"
+    "}\n"
+    "const label = at.closest('label');\n"
+    "const field = at.localName === 'input' ? at : label && label.control;\n"
+    "if (field && field.type === 'file' && !field.disabled) {\n"
+    "  if (!count) return 'large';\n"
+    "  at = field;\n"
+    "  const first = new DataTransfer();\n"
+    "  for (const file of dt.files) if (at.multiple || !first.files.length) first.items.add(file);\n"
+    "  at.files = first.files;\n"
     "  at.dispatchEvent(new Event('input', {bubbles: true}));\n"
     "  at.dispatchEvent(new Event('change', {bubbles: true}));\n"
     "  return 'field';\n"
     "}\n"
     "const said = {bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt};\n"
     "at.dispatchEvent(new DragEvent('dragenter', said));\n"
-    "at.dispatchEvent(new DragEvent('dragover', said));\n"
+    "const takes = !at.dispatchEvent(new DragEvent('dragover', said));\n"
+    "if (!takes || !count) {\n"
+    "  at.dispatchEvent(new DragEvent('dragleave', said));\n"
+    "  return takes ? 'large' : 'left';\n"
+    "}\n"
     "at.dispatchEvent(new DragEvent('drop', said));\n"
     "return 'dropped';\n";
 
-/* A drop's script done: said on the engine's error output where the page
- * refused it. */
+/* A drop's script done. Where the page has no place for the files:
+ * "undropped left PATH..."; where it has one and they are more than it can
+ * be given, "undropped large PATH...". What went wrong is said on the
+ * engine's error output. */
 static void dropped(GObject *web, GAsyncResult *result, gpointer data)
 {
-    (void)data;
+    char *paths = data;
     GError *error = NULL;
     JSCValue *value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(web), result, &error);
     if (error) {
         g_printerr("saule-web: a drop: %s\n", error->message);
         g_error_free(error);
     }
+    char *what = value && jsc_value_is_string(value) ? jsc_value_to_string(value) : NULL;
+    SwPage *page = g_object_get_data(web, "saule-page");
+    if (page && (g_strcmp0(what, "left") == 0 || g_strcmp0(what, "large") == 0)) {
+        g_strdelimit(paths, "\n", '\t');
+        page_event(page, "undropped\t%s\t%s", what, paths);
+    }
+    g_free(what);
+    g_free(paths);
     g_clear_object(&value);
 }
 
@@ -1142,12 +1208,6 @@ void sw_page_drop_files(SwPage *page, double x, double y, const char *paths)
         g_free(name);
     }
     g_strfreev(list);
-    if (!count) {
-        g_string_free(names, TRUE);
-        g_string_free(types, TRUE);
-        g_string_free(contents, TRUE);
-        return;
-    }
     /* The page's points, as CSS pixels: its zoom taken off. */
     double zoom = webkit_web_view_get_zoom_level(page->web);
     if (zoom <= 0.0)
@@ -1161,7 +1221,7 @@ void sw_page_drop_files(SwPage *page, double x, double y, const char *paths)
     g_variant_builder_add(&arguments, "{sv}", "x", g_variant_new_double(x / zoom));
     g_variant_builder_add(&arguments, "{sv}", "y", g_variant_new_double(y / zoom));
     webkit_web_view_call_async_javascript_function(page->web, DROP_SCRIPT, -1,
-        g_variant_builder_end(&arguments), NULL, NULL, NULL, dropped, NULL);
+        g_variant_builder_end(&arguments), NULL, NULL, NULL, dropped, g_strdup(paths));
 }
 
 static gboolean permission_request(WebKitWebView *web, WebKitPermissionRequest *request, gpointer data)
@@ -1434,6 +1494,8 @@ static void download_started(WebKitNetworkSession *session, WebKitDownload *down
 {
     (void)session;
     (void)data;
+    if (drag_download(download))
+        return;
     g_signal_connect(download, "decide-destination", G_CALLBACK(download_destination), NULL);
     g_signal_connect(download, "finished", G_CALLBACK(download_finished), NULL);
     g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
@@ -1969,6 +2031,7 @@ SwPage *sw_page_new(int width, int height, double scale)
     g_signal_connect(page->web, "context-menu", G_CALLBACK(context_menu), page);
     g_signal_connect(page->web, "web-process-terminated", G_CALLBACK(process_terminated), page);
     g_signal_connect(page->web, "decide-policy", G_CALLBACK(decide_policy), page);
+    drag_page(page->web);
     WebKitFindController *finder = webkit_web_view_get_find_controller(page->web);
     g_signal_connect(finder, "found-text", G_CALLBACK(found), page);
     g_signal_connect(finder, "failed-to-find-text", G_CALLBACK(not_found), page);
@@ -2004,6 +2067,8 @@ void sw_page_free(SwPage *page)
 {
     if (!page)
         return;
+    if (pressed == page)
+        pressed = NULL;
     if (the_pages)
         g_ptr_array_remove(the_pages, page);
     if (page->pace)
@@ -2324,6 +2389,7 @@ void sw_page_pointer(SwPage *page, int kind, double x, double y, int button, int
     guint bit = which == WPE_BUTTON_PRIMARY ? WPE_MODIFIER_POINTER_BUTTON1
         : which == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2 : WPE_MODIFIER_POINTER_BUTTON3;
     if (kind == SW_DOWN) {
+        pressed = page;
         page->held_buttons |= bit;
         guint count = wpe_view_compute_press_count(page->view, x, y, which, time);
         send(page, wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, page->view, WPE_INPUT_SOURCE_MOUSE, time,

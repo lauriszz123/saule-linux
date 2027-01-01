@@ -12,7 +12,14 @@
 //!                                    page PAGE (from 1) as a PNG WIDTH
 //!                                    pixels wide, written to OUT
 //!
+//!   saule-pdf shrink FILE SIDE OUT   a photograph (PNG or JPEG) the right
+//!                                    way up and no larger than SIDE pixels
+//!                                    either way, as a PNG at OUT; says
+//!                                    `size WIDTH HEIGHT`, as it was
+//!
 //! What cannot be done is said on standard error, and the exit is 1.
+
+mod picture;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -31,7 +38,8 @@ fn main() -> ExitCode {
     let done = match args.first().map(String::as_str) {
         Some("info") if args.len() == 2 => info(&args[1]),
         Some("render") if args.len() == 5 => render_page(&args[1], &args[2], &args[3], &args[4]),
-        _ => Err("usage: saule-pdf info FILE | render FILE PAGE WIDTH OUT".to_string()),
+        Some("shrink") if args.len() == 4 => picture::shrink(&args[1], &args[2], &args[3]),
+        _ => Err("usage: saule-pdf info FILE | render FILE PAGE WIDTH OUT | shrink FILE SIDE OUT".to_string()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
