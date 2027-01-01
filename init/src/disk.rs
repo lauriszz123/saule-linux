@@ -8,13 +8,16 @@
 //! ```text
 //!   disk/<version>/bin/apps/<name>     an app
 //!   disk/<version>/bin/<name>          a program only apps run
+//!   disk/<version>/share/wallpapers    the photographs to choose from
 //! ```
 //!
 //! in the file system the machine started from: the stick's, or the
 //! system's partition on its disk. Here that file system is mounted, read
 //! only, and what is in that `bin` is linked into `/bin` under its own
 //! name, so that `/bin/apps` is where it always was. An app then takes
-//! memory while it runs and none before.
+//! memory while it runs and none before. The photographs are found under
+//! `/run/saule/wallpapers`: `/usr` is under the installed programs' by
+//! now, and a link made there would outlast this version.
 //!
 //! `<version>` is the system's own (`/etc/saule-release`): the apps are
 //! bytecode for exactly the Saule in this initramfs, and an update writes
@@ -48,6 +51,10 @@ use crate::{log, storage};
 
 /// Where the file system the machine started from is mounted.
 pub const MOUNT: &str = "/run/saule/disk";
+
+/// Where the photographs on that file system are looked for
+/// (`WallpaperPhoto` in the window manager).
+const PHOTOS: &str = "/run/saule/wallpapers";
 
 /// The home of the Saule every program in the image runs on: its native
 /// packages, once for all of them. Each program's `SAULE_HOME`.
@@ -155,6 +162,7 @@ fn attach_from(label: &str, version: &str) -> Option<Attached> {
     for device in storage::labelled_as(label) {
         if let Some(tree) = mounted_with(&device, version) {
             let linked = link_into(&tree.join("bin"), Path::new(BIN));
+            point(Path::new(PHOTOS), &tree.join("share/wallpapers"));
             log::info(&format!(
                 "apps: {} on {} ({linked} linked into {BIN})",
                 tree.strip_prefix(MOUNT).unwrap_or(&tree).display(),
@@ -273,6 +281,14 @@ fn mount(device: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The link `place` made to lead to `to`, wherever it led.
+fn point(place: &Path, to: &Path) {
+    let _ = fs::remove_file(place);
+    if let Err(error) = std::os::unix::fs::symlink(to, place) {
+        log::warn(&format!("could not link {}: {error}", place.display()));
+    }
+}
+
 /// Link everything in `from` into `into` under its own name; how many
 /// were. What is in `into` already stays: an empty folder aside, which is
 /// what an image without apps has for `/bin/apps`.
@@ -310,6 +326,20 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn the_photographs_are_those_of_the_disk_mounted_last() {
+        let work = folder("photos");
+        let place = work.join("wallpapers");
+        for version in ["one", "two"] {
+            let photos = work.join(version);
+            fs::create_dir_all(&photos).unwrap();
+            fs::write(photos.join("zion.jpg"), version).unwrap();
+            point(&place, &photos);
+            assert_eq!(fs::read_to_string(place.join("zion.jpg")).unwrap(), version);
+        }
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]

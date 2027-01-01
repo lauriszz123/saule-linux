@@ -496,7 +496,7 @@ initramfs: init session image-apps $(GEN_CPIO)
 	SYSTEM="$(SYSTEM)" TASKS="$(TASKS)" PDF="$(if $(filter 1,$(ON_DISK)),,$(PDF))" PKG="$(if $(filter 1,$(ON_DISK)),,$(PKG))" COMMANDS="$(if $(filter 1,$(ON_DISK)),,$(WMCTL) $(wildcard commands/bin/*))" SUDO="$(SUDO)" FUSE3="$(FUSE3)" WIFI="$(WIFI_DIR)" ALSA="$(ALSA)" XKB="$(XKB)" \
 	GRAPHICS_FIRMWARE="$(GRAPHICS_FIRMWARE)" SOUND_FIRMWARE="$(SOUND_FIRMWARE)" SOUND_ROUTES="$(SOUND_ROUTES)" PCI_IDS="$(PCI_IDS)" \
 	BLUETOOTH="$(BLUETOOTH_DIR)" INSTALL_TOOL="$(INSTALL_TOOL)" VERSION="$(SYSTEM_VERSION)" \
-	WALLPAPERS="$(wildcard $(WM)/wallpapers)" scripts/mkinitramfs.sh $(INITRAMFS)
+	WALLPAPERS="$(if $(filter 1,$(ON_DISK)),,$(wildcard $(WM)/wallpapers))" scripts/mkinitramfs.sh $(INITRAMFS)
 
 # ---------------------------------------------------------------------------
 # The installer and the USB stick
@@ -566,6 +566,9 @@ usb-image: kernel graphics installer $(GEN_CPIO)
 	install -m 0755 $(PKG) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/pkg
 	install -m 0755 $(WMCTL) $(SEARCH_AGENT) commands/bin/* $(USB)/root/disk/$(SYSTEM_VERSION)/bin/
 	install -m 0755 $(WAYLAND) $(USB)/root/disk/$(SYSTEM_VERSION)/bin/saule-wayland
+	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/share/wallpapers/large
+	install -m 0644 $(WM)/wallpapers/*.jpg $(USB)/root/disk/$(SYSTEM_VERSION)/share/wallpapers/
+	install -m 0644 $(WM)/wallpapers/large/*.jpg $(USB)/root/disk/$(SYSTEM_VERSION)/share/wallpapers/large/
 	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
 	cp -a $(GRAPHICS)/base/. $(USB)/root/disk/$(SYSTEM_VERSION)/
 	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/graphics
