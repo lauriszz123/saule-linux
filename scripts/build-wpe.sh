@@ -223,7 +223,7 @@ test_engine() {
                 "/web/tests/${name}_test.c" -o "/tmp/${name}_test" \
                 /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0
             "/tmp/${name}_test"
-        done' sh ${TESTS:-files drag downloads blockers scriptlets cursor links}
+        done' sh ${TESTS:-files drag downloads blockers scriptlets cursor links press}
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with

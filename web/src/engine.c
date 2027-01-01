@@ -315,6 +315,38 @@ static SwPage *pressed;
 static WebKitWebView *pressed_view(void);
 static void drag_told(WebKitWebView *web, const char *what, const char *first, const char *second);
 
+/* Where the page is scrolled to: said by the page itself as it scrolls, a
+ * frame at a time, and told the app when it changed ("scrolled\t<y>"): the
+ * window fades the page out under its bar once it is scrolled, as every
+ * other list. Said from a world of its own, which the page's scripts don't
+ * see.
+ *
+ * It was asked of the page after every press, and WebKit takes back what a
+ * press allows a page (full screen, a window, the clipboard) after a
+ * script run from outside: by the click it was gone, and a video's own
+ * full-screen button did nothing. So nothing is run on a page as it is
+ * pressed: only once it has come, its number, as all pages share what
+ * hears them. */
+#define SCROLL_WORLD "sauleScroll"
+
+static const char SCROLL_SCRIPT[] =
+    "(function () {"
+    " var number = 0, last = -1, due = false;"
+    " var tell = function () {"
+    "  due = false;"
+    "  var y = Math.max(0, Math.round(window.scrollY));"
+    "  if (!number || y === last) return;"
+    "  last = y;"
+    "  webkit.messageHandlers.sauleScroll.postMessage(number + ' ' + y);"
+    " };"
+    " addEventListener('scroll', function () {"
+    "  if (!due) { due = true; requestAnimationFrame(tell); }"
+    " }, { passive: true });"
+    " globalThis.sauleScrolls = function (n) { number = n; last = -1; tell(); };"
+    "})();";
+
+static void scroll_told(WebKitUserContentManager *content, JSCValue *said, gpointer data);
+
 static WebKitUserContentManager *page_content(void)
 {
     static WebKitUserContentManager *content;
@@ -330,6 +362,12 @@ static WebKitUserContentManager *page_content(void)
     webkit_user_content_manager_register_script_message_handler(content, "sauleFullscreen", NULL);
     g_signal_connect(content, "script-message-received::sauleFullscreen", G_CALLBACK(fullscreen_refused), NULL);
     drag_content(content, pressed_view, drag_told);
+    webkit_user_content_manager_register_script_message_handler(content, "sauleScroll", SCROLL_WORLD);
+    g_signal_connect(content, "script-message-received::sauleScroll", G_CALLBACK(scroll_told), NULL);
+    WebKitUserScript *scrolls = webkit_user_script_new_for_world(SCROLL_SCRIPT, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, SCROLL_WORLD, NULL, NULL);
+    webkit_user_content_manager_add_script(content, scrolls);
+    webkit_user_script_unref(scrolls);
     if (g_strcmp0(g_getenv("SAULE_WEB_TOUCH"), "1") == 0) {
         WebKitUserScript *script = webkit_user_script_new(
             "Object.defineProperty(Navigator.prototype, 'maxTouchPoints',"
@@ -543,15 +581,13 @@ struct SwPage {
     gboolean editing;
 
     /* How far down the page is scrolled, in its points, as last told the
-     * app (-1 before it is); whether the page has been asked again, and
-     * the wait before asking once more while it may still be moving. */
+     * app (-1 before it is), and the number it says so by. */
     int scrolled;
-    gboolean asking_scroll;
-    guint scroll_again;
+    unsigned number;
 };
 
 static void page_event(SwPage *page, const char *format, ...) G_GNUC_PRINTF(2, 3);
-static void ask_scroll(SwPage *page);
+static void listen_scroll(SwPage *page);
 
 static void page_event(SwPage *page, const char *format, ...)
 {
@@ -898,13 +934,15 @@ static void load_changed(WebKitWebView *web, WebKitLoadEvent event, gpointer dat
     (void)web;
     SwPage *page = data;
     page->version++;
-    if (event == WEBKIT_LOAD_COMMITTED)
+    if (event == WEBKIT_LOAD_COMMITTED) {
         page->rest_scale = 0;
+        listen_scroll(page);
+    }
     if (event == WEBKIT_LOAD_FINISHED) {
         page_event(page, "loaded");
         /* A page opens where it was left (back, a reload) or at its top. */
         page->touched_at = g_get_monotonic_time();
-        ask_scroll(page);
+        listen_scroll(page);
     }
 }
 
@@ -1962,6 +2000,8 @@ SwPage *sw_page_new(int width, int height, double scale)
     if (!the_display)
         return NULL;
     SwPage *page = g_new0(SwPage, 1);
+    static unsigned pages;
+    page->number = ++pages;
     page->scrolled = -1;
     page->memory_fd = -1;
     g_queue_init(&page->events);
@@ -2073,8 +2113,6 @@ void sw_page_free(SwPage *page)
         g_ptr_array_remove(the_pages, page);
     if (page->pace)
         g_source_remove(page->pace);
-    if (page->scroll_again)
-        g_source_remove(page->scroll_again);
     if (page->dialog) {
         webkit_script_dialog_close(page->dialog);
         webkit_script_dialog_unref(page->dialog);
@@ -2311,49 +2349,30 @@ void sw_page_presented(SwPage *page)
     tell_shown(page);
 }
 
-/* Where the page is scrolled to: asked of it while it is being used (a
- * wheel, a finger, a key) and for a moment after, as a glide goes on,
- * and told the app when it changed ("scrolled\t<y>"): the window fades
- * the page out under its bar once it is scrolled, as every other list. */
-
-static gboolean scroll_asked_again(gpointer data)
+static void listen_scroll(SwPage *page)
 {
-    SwPage *page = data;
-    page->scroll_again = 0;
-    ask_scroll(page);
-    return G_SOURCE_REMOVE;
+    char *script = g_strdup_printf("globalThis.sauleScrolls && sauleScrolls(%u)", page->number);
+    webkit_web_view_evaluate_javascript(page->web, script, -1, SCROLL_WORLD, NULL, NULL, NULL, NULL);
+    g_free(script);
 }
 
-static void scroll_told(GObject *web, GAsyncResult *result, gpointer data)
+static void scroll_told(WebKitUserContentManager *content, JSCValue *said, gpointer data)
 {
+    (void)content;
     (void)data;
-    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(web), result, NULL);
-    SwPage *page = g_object_get_data(web, "saule-page");
-    if (!page) {
-        g_clear_object(&value);
-        return;
-    }
-    page->asking_scroll = FALSE;
-    if (value) {
-        int y = (int)jsc_value_to_double(value);
-        g_object_unref(value);
-        if (y != page->scrolled) {
-            page->scrolled = y;
-            page_event(page, "scrolled\t%d", y);
+    char *text = jsc_value_to_string(said);
+    unsigned number = 0;
+    int y = 0;
+    if (text && sscanf(text, "%u %d", &number, &y) == 2) {
+        for (guint i = 0; the_pages && i < the_pages->len; i++) {
+            SwPage *page = g_ptr_array_index(the_pages, i);
+            if (page->number == number && page->scrolled != y) {
+                page->scrolled = y;
+                page_event(page, "scrolled\t%d", y);
+            }
         }
     }
-    /* Still moving, or may be: asked again a little later. */
-    if (g_get_monotonic_time() - page->touched_at < G_USEC_PER_SEC && !page->scroll_again)
-        page->scroll_again = g_timeout_add(60, scroll_asked_again, page);
-}
-
-static void ask_scroll(SwPage *page)
-{
-    if (page->asking_scroll)
-        return;
-    page->asking_scroll = TRUE;
-    webkit_web_view_evaluate_javascript(page->web, "Math.max(0,Math.round(window.scrollY))", -1, NULL, NULL, NULL,
-        scroll_told, NULL);
+    g_free(text);
 }
 
 static guint32 now_ms(void)
@@ -2373,7 +2392,6 @@ static void send(SwPage *page, WPEEvent *event)
     }
     wpe_view_event(page->view, event);
     wpe_event_unref(event);
-    ask_scroll(page);
 }
 
 void sw_page_pointer(SwPage *page, int kind, double x, double y, int button, int modifiers)
