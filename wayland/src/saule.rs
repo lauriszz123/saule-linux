@@ -632,6 +632,7 @@ impl Display {
                 ("keys", Wire::Str(String::new())),
                 ("enabled", Wire::Bool(enabled)),
                 ("checked", Wire::Bool(checked)),
+                ("within", Wire::Str(String::new())),
             ])
         });
         let menu = record("BarMenu", vec![("title", Wire::Str(title.into())), ("items", Wire::List(items.collect()))]);

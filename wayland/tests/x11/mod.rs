@@ -183,6 +183,12 @@ impl Handler for Desk {
                     _ => String::new(),
                 };
                 if let Some((_, Wire::List(items))) = fields.iter().find(|(name, _)| name == "items") {
+                    // Every field of `BarMenuItem`: one left out comes as nil there.
+                    for line in items {
+                        let Wire::Record { fields, .. } = line else { continue };
+                        let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+                        assert_eq!(names, ["id", "title", "keys", "enabled", "checked", "within"]);
+                    }
                     self.menu = Some((*id, items.iter().map(|line| (said(line, "id"), said(line, "title"))).collect()));
                 }
                 Ok(Vec::new())
