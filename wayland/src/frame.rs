@@ -6,8 +6,10 @@
 //! nor where: a program can draw buttons of its own wherever it likes. So
 //! they are looked for in what it drew (`find`): a cross, and beside it, a
 //! step apart, a line and a square. Found, the window manager covers them
-//! with the bar's own colour and draws its own there. Not found, the app is
-//! one that cannot be asked, and has Saule's whole title bar over it.
+//! with the bar's own colour and draws its own there. Not found, an app that
+//! asked for a window without a frame (Steam, Discord) has it as it drew it,
+//! its own buttons where it put them; one that asked for nothing has Saule's
+//! whole title bar over it.
 
 use std::time::{Duration, Instant};
 
@@ -244,7 +246,8 @@ fn look(pixels: &[u32], w: usize, h: usize, unit: f64, right: bool, order: bool)
 /// What Saule draws over a window whose app draws its own bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Frame {
-    /// Nothing: the app has it all, or a little window has no bar at all.
+    /// Nothing: the app has it all, as it asked, or a little window has no
+    /// bar at all.
     Bare,
     /// Its buttons, over the app's.
     Buttons(Found),
@@ -292,9 +295,10 @@ impl Reading {
         self.unknown.map(|since| PATIENCE.saturating_sub(since.elapsed()))
     }
 
-    /// `found` in what a window of `size` shows. `little`: a dialog, or a
-    /// window of one size, which may have no bar.
-    pub fn take(&mut self, size: (usize, usize), found: Option<Found>, little: bool) {
+    /// `found` in what a window of `size` shows. `bare`: one whose app asked
+    /// for no frame, or that may have no bar (a dialog, a window of one
+    /// size): with no buttons found, it is left as it is.
+    pub fn take(&mut self, size: (usize, usize), found: Option<Found>, bare: bool) {
         self.looked = Some(Instant::now());
         self.size = size;
         match found {
@@ -306,7 +310,7 @@ impl Reading {
             // does not take the window's buttons away.
             None if self.unknown.is_some_and(|since| since.elapsed() >= PATIENCE) => {
                 self.unknown = None;
-                self.frame = if little { Frame::Bare } else { Frame::Bar };
+                self.frame = if bare { Frame::Bare } else { Frame::Bar };
             }
             None => {}
         }

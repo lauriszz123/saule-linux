@@ -138,10 +138,10 @@ fn a_window_has_its_app_s_bar_until_it_is_known_to_have_no_place_for_the_buttons
     read.take(size, None, false);
     assert_eq!(read.frame, Frame::Buttons(buttons.unwrap()));
     // Never found: Saule's bar, after a while; none over a dialog.
-    for (little, frame) in [(false, Frame::Bar), (true, Frame::Bare)] {
+    for (bare, frame) in [(false, Frame::Bar), (true, Frame::Bare)] {
         let mut read = Reading::new(None);
         read.unknown = Some(Instant::now() - PATIENCE);
-        read.take(size, None, little);
+        read.take(size, None, bare);
         assert_eq!((read.frame, read.unknown()), (frame, false));
         // Its look changed: the same, until it is known again.
         read.anew();

@@ -83,6 +83,16 @@ impl State {
             }
     }
 
+    /// Whether window `at`'s app asked for a window without a frame, to
+    /// draw it all itself: not one that said nothing of it.
+    fn asked_bare(&self, at: usize) -> bool {
+        match &self.windows[at].toplevel {
+            Shell::Xdg(toplevel) => crate::state::frame_asked(toplevel.wl_surface()) == Some(true),
+            // Only those draw their own at all (`draws_own_frame`).
+            Shell::X11(_) => true,
+        }
+    }
+
     fn fills_screen(&self, at: usize) -> bool {
         match &self.windows[at].toplevel {
             Shell::Xdg(surface) => {
@@ -117,6 +127,7 @@ impl State {
             return;
         }
         let little = self.little(at);
+        let asked = self.asked_bare(at);
         let (unit, scale) = (self.unit(at), self.scale);
         let Some(reading) = self.windows[at].reading.as_mut() else {
             return;
@@ -152,7 +163,7 @@ impl State {
             };
             let found = found.map(|found| on_screen(found, unit, scale));
             if let Some(reading) = self.windows[at].reading.as_mut() {
-                reading.take(size, found, little);
+                reading.take(size, found, little || asked);
             }
         }
         let Some(reading) = &self.windows[at].reading else {

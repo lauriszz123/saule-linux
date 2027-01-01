@@ -142,3 +142,44 @@ fn a_game_that_takes_the_pointer_hears_the_mouse_past_the_window_s_edge() {
         (said == ["hold on", "hold off", "hold on", "hold off"]).then_some(())
     });
 }
+
+/// Two fingers on a touchpad scroll in parts of a notch, and an X11 app
+/// (Steam) counts whole ones.
+#[test]
+fn a_touchpad_s_small_scrolls_come_to_an_x11_app_as_notches() {
+    let Some(mut bridge) = Bridge::start("scroll", (1920, 1080)) else {
+        return;
+    };
+    let (app, id) = App::open(&mut bridge, (640, 400));
+    app.clicked(&mut bridge, id, 320, 200);
+    for _ in 0..20 {
+        bridge.serve();
+    }
+    app.drain();
+    let mut moved = 0;
+    let mut scrolled = |bridge: &mut Bridge, by: f64, times: usize| -> Vec<u8> {
+        for _ in 0..times {
+            // The window manager says where it is before each.
+            bridge.pointer(id, 320, 200);
+            bridge.say(id, "wheel", vec![Wire::Float(0.0), Wire::Float(by)]);
+        }
+        let mut pressed = Vec::new();
+        for _ in 0..40 {
+            bridge.serve();
+            while let Ok(Some(event)) = app.x.poll_for_event() {
+                match event {
+                    x11rb::protocol::Event::ButtonPress(e) => pressed.push(e.detail),
+                    x11rb::protocol::Event::MotionNotify(_) => moved += 1,
+                    _ => {}
+                }
+            }
+        }
+        pressed
+    };
+    assert_eq!(scrolled(&mut bridge, -1.0, 2), [5, 5], "a mouse's wheel, down");
+    // A hair past whole ones: the server adds them up in binary.
+    assert_eq!(scrolled(&mut bridge, -0.1, 31), [5, 5, 5], "fingers, down");
+    assert_eq!(scrolled(&mut bridge, -0.004, 500), [5, 5], "fingers, slowly down");
+    // Steam starts its count again at a move between two steps.
+    assert_eq!(moved, 0, "the pointer stood still");
+}

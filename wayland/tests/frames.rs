@@ -10,7 +10,8 @@ use saule_ipc::Wire;
 use wl::App;
 use x11::Bridge;
 use x11rb::properties::WmSizeHints;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 const SIZE: (i32, i32) = (480, 300);
@@ -110,6 +111,26 @@ fn an_app_with_no_place_for_them_has_a_whole_title_bar() {
     // Known from then on: the next is not seen without.
     let mut next = App::open_as(&mut bridge, SIZE, WHITE, |window| window.set_app_id("notes".into()));
     assert_eq!(asked(&mut next, &mut bridge, "setOwnFrame false"), ["setOwnFrame false"]);
+}
+
+/// Steam's and Discord's windows: no frame asked for, and buttons of their
+/// own at the other end from Saule's.
+#[test]
+fn an_app_that_asked_for_no_frame_is_left_as_it_drew_itself() {
+    let Some(mut bridge) = start("frame-asked", "left") else {
+        return;
+    };
+    let (app, id) = x11::App::open_as(&mut bridge, (600, 400), |x: &RustConnection, window| {
+        let motif = x.intern_atom(false, b"_MOTIF_WM_HINTS").unwrap().reply().unwrap().atom;
+        // Of its words only the frame's says something: none.
+        x.change_property32(PropMode::REPLACE, window, motif, motif, &[2, 0, 0, 0, 0]).unwrap();
+    });
+    // Longer than an app is given to draw its bar.
+    let opened = std::time::Instant::now();
+    bridge.until("long enough", |_| (opened.elapsed() > Duration::from_millis(2200)).then_some(()));
+    app.drain();
+    let said: Vec<_> = bridge.desk.asked.iter().filter(|(i, a)| *i == id && a.starts_with("setOwnFrame")).collect();
+    assert_eq!(said.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), ["setOwnFrame true"]);
 }
 
 #[test]

@@ -232,6 +232,12 @@ fn frame_said(surface: &WlSurface, own: bool) {
     });
 }
 
+/// What the app of `surface` said of its frame, if anything: `true`, that
+/// it draws it.
+pub(crate) fn frame_asked(surface: &WlSurface) -> Option<bool> {
+    with_states(surface, |states| states.data_map.get::<FrameSaid>().and_then(|said| *said.0.lock().unwrap()))
+}
+
 /// Whether an app draws its window's whole frame, its own buttons among
 /// it, so the window manager draws none: a Wayland app that asked to
 /// (`said` true), or said nothing of it, speaking neither protocol (GTK
@@ -433,6 +439,12 @@ pub struct State {
     /// it came. The window manager says no end: one is made once none has
     /// come for `PINCH_OVER`.
     pinch: Option<(f64, Instant)>,
+    /// What of a wheel's turn no app was told of yet, across and down
+    /// (`whole_steps`).
+    scrolled: [f64; 2],
+    /// Where the pointer was last said to be: on which surface, which is
+    /// where, and the place itself.
+    moved_to: Option<(Option<(WlSurface, Point<f64, Logical>)>, (f64, f64))>,
     /// Apps that have had a window, ended once they have none
     /// (`ending`).
     /// The apps being quit (`quitting.rs`).
@@ -554,6 +566,8 @@ impl State {
             gestures: PointerGesturesState::new::<State>(dh),
             _cursor_shapes: CursorShapeManagerState::new::<State>(dh),
             pinch: None,
+            scrolled: [0.0; 2],
+            moved_to: None,
             ending: crate::ending::Ending::default(),
             quits: Vec::new(),
             looks: crate::look::Looks::new(),
@@ -883,15 +897,17 @@ impl State {
             Said::Wheel(dx, dy) => {
                 let time = self.time();
                 let mut frame = AxisFrame::new(time).source(smithay::backend::input::AxisSource::Wheel);
-                if dy != 0.0 {
-                    frame = frame
-                        .value(smithay::backend::input::Axis::Vertical, -dy * 15.0)
-                        .v120(smithay::backend::input::Axis::Vertical, (-dy * 120.0) as i32);
+                let parts = [(smithay::backend::input::Axis::Horizontal, dx), (smithay::backend::input::Axis::Vertical, -dy)];
+                let mut any = false;
+                for (left, (axis, by)) in self.scrolled.iter_mut().zip(parts) {
+                    let step = whole_steps(left, by);
+                    if step != 0 {
+                        any = true;
+                        frame = frame.value(axis, f64::from(step) / 8.0).v120(axis, step);
+                    }
                 }
-                if dx != 0.0 {
-                    frame = frame
-                        .value(smithay::backend::input::Axis::Horizontal, dx * 15.0)
-                        .v120(smithay::backend::input::Axis::Horizontal, (dx * 120.0) as i32);
+                if !any {
+                    return;
                 }
                 let pointer = self.pointer.clone();
                 pointer.axis(self, frame);
@@ -1144,9 +1160,18 @@ impl State {
             return self.finger_moved(focus, (x, y));
         }
         self.under = Some(self.windows[at].key);
+        let pointer = self.pointer.clone();
+        // Where it is already, as it is said to be before each step of a
+        // wheel. To Xwayland that is another device's turn, and an app
+        // that counts a wheel's steps itself (Steam) starts anew at each.
+        // What is dragged is told all the same.
+        let on = (focus.clone(), (x, y));
+        if focus.is_some() && self.moved_to.as_ref() == Some(&on) && !pointer.is_grabbed() && pointer.current_focus() == on.0.as_ref().map(|(surface, _)| surface.clone()) {
+            return;
+        }
+        self.moved_to = Some(on);
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.time();
-        let pointer = self.pointer.clone();
         pointer.motion(self, focus, &MotionEvent { location: (x, y).into(), serial, time });
         pointer.frame(self);
     }
@@ -1602,12 +1627,7 @@ impl State {
             let (w, h) = (compose::pixels_in(g.size.w, unit) as usize, compose::pixels_in(g.size.h, unit) as usize);
             // Its frame, the app's or the window manager's, as it is shown.
             let own = match &self.windows[at].toplevel {
-                Shell::Xdg(_) => {
-                    let said = with_states(&root, |states| {
-                        states.data_map.get::<FrameSaid>().and_then(|said| *said.0.lock().unwrap())
-                    });
-                    draws_own_frame(false, said, false)
-                }
+                Shell::Xdg(_) => draws_own_frame(false, frame_asked(&root), false),
                 Shell::X11(window) => draws_own_frame(true, None, window.is_decorated() || window.is_override_redirect()),
             };
             let mut drawn = compose::placed(&root, (-g.loc.x, -g.loc.y).into());
@@ -2197,4 +2217,20 @@ impl DmabufHandler for State {
             notifier.failed();
         }
     }
+}
+
+/// How many 120ths of a notch a wheel has turned, `by` more notches come
+/// and `left` what was under one before. A touchpad scrolls by less than
+/// that at a time, moved slowly: all of it counts.
+fn whole_steps(left: &mut f64, by: f64) -> i32 {
+    // Turned round, what was left of the other way is none of this.
+    if *left * by < 0.0 {
+        *left = 0.0;
+    }
+    let all = *left + by * 120.0;
+    // A hair under a whole one is one: a tenth of a notch has no end in
+    // binary.
+    let whole = (all + all.signum() * 1e-6).trunc();
+    *left = all - whole;
+    whole as i32
 }
