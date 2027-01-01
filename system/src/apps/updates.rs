@@ -90,6 +90,7 @@ impl Apps {
             .map(|(id, _)| format!("{id} {now}"))
             .collect();
         if !changed.is_empty() {
+            crate::packages::relist(None);
             let old = fs::read_to_string(UPDATED).unwrap_or_default();
             let mut lines: Vec<String> = changed;
             lines.extend(old.lines().map(str::to_string));

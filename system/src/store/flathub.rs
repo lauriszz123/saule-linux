@@ -9,6 +9,8 @@ use super::entry::Entry;
 use super::xml::{self, Node};
 
 pub const APPSTREAM: &str = "https://dl.flathub.org/repo/appstream/x86_64/appstream.xml.gz";
+/// Where the icons an entry has by name only (`type="cached"`) are.
+const ICONS: &str = "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128";
 pub const API: &str = "https://flathub.org/api/v2";
 
 /// Each desktop application in an AppStream file, as it is read. A
@@ -57,7 +59,8 @@ fn take(text: &str, each: &mut impl FnMut(Entry)) {
 /// A component's entry: only a desktop application with a Flatpak
 /// reference.
 pub fn entry(node: &Node) -> Option<Entry> {
-    if node.attr("type") != Some("desktop-application") {
+    // "desktop" is what it was called before: Firefox's is.
+    if !matches!(node.attr("type"), Some("desktop-application" | "desktop")) {
         return None;
     }
     let flatpak = node
@@ -139,14 +142,16 @@ fn paragraphs(description: &Node) -> Vec<String> {
 
 /// The largest remote icon of scale 1, up to 128 pixels: an address.
 fn icon(node: &Node) -> String {
+    let side = |i: &Node| i.attr("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(0);
+    let plain = |i: &&Node| i.attr("scale").is_none_or(|s| s == "1");
     node.all("icon")
-        .filter(|i| i.attr("type") == Some("remote") && i.attr("scale").is_none_or(|s| s == "1"))
-        .max_by_key(|i| {
-            i.attr("width")
-                .and_then(|w| w.parse::<u32>().ok())
-                .unwrap_or(0)
-        })
+        .filter(|i| i.attr("type") == Some("remote") && plain(i))
+        .max_by_key(|i| side(i))
         .map(|i| xml::squeeze(&i.text))
+        .or_else(|| {
+            let kept = node.all("icon").find(|i| i.attr("type") == Some("cached") && plain(i) && side(i) == 128)?;
+            Some(format!("{ICONS}/{}", xml::squeeze(&kept.text)))
+        })
         .unwrap_or_default()
 }
 
@@ -253,6 +258,20 @@ mod tests {
   <component type="desktop-application"><id>no.Bundle</id><name>None</name></component>
 </components>
 "#;
+
+    #[test]
+    fn an_app_described_the_older_way_is_an_app_too() {
+        let text = r#"<components><component type="desktop"><id>org.mozilla.firefox</id><name>Firefox</name>
+            <icon height="64" type="cached" width="64">org.mozilla.firefox.png</icon>
+            <icon height="128" type="cached" width="128">org.mozilla.firefox.png</icon>
+            <bundle type="flatpak">app/org.mozilla.firefox/x86_64/stable</bundle></component>
+            <component type="addon"><id>x</id><name>X</name><bundle type="flatpak">runtime/x/x86_64/stable</bundle></component></components>"#;
+        let mut found = Vec::new();
+        read(text.as_bytes(), |e| found.push(e));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Firefox");
+        assert_eq!(found[0].icon, "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.mozilla.firefox.png");
+    }
 
     #[test]
     fn a_flathub_app_is_read_with_its_untranslated_words() {

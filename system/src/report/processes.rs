@@ -321,7 +321,7 @@ pub(super) fn profiles(tmp: &Path) -> String {
             command.trim().to_string()
         };
         let _ = writeln!(text, "-- {pid} {command}");
-        for line in read(&file.to_string_lossy()).lines().take(LINES) {
+        for line in read_theirs(&file).lines().take(LINES) {
             let _ = writeln!(text, "{line}");
         }
     }

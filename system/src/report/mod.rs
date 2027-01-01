@@ -25,6 +25,7 @@
 mod apps;
 mod hardware;
 mod memory;
+mod network;
 mod processes;
 mod smaps;
 mod text;
@@ -109,7 +110,7 @@ impl Report {
             let mut drives = 0;
             if let Ok(entries) = fs::read_dir(MEDIA) {
                 for entry in entries.flatten() {
-                    if fs::write(entry.path().join(&name), &text).is_ok() {
+                    if write_new(&entry.path().join(&name), &text).is_ok() {
                         drives += 1;
                         firmware_tables(Path::new(TABLES), &entry.path().join(format!("saule-firmware-{moment}")));
                     }
@@ -179,6 +180,9 @@ fn gather(notes: &str) -> String {
             line(&mut text, name.trim(), value.trim());
         }
     }
+
+    section(&mut text, "Sleep (kept across starts)");
+    text.push_str(&crate::sleeplog::report());
 
     section(&mut text, "Computer");
     for name in [
@@ -288,6 +292,7 @@ fn gather(notes: &str) -> String {
         };
         let _ = writeln!(text, "net {name} {driver} {state}{wireless}");
     }
+    text.push_str(&network::describe(Path::new("/proc"), Path::new("/etc/resolv.conf")));
     for card in read("/proc/asound/cards").lines() {
         let _ = writeln!(text, "sound {}", card.trim());
     }
@@ -452,6 +457,14 @@ fn gather(notes: &str) -> String {
     text
 }
 
+/// The report as a new file at `path`: never over one that is there, nor
+/// through a link an app left on the drive by that name.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
 /// The window manager's flight recorder (its `Flight`): written to the
 /// session's own folder, `/run/user/ID` (else `/tmp`) as it asks for the
 /// report.
@@ -567,7 +580,7 @@ fn flight() -> String {
     found.push(std::path::PathBuf::from("/tmp/saule-flight.log"));
     found
         .iter()
-        .map(|path| read(&path.to_string_lossy()))
+        .map(|path| read_theirs(path))
         .find(|text| !text.is_empty())
         .unwrap_or_default()
 }

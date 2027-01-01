@@ -81,6 +81,7 @@ fn run() {
     let mut held: u64 = 0;
     let mut ticks = 0;
     let mut wall = now();
+    let mut up = crate::sleep::up();
     let mut battery_before = battery(Path::new(SUPPLIES));
     let mut looking: Option<(HashMap<u32, Thread>, String)> = None;
     append(HISTORY, HISTORY_MOST, &format!("{} started", clock(wall, true)));
@@ -89,8 +90,11 @@ fn run() {
         let then = now();
         let stat_now = read("/proc/stat");
 
-        if then.saturating_sub(wall) > SLEPT {
-            // Asleep (or the clock was set): what the battery did meanwhile.
+        // By the clock that runs on through a sleep and that nobody sets:
+        // the network's time coming in after a start is no sleep.
+        let up_now = crate::sleep::up();
+        if up_now.saturating_sub(up).as_secs() > SLEPT {
+            // Asleep: what the battery did meanwhile.
             let after = battery(Path::new(SUPPLIES));
             append(
                 HISTORY,
@@ -106,6 +110,7 @@ fn run() {
             looking = None;
         }
         wall = then;
+        up = up_now;
 
         // The threads busy in the two seconds after a busy two.
         if let Some((before, stat_before)) = looking.take() {
@@ -200,7 +205,7 @@ const SUPPLIES: &str = "/sys/class/power_supply";
 const BACKLIGHT: &str = "/sys/class/backlight";
 const CPUS: &str = "/sys/devices/system/cpu";
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -209,7 +214,7 @@ fn now() -> u64 {
 
 /// `seconds` as the local time: "2026-12-08 01:05" with `day`, else
 /// "01:05:12" (the spikes are of one start, in the same day mostly).
-fn clock(seconds: u64, day: bool) -> String {
+pub fn clock(seconds: u64, day: bool) -> String {
     // A C time is 64 bits on x86_64, in musl and glibc alike.
     let time = seconds as i64;
     // SAFETY: `localtime_r` fills the `tm` given; both are this thread's.
@@ -273,7 +278,7 @@ fn busiest_core(before: &str, after: &str) -> f64 {
 }
 
 /// The battery: its fields, by name.
-fn battery(supplies: &Path) -> HashMap<String, String> {
+pub fn battery(supplies: &Path) -> HashMap<String, String> {
     supply_of(supplies, "Battery", &["capacity", "status", "current_now", "voltage_now", "power_now"])
 }
 
@@ -606,7 +611,7 @@ fn minute(m: &Minute) -> String {
 
 /// `line` at the end of the file at `path`; the older half let go of
 /// once it is larger than `most`.
-fn append(path: &str, most: u64, line: &str) {
+pub fn append(path: &str, most: u64, line: &str) {
     // Its folder: /data/system is only there once the system is installed
     // (running from memory, it is in memory too, for this start).
     if let Some(folder) = Path::new(path).parent() {

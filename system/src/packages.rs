@@ -22,7 +22,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::fs;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -38,6 +38,11 @@ const LISTS: &str = "/data/system/var/lib/pkg/lists/index";
 /// again: reading the lists is a few seconds' work on a netbook, and not
 /// to be done while everything else is starting.
 const RELIST_AFTER: Duration = Duration::from_secs(60);
+
+/// How long after the start what an older pkg left undone is done, and how
+/// long until it is tried again where there is no network.
+const MEND_AFTER: Duration = Duration::from_secs(20);
+const MEND_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 struct Stands {
@@ -78,7 +83,58 @@ pub fn start() -> Packages {
             later.list_outdated();
         }
     });
+    std::thread::spawn(|| {
+        std::thread::sleep(MEND_AFTER);
+        while !mended() {
+            std::thread::sleep(MEND_AGAIN);
+        }
+    });
+    let _ = ONE.set(packages.clone());
     packages
+}
+
+/// The one there is, for the apps (`apps.rs`), which pkg installs as well.
+static ONE: OnceLock<Packages> = OnceLock::new();
+
+/// Whether `package` is listed with a newer version than the one installed.
+pub fn outdated(package: &str) -> bool {
+    ONE.get().is_some_and(|all| all.0.lock().is_ok_and(|s| lists(&s.outdated, package)))
+}
+
+/// One waiting for its update, not one that others need now.
+fn lists(outdated: &[Outdated], package: &str) -> bool {
+    outdated.iter().any(|o| o.name == package && !o.from.is_empty())
+}
+
+/// Apps' updates were installed: `package` is up to date, which is said at
+/// once, and what is out of date is listed again.
+pub fn relist(package: Option<&str>) {
+    if let Some(all) = ONE.get().filter(|all| !all.busy()) {
+        if let Some(package) = package {
+            if let Ok(mut stands) = all.0.lock() {
+                stands.outdated.retain(|o| o.name != package);
+            }
+            all.say();
+        }
+        all.list_outdated();
+    }
+}
+
+/// What an older pkg left undone of what is installed, done once after an
+/// update of the system (`pkg mend`), quietly: nothing of it is anybody's
+/// to decide. At every other start pkg sees at once that there is nothing.
+/// Whether it is done, or there is no disk to do it on.
+fn mended() -> bool {
+    if !Path::new(PKG).exists() || !Path::new(SYSTEM).is_dir() {
+        return true;
+    }
+    match pkg(&["mend"]) {
+        Ok(_) => true,
+        Err(why) => {
+            eprintln!("saule-system: packages: what is installed is not mended yet: {why}");
+            false
+        }
+    }
 }
 
 /// When pkg last read the archive's lists, in Unix seconds; 0 for never.
@@ -300,6 +356,8 @@ mod tests {
         let found = parse(said);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "bluez");
+        assert!(lists(&found, "bluez") && !lists(&found, "blue"));
+        assert!(!lists(&parse("libnew\t\t1.0\t10\tx\n"), "libnew"));
         assert_eq!(found[0].to, "5.84-1");
         assert_eq!(found[0].bytes, 1_203_344);
         assert_eq!(found[1].what, "");

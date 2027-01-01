@@ -38,7 +38,7 @@ pub fn watch() {
     std::thread::spawn(|| {
         loop {
             say();
-            std::thread::sleep(EVERY);
+            crate::pace::rest(EVERY);
         }
     });
 }

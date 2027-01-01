@@ -15,7 +15,10 @@ the new files are written beside the old ones in the system's partition
 and flushed, and then renamed over them, so a power cut leaves the old
 system or the new. The computer starts the new one the next time it
 starts. What is kept on the data disk is not touched, and the kernel
-options the machine starts with stay as they are.
+options the machine starts with stay as they are. The kernel and the
+initramfs replaced stay in `previous/` until the new version has shown its
+first screen, for the stick's [Repair](installing.md#repair) to go back to
+when it never does.
 
 The apps travel in front of the initramfs, in the same file of the update,
 as an archive of their own (`install/src/cpio.rs`). The updater unpacks
@@ -26,6 +29,19 @@ apps were kept on the disk has an updater that knows nothing of this: it
 writes the file whole, the kernel unpacks both archives into memory, and
 that system starts with its apps where it always had them. It keeps them
 on the disk from its next update on.
+
+GRUB is not in the list of what an update replaces: each version brings
+its own in the apps' folder (`share/grub`), and a computer with one from
+before the start menu could ask for a password is given it once, after the
+new version has shown its first screen (`saule-install menu`, run at each
+start). For a BIOS it is written half way to the first partition, or where
+it first was, whichever is not in use, read back, and then one sector is
+changed to lead there; on the EFI partition a file is renamed over another,
+in Windows' place (`bootmgfw.efi`, which is what most firmware starts)
+before its own. A power cut leaves the old one or the new. The same command
+keeps the menu's lines as they are meant to be: a weak computer (under 3 GB of memory, or two
+threads or fewer) starts its kernel with `mitigations=off`, any other with
+nothing added, and what was added by hand stays.
 
 An update also carries the packages of the system's own that Ubuntu's
 archive does not have (the web engine, `saule-webkit`, when

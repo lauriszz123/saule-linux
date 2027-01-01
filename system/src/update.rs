@@ -135,6 +135,7 @@ fn tidy() {
         }
         Err(e) => eprintln!("saule-system: system disk not tidied: {e}"),
     }
+    crate::start_menu::settle();
 }
 
 /// The version of the system running: the first line of its release

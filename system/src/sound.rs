@@ -31,6 +31,13 @@
 //! program's own sound library is read once, as it starts, and could
 //! not be told. Without the loopback card, programs play to the card
 //! chosen, as they start.
+//!
+//! While the screen is recorded with the computer's sound
+//! (`record-sound 1`), what comes out of the loopback is shared between
+//! the forwarding and the recorder (`saule_heard`), and `sound` says so
+//! (`recorded 1`); the sound breaks off for a moment as that begins and
+//! ends. At any other time the forwarding reads the card itself, which
+//! is less work.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -701,6 +708,8 @@ struct Stands {
     speaker_volumes: HashMap<String, (u8, bool)>,
     /// The forwarding from the loopback card, and where it plays to.
     forward: Option<(Target, Child)>,
+    /// Whether a recorder of the screen hears it too.
+    recorded: bool,
 }
 
 /// A Bluetooth device that plays sound: its address, name and BlueALSA's
@@ -738,6 +747,7 @@ pub fn start() -> Sound {
         speaker: None,
         speaker_volumes: kept_speakers(),
         forward: None,
+        recorded: false,
     })));
     if let Ok(mut stands) = sound.0.lock() {
         route(&mut stands);
@@ -746,20 +756,35 @@ pub fn start() -> Sound {
     let watching = sound.clone();
     std::thread::spawn(move || loop {
         watching.look();
-        std::thread::sleep(Duration::from_secs(3));
+        crate::pace::rest(Duration::from_secs(3));
     });
     sound
 }
 
 impl Sound {
-    /// `volume N`, `mute 0|1`, `input N`, `input-mute 0|1` or `output ID`
-    /// (`card:N`, `bt:ADDRESS`, or a card's bare number).
+    /// `volume N`, `mute 0|1`, `input N`, `input-mute 0|1`, `output ID`
+    /// (`card:N`, `bt:ADDRESS`, or a card's bare number) or `record-sound
+    /// 0|1`.
     pub fn ask(&self, word: &str, rest: &str) {
         let Ok(mut stands) = self.0.lock() else {
             return;
         };
         if word == "output" {
             choose(&mut stands, rest.trim());
+            return;
+        }
+        if word == "record-sound" {
+            let recorded = rest.trim() == "1";
+            if recorded != stands.recorded {
+                stands.recorded = recorded;
+                // Started again, from the other place.
+                if let Some((_, mut child)) = stands.forward.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                route(&mut stands);
+            }
+            say(&stands);
             return;
         }
         // Played to a Bluetooth device: the volume is its own.
@@ -969,6 +994,9 @@ fn say(stands: &Stands) {
         let chosen = u8::from(stands.speaker.as_deref() == Some(&speaker.address));
         lines.push(format!("output\tbt:{}\t{chosen}\t{}\tbluetooth", speaker.address, speaker.name));
     }
+    if stands.recorded && stands.forward.is_some() {
+        lines.push("recorded 1".to_string());
+    }
     files::say("sound", &lines);
 }
 
@@ -1101,7 +1129,7 @@ fn route(stands: &mut Stands) {
     };
     let mut command = Command::new(FORWARD);
     command
-        .args(["-C", LOOPBACK_OUT, "-P", to])
+        .args(["-C", if stands.recorded { HEARD } else { LOOPBACK_OUT }, "-P", to])
         .args(["-f", "S16_LE", "-c", "2", "-r", "48000"])
         // Kept in step with the card's clock by the loopback's own rate
         // shift, which costs nothing (alsaloop's "auto" finds it).
@@ -1202,13 +1230,18 @@ fn write_library(text: &str) {
 const LOOPBACK_CARD: u32 = 7;
 pub const LOOPBACK_IN: &str = "hw:7,0,0";
 pub const LOOPBACK_OUT: &str = "hw:7,1,0";
+/// What comes out of it, for the forwarding and a recorder at once.
+const HEARD: &str = "saule_heard";
 
 /// What the sound library is told with the loopback card there: programs
 /// play, mixed, into it, as they would into `card` (`library_text`);
 /// recording is still from `card`. And where the forwarding plays to:
 /// `saule_card`, the card itself, and `saule_speaker`, the Bluetooth
 /// device `speaker` through BlueALSA, on the Bluetooth bus that root
-/// alone may use, so no program needs to reach it.
+/// alone may use, so no program needs to reach it. `saule_heard` is what
+/// the programs play, for a recorder of the screen beside the forwarding:
+/// the forwarding (root's) opens it first, and shares it with the display
+/// server's account alone, not with the person's apps.
 fn routed_text(card: u32, speaker: Option<&str>) -> String {
     let mut text = format!(
         "defaults.pcm.card {card}
@@ -1244,6 +1277,29 @@ pcm.saule_mix {{
     bindings {{
         0 0
         1 1
+    }}
+}}
+
+pcm.saule_heard {{
+    type plug
+    slave.pcm {{
+        type dsnoop
+        ipc_key 5319
+        ipc_key_add_uid false
+        ipc_perm 0660
+        ipc_gid display
+        slave {{
+            pcm \"{LOOPBACK_OUT}\"
+            rate 48000
+            format S16_LE
+            channels 2
+            period_size 1024
+            buffer_size 16384
+        }}
+        bindings {{
+            0 0
+            1 1
+        }}
     }}
 }}
 
@@ -1483,6 +1539,11 @@ mod tests {
         assert!(text.contains("pcm.saule_card"));
         assert!(text.contains("slave.pcm \"hw:0,0\""));
         assert!(!text.contains("saule_speaker"));
+        // Heard by a recorder of the screen too, and by no app.
+        let heard = &text[text.find("pcm.saule_heard").unwrap()..];
+        assert!(heard.contains("type dsnoop") && heard.contains("pcm \"hw:7,1,0\""));
+        assert!(heard.contains("ipc_perm 0660") && heard.contains("ipc_gid display"));
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
         let text = super::routed_text(0, Some("84:26:7A:2B:E7:FD"));
         assert!(text.contains("device \"84:26:7A:2B:E7:FD\""));
     }

@@ -21,6 +21,8 @@
 //!   clock
 //!   bluetooth
 //!   devices     controllers, keyboards, mice, headphones: their batteries
+//!   desktop     how much lies in ~/Desktop, and a number that changes
+//!               with it (`desktop.rs`)
 //!   update
 //!   report
 //!   apps
@@ -31,11 +33,13 @@
 //!
 //! The requests:
 //!
-//!   sleep                    suspend to memory (`power.rs`)
+//!   sleep                    suspend to memory (`sleep.rs`, with the words
+//!                            that may follow: `idle`, `ready`, …)
 //!   power lid sleep|lock|nothing   what closing the lid does
 //!   power saving on|off      hold the processor to its base speed (no turbo)
 //!   power locked on|off      the screen locked: the processor at its slowest
 //!   power busy               a finger on the screen: kept up for a moment
+//!   power outside on|off     another screen in use as a desktop
 //!   volume 0..100            the sound card's volume (`sound.rs`)
 //!   mute 0|1
 //!   input 0..100             the microphone's level; `input-mute 0|1`
@@ -63,15 +67,21 @@
 //!   apps install PACKAGE     an app from Ubuntu's archive (`apps.rs`)
 //!   apps file PASSWORD<tab>PATH   a downloaded `.deb` or AppImage
 //!   apps remove ID           an app installed either way
+//!   region LT                the country it is used in (`region.rs`)
+//!   engine                   Web was opened from the stick (`engine.rs`)
 //!
 //! Usage: saule-system [ACCOUNT]    the session's account (default: display)
 
 mod account;
+mod awake;
 mod backlight;
 mod bluetooth;
+mod bluez;
 mod clock;
+mod desktop;
 mod devices;
 mod disks;
+mod engine;
 mod files;
 mod form;
 mod heat;
@@ -80,12 +90,17 @@ mod login;
 mod network;
 mod packages;
 mod apps;
+mod pace;
 mod power;
+mod region;
 mod report;
 mod requests;
 mod routes;
+mod sleep;
+mod sleeplog;
 mod sound;
 mod store;
+mod start_menu;
 mod storage;
 mod tools;
 mod send;
@@ -103,7 +118,8 @@ fn main() {
     }
     // Whose the machine is, when that is another account than the one
     // that asks: the person's, whose apps read and write the drives.
-    let person = std::env::args().nth(2).and_then(|name| account::ids(&name));
+    let name = std::env::args().nth(2);
+    let person = name.as_deref().and_then(account::ids);
 
     if let Err(error) = files::prepare(owner) {
         eprintln!("saule-system: could not make {}: {error}", files::FOLDER);
@@ -124,10 +140,12 @@ fn main() {
     let storage = storage::start();
     // The command-line tools the system comes with, where some are missing.
     tools::start();
+    region::start();
     let mut report = report::start();
     let mut login = login::start();
     let wifi = wifi::start();
     network::start(wifi.clone());
+    sleeplog::start();
     power::start();
     power::watch_lid();
     power::watch_supply();
@@ -135,16 +153,22 @@ fn main() {
     motion::watch();
     watch::start();
     devices::start();
+    if let Some((name, ids)) = name.zip(person) {
+        desktop::start(name, ids);
+    }
 
     requests::serve(|request| {
         let (word, rest) = request.split_once(' ').unwrap_or((request, ""));
         match word {
-            "sleep" => power::sleep(),
+            "sleep" => sleep::ask(rest),
             "power" => power::ask(rest),
-            "volume" | "mute" | "input" | "input-mute" | "output" => sound.ask(word, rest),
+            "volume" | "mute" | "input" | "input-mute" | "output" | "record-sound" => sound.ask(word, rest),
             "brightness" => backlight.ask(rest),
             "dim" => backlight.dim(rest),
-            "screen" => backlight.screen(rest),
+            "screen" => {
+                pace::screen(rest);
+                backlight.screen(rest);
+            }
             "eject" | "mount" | "erase" => disks.ask(word, rest),
             "clock" => clock.ask(rest),
             "bluetooth" => bluetooth.ask(rest),
@@ -170,6 +194,8 @@ fn main() {
             "report" => report.ask(rest),
             "unlock" | "password" | "person" => login.ask(word, rest),
             "wifi" => wifi.ask(rest),
+            "region" => region::ask(rest),
+            "engine" => engine::wanted(),
             _ => eprintln!("saule-system: unknown request `{word}`"),
         }
     });

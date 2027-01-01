@@ -15,6 +15,8 @@
 //!   name Ada Lovelace     who the machine is for; nothing after the word
 //!                         where nobody was named
 //!   password 1|0          whether there is a password to ask for
+//!   digits N              it is a code of N digits; 0 where it is not, or
+//!                         that is not known yet
 //!   tried N right|wrong   how many passwords have been tried, and how the
 //!                         last one fared. A lock screen asks, waits for N
 //!                         to go up, and reads the answer
@@ -26,11 +28,17 @@
 //!   password OLD<tab>NEW      NEW empty: no password from now on
 //!   person NAME
 //!
+//! How many digits a code has is kept in `digits`, which only root can read,
+//! never the digits: a tablet's lock screen shows that many, and tries the
+//! code with the last one. It is known from when the password is set or, for
+//! one set before, typed right once; it is good for that password alone.
+//!
 //! A wrong password costs a wait before the answer, and a longer one each
 //! time in a row, so trying many takes long.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -89,6 +97,7 @@ impl Login {
         vec![
             format!("name {}", self.person()),
             format!("password {}", u8::from(self.kept().is_some())),
+            format!("digits {}", self.code().unwrap_or(0)),
             format!("tried {} {}", self.tried, self.last),
             format!("changed {} {}", self.changed, self.change),
         ]
@@ -101,12 +110,41 @@ impl Login {
             .unwrap_or_default()
     }
 
-    /// What is kept of the password, if there is one.
+    /// What is kept of the password, if there is one. What can't be read
+    /// (a damaged disk) is no password's line, so nothing is right for it:
+    /// it is not as if there were none.
     fn kept(&self) -> Option<String> {
-        fs::read_to_string(self.folder.join("password"))
-            .ok()
-            .map(|text| text.trim().to_string())
-            .filter(|line| !line.is_empty())
+        match fs::read_to_string(self.folder.join("password")) {
+            Ok(text) => Some(text.trim().to_string()).filter(|line| !line.is_empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                eprintln!("saule-system: the password can't be read: {error}");
+                Some("unreadable".to_string())
+            }
+        }
+    }
+
+    /// How many digits the password has, where that is known.
+    fn code(&self) -> Option<usize> {
+        let line = fs::read_to_string(self.folder.join("digits")).ok()?;
+        saule_password::code(&self.kept()?, &line)
+    }
+
+    /// `password` is the person's, right or just set ("": none any more).
+    /// Written only where that is news.
+    fn learn(&self, password: &str) {
+        let kept = self.kept().unwrap_or_default();
+        let path = self.folder.join("digits");
+        let Some(line) = saule_password::for_code(&kept, password).filter(|_| !kept.is_empty()) else {
+            let _ = fs::remove_file(path);
+            return;
+        };
+        if self.code() == Some(password.len()) {
+            return;
+        }
+        if let Err(error) = self.write("digits", &line, 0o600) {
+            eprintln!("saule-system: the code's length is not kept: {error}");
+        }
     }
 
     /// Whether `password` is the person's, for something only they may
@@ -134,6 +172,8 @@ impl Login {
 
     fn unlock(&mut self, password: &str) {
         self.last = if self.right(password) {
+            self.learn(password);
+            self.menu(password);
             "right"
         } else {
             "wrong"
@@ -156,6 +196,18 @@ impl Login {
                 .is_ok()
         };
         self.change = if done { "done" } else { "failed" };
+        if done {
+            self.learn(new);
+            self.menu(new);
+        }
+    }
+
+    /// The start menu asks for the same password: told of it while it is
+    /// known (`start_menu.rs`).
+    fn menu(&self, password: &str) {
+        if self.waits {
+            crate::start_menu::tell(&self.folder, password);
+        }
     }
 
     fn name(&mut self, name: &str) {
@@ -171,8 +223,14 @@ impl Login {
         fs::create_dir_all(&self.folder)?;
         fs::set_permissions(&self.folder, fs::Permissions::from_mode(0o755))?;
         let part = self.folder.join(format!(".{name}.part"));
-        fs::write(&part, format!("{line}\n"))?;
-        fs::set_permissions(&part, fs::Permissions::from_mode(mode))?;
+        let _ = fs::remove_file(&part);
+        // Its rights from the start, not after it is written; and on the
+        // disk before it has its name: an empty file after a power cut
+        // would be no password.
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&part)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(format!("{line}\n").as_bytes())?;
+        file.sync_all()?;
         fs::rename(&part, self.folder.join(name))
     }
 }
@@ -202,7 +260,22 @@ mod tests {
         let mut login = Login::new(&folder, false);
         assert_eq!(login.lines()[1], "password 0");
         login.unlock("");
-        assert_eq!(login.lines()[2], "tried 1 right");
+        assert_eq!(login.lines()[3], "tried 1 right");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_password_that_can_t_be_read_lets_nobody_in() {
+        let folder = folder("damaged");
+        let mut login = Login::new(&folder, false);
+        fs::write(folder.join("password"), [0xff, 0xfe, 0x0a]).unwrap();
+        assert_eq!(login.lines()[1], "password 1");
+        for tried in ["", "unreadable"] {
+            login.unlock(tried);
+            assert!(login.lines()[3].ends_with("wrong"));
+        }
+        login.change("", "mine now");
+        assert_eq!(login.lines()[4], "changed 1 wrong");
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -212,7 +285,7 @@ mod tests {
         let mut login = Login::new(&folder, false);
 
         login.change("", "first one");
-        assert_eq!(login.lines()[3], "changed 1 done");
+        assert_eq!(login.lines()[4], "changed 1 done");
         assert_eq!(login.lines()[1], "password 1");
         let mode = fs::metadata(folder.join("password"))
             .unwrap()
@@ -225,23 +298,66 @@ mod tests {
             .contains("first one"));
 
         login.unlock("first");
-        assert_eq!(login.lines()[2], "tried 1 wrong");
+        assert_eq!(login.lines()[3], "tried 1 wrong");
         login.unlock("first one");
-        assert_eq!(login.lines()[2], "tried 2 right");
+        assert_eq!(login.lines()[3], "tried 2 right");
 
         // Changing it takes the old one.
         login.change("guess", "second");
-        assert_eq!(login.lines()[3], "changed 2 wrong");
+        assert_eq!(login.lines()[4], "changed 2 wrong");
         login.change("first one", "second");
-        assert_eq!(login.lines()[3], "changed 3 done");
+        assert_eq!(login.lines()[4], "changed 3 done");
         login.unlock("first one");
-        assert_eq!(login.lines()[2], "tried 3 wrong");
+        assert_eq!(login.lines()[3], "tried 3 wrong");
         login.unlock("second");
-        assert_eq!(login.lines()[2], "tried 4 right");
+        assert_eq!(login.lines()[3], "tried 4 right");
 
         login.change("second", "");
-        assert_eq!(login.lines()[3], "changed 4 done");
+        assert_eq!(login.lines()[4], "changed 4 done");
         assert_eq!(login.lines()[1], "password 0");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_code_s_length_is_learned_and_forgotten_with_it() {
+        let folder = folder("digits");
+        let mut login = Login::new(&folder, false);
+        let digits = |login: &Login| login.lines()[2].clone();
+        assert_eq!(digits(&login), "digits 0");
+
+        // Known from when it is set, to root alone, and never the code.
+        login.change("", "204618");
+        assert_eq!(digits(&login), "digits 6");
+        let mode = fs::metadata(folder.join("digits")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!fs::read_to_string(folder.join("digits")).unwrap().contains("204618"));
+
+        // A wrong one teaches nothing; changed, it is the new one's.
+        login.unlock("1234");
+        assert_eq!(digits(&login), "digits 6");
+        login.change("204618", "2046");
+        assert_eq!(digits(&login), "digits 4");
+        login.change("2046", "letters too 1");
+        assert_eq!(digits(&login), "digits 0");
+        login.unlock("letters too 1");
+        assert_eq!(digits(&login), "digits 0");
+        login.change("letters too 1", "77");
+        login.change("77", "");
+        assert_eq!(digits(&login), "digits 0");
+        assert!(!folder.join("digits").exists());
+
+        // Set before this was kept: with the first right entry.
+        login.change("", "31415");
+        fs::remove_file(folder.join("digits")).unwrap();
+        assert_eq!(digits(&login), "digits 0");
+        login.unlock("31416");
+        assert_eq!(digits(&login), "digits 0");
+        login.unlock("31415");
+        assert_eq!(digits(&login), "digits 5");
+
+        // Another password put there by somebody else: not its length.
+        fs::write(folder.join("password"), saule_password::keep("abc").unwrap()).unwrap();
+        assert_eq!(digits(&login), "digits 0");
         fs::remove_dir_all(folder).unwrap();
     }
 

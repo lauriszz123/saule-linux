@@ -24,6 +24,12 @@ use std::path::Path;
 
 use super::entry::{self, Entry};
 
+/// Ubuntu 26.04's packages of apps that do not work, on Ubuntu either; the
+/// app is Flathub's alone. dolphin-emu 2512 is built so that it and Qt
+/// disagree about where Qt's signals are (`signal not found`, not a
+/// position-independent program): it runs, and never shows a window.
+const BROKEN: [&str; 1] = ["dolphin-emu"];
+
 /// Ubuntu's apps folded into Flathub's: an app both have is one.
 pub fn merge(flathub: Vec<Entry>, ubuntu: Vec<Entry>) -> Vec<Entry> {
     let mut all = flathub;
@@ -34,7 +40,7 @@ pub fn merge(flathub: Vec<Entry>, ubuntu: Vec<Entry>) -> Vec<Entry> {
             by_key.entry(entry::key(other)).or_insert(at);
         }
     }
-    for app in ubuntu {
+    for app in ubuntu.into_iter().filter(|app| !BROKEN.contains(&app.deb.as_str())) {
         match by_key.get(&entry::key(&app.id)) {
             Some(&at) => {
                 let known = &mut all[at];
@@ -184,6 +190,25 @@ mod tests {
             deb: deb.into(),
             ..Entry::default()
         }
+    }
+
+    #[test]
+    fn a_package_that_does_not_work_is_not_offered() {
+        let app = |id: &str, flatpak: &str, deb: &str| Entry {
+            id: id.into(),
+            name: id.into(),
+            flatpak: flatpak.into(),
+            deb: deb.into(),
+            ..Entry::default()
+        };
+        let all = merge(
+            vec![app("org.DolphinEmu.dolphin-emu", "app/org.DolphinEmu.dolphin-emu/x86_64/stable", "")],
+            vec![app("dolphin-emu", "", "dolphin-emu"), app("org.kde.dolphin", "", "dolphin")],
+        );
+        assert_eq!(all.len(), 2);
+        assert!(all[0].deb.is_empty());
+        assert_eq!(prefer(&all[0], true), "flatpak");
+        assert_eq!(all[1].deb, "dolphin");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::account;
 use crate::files;
 use crate::sound::Sound;
 
@@ -50,7 +51,7 @@ pub fn start(sound: Sound) -> Microphone {
                 files::say("microphone", &lines);
                 said = Some(lines);
             }
-            std::thread::sleep(EVERY);
+            crate::pace::rest(EVERY);
         }
     });
     Microphone(sound)
@@ -96,7 +97,11 @@ fn recording_now() -> Vec<Recording> {
         .any(|line| line == "input-muted 1");
     let mut found = Vec::new();
     for pid in holders {
-        let name = name_of(Path::new(PROC), pid);
+        let mut name = name_of(Path::new(PROC), pid);
+        if name == "ffmpeg" && is_of(Path::new(PROC), pid, account::ids("display").map(|(uid, _)| uid)) {
+            // The window manager's own: its recording of the screen.
+            name = "Screen Recording".to_string();
+        }
         if name == "pulseaudio" {
             // PulseAudio holds the card for the apps it records for.
             if let Some(server) = pulse_server() {
@@ -116,10 +121,16 @@ fn recording_now() -> Vec<Recording> {
     found
 }
 
-/// The programs holding a capture stream that is running, in `asound`.
+/// The programs holding a capture stream that is running, in `asound`:
+/// but for the loopback card's, which gives what programs play and no
+/// microphone. The system's own forwarding reads it (`sound.rs`), and the
+/// bar said something was recording whenever anything played.
 fn holders(asound: &Path) -> Vec<u32> {
     let mut pids = Vec::new();
     for card in folders(asound).into_iter().filter(|p| name(p).starts_with("card")) {
+        if fs::read_to_string(card.join("id")).is_ok_and(|id| id.trim() == "Loopback") {
+            continue;
+        }
         for stream in folders(&card).into_iter().filter(|p| name(p).starts_with("pcm") && name(p).ends_with('c')) {
             for sub in folders(&stream).into_iter().filter(|p| name(p).starts_with("sub")) {
                 let status = fs::read_to_string(sub.join("status")).unwrap_or_default();
@@ -148,6 +159,13 @@ fn name_of(proc: &Path, pid: u32) -> String {
         return app.trim().to_string();
     }
     fs::read_to_string(folder.join("comm")).unwrap_or_default().trim().to_string()
+}
+
+/// Whether the program `pid` runs as the account `uid`.
+fn is_of(proc: &Path, pid: u32, uid: Option<u32>) -> bool {
+    let status = fs::read_to_string(proc.join(pid.to_string()).join("status")).unwrap_or_default();
+    let real = status.lines().find_map(|line| line.strip_prefix("Uid:")?.split_whitespace().next()?.parse::<u32>().ok());
+    uid.is_some() && real == uid
 }
 
 /// PulseAudio's recordings, from `pactl list source-outputs`.
@@ -204,11 +222,18 @@ mod tests {
         put("card0/pcm0p/sub0/status", "state: RUNNING\nowner_pid   : 99\n");
         put("card0/pcm1c/sub0/status", "closed\n");
         put("card1/pcm0c/sub0/status", "state: PREPARED\nowner_pid   : 7\n");
+        // What is played, on its way through the loopback card.
+        put("card7/id", "Loopback\n");
+        put("card7/pcm1c/sub0/status", "state: RUNNING\nowner_pid   : 214\n");
         assert_eq!(holders(&root), vec![4242]);
 
         // A Flathub app is called by its id, another program by its name.
         put("proc/4242/comm", "arecord\n");
         assert_eq!(name_of(&root.join("proc"), 4242), "arecord");
+        put("proc/4242/status", "Name:\tarecord\nUid:\t100\t100\t100\t100\n");
+        assert!(is_of(&root.join("proc"), 4242, Some(100)));
+        assert!(!is_of(&root.join("proc"), 4242, Some(1000)));
+        assert!(!is_of(&root.join("proc"), 4242, None));
         put("proc/4242/root/.flatpak-info", "[Application]\nname=com.discordapp.Discord\nruntime=x\n");
         assert_eq!(name_of(&root.join("proc"), 4242), "com.discordapp.Discord");
         let _ = fs::remove_dir_all(&root);

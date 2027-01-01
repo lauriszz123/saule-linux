@@ -159,6 +159,8 @@ pub(super) fn controller_files(dev: &Path, sys: &Path, groups: &str) -> String {
 /// The most log files shown, newest first, and the lines of each.
 const LOGS_MOST: usize = 12;
 const LOG_LINES: usize = 60;
+/// And how much of a long one is read for them.
+const LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// How recent a log must be to be shown.
 const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
 
@@ -172,8 +174,15 @@ const LOG_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 3600)
 /// crash's last words among it.
 pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    let mut whose = std::collections::HashMap::new();
     for home in fs::read_dir(homes).into_iter().flatten().flatten() {
         let home = home.path();
+        let Ok(owner) = fs::symlink_metadata(&home).map(|home| home.uid()) else { continue };
+        // Any folder on the way may become a link as it is looked in: no
+        // further than the home's own account can read. (Its group has its
+        // number; the home's is the window manager's, which may pass.)
+        let _reach = crate::files::Reach::of(owner, owner);
+        whose.insert(home.clone(), owner);
         logs_in(&home, 0, 0, now, &mut found);
         for app in fs::read_dir(home.join(".var/app")).into_iter().flatten().flatten() {
             logs_in(&app.path(), 0, 6, now, &mut found);
@@ -190,7 +199,9 @@ pub(super) fn recent_logs(homes: &Path, now: std::time::SystemTime) -> String {
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut text = String::new();
     for (_, path) in found.into_iter().take(LOGS_MOST) {
-        let body = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+        let owner = whose.iter().find(|(home, _)| path.starts_with(home)).map(|(_, owner)| *owner);
+        let _reach = owner.map(|owner| crate::files::Reach::of(owner, owner));
+        let body = String::from_utf8_lossy(&crate::files::read_end(&path, LOG_BYTES).unwrap_or_default()).into_owned();
         let lines: Vec<&str> = body.lines().collect();
         // A crash report says what went wrong first; a log, last.
         let count = lines.len().min(LOG_LINES);
@@ -348,5 +359,22 @@ mod tests {
         let later = now + std::time::Duration::from_secs(24 * 3600);
         assert_eq!(recent_logs(&base, later), "no app wrote a log lately\n");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// What only root can read must not come into the report by a link an
+    /// app put where its log was.
+    #[test]
+    fn a_log_that_is_a_link_is_not_read() {
+        let base = std::env::temp_dir().join(format!("saule-report-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ada")).unwrap();
+        fs::write(base.join("password"), "pbkdf2").unwrap();
+        std::os::unix::fs::symlink(base.join("password"), base.join("ada/a.log")).unwrap();
+        fs::write(base.join("ada/b.log"), "its own").unwrap();
+        let text = recent_logs(&base, std::time::SystemTime::now());
+        assert!(text.contains("its own") && !text.contains("pbkdf2"), "{text}");
+        // And as the file is read, should it have become one since.
+        assert_eq!(read_theirs(&base.join("ada/a.log")), "");
+        fs::remove_dir_all(&base).unwrap();
     }
 }

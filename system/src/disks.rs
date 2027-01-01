@@ -82,7 +82,7 @@ pub fn start(owner: Option<(u32, u32)>) -> Disks {
     let watching = disks.clone();
     std::thread::spawn(move || loop {
         watching.look(owner);
-        std::thread::sleep(Duration::from_secs(2));
+        crate::pace::rest(Duration::from_secs(2));
     });
     disks
 }

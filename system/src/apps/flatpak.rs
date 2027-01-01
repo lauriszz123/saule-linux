@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use std::sync::Mutex;
 
-use super::jobs::{flatpak_progress, Phase, Slot};
+use super::jobs::{lines_as_they_come, FlatpakProgress, Phase, Slot};
 use super::{App, Apps, ENTRIES};
 use crate::tools::background;
 
@@ -28,6 +28,7 @@ const FLATPAK: &str = "/usr/bin/flatpak";
 /// data disk's /var/lib into it at every start).
 pub const DIR: &str = "/data/system/var/lib/flatpak";
 const LINKED: &str = "/var/lib/flatpak";
+const HOMES: &str = "/data/home";
 const REMOTE: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 const ICONS: &str = "/usr/share/icons/hicolor";
 /// What Flatpak needs beside itself: the portals an app opens files and
@@ -60,7 +61,10 @@ pub fn nvidia_extension(version: &str) -> Option<String> {
 /// runtime), the 32-bit one only where an app has 32-bit parts.
 fn gl_wanted(dir: &Path, extension: &str) -> Vec<String> {
     let runtime = dir.join("runtime");
-    if !runtime.join("org.freedesktop.Platform").is_dir() {
+    // The add-on for Mesa comes with every runtime; Freedesktop's own is
+    // not there where every app is a KDE one (the Dolphin emulator) or a
+    // GNOME one.
+    if !["org.freedesktop.Platform", "org.freedesktop.Platform.GL.default"].iter().any(|there| runtime.join(there).is_dir()) {
         return Vec::new();
     }
     let mut wanted = Vec::new();
@@ -106,6 +110,48 @@ fn link_dir() {
         let _ = fs::create_dir_all("/var/lib");
         let _ = symlink(DIR, LINKED);
     }
+}
+
+/// The languages a runtime's words are downloaded in: English and those
+/// the people here have chosen (`language` in their `wm.conf`, in
+/// `homes`), as Flatpak's `languages` has them. Told none it takes every
+/// language there is, some 400 MB more with the first app.
+fn languages(homes: &Path) -> String {
+    let mut all = vec!["en".to_string()];
+    let mut people: Vec<PathBuf> = fs::read_dir(homes)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    people.sort();
+    for home in people {
+        let options = fs::read_to_string(home.join(".config/saule/wm.conf")).unwrap_or_default();
+        for line in options.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let code = value.trim().trim_matches('"');
+            let plain = (2..=3).contains(&code.len()) && code.chars().all(|c| c.is_ascii_lowercase());
+            if key.trim() == "language" && plain && !all.iter().any(|l| l == code) {
+                all.push(code.to_string());
+            }
+        }
+    }
+    all.join(";")
+}
+
+fn keep_languages() {
+    let mut all = languages(Path::new(HOMES));
+    // The region's formats are in its language's part (`region.rs`).
+    if let Some(language) = crate::region::language().filter(|own| !all.split(';').any(|l| l == own)) {
+        all = format!("{all};{language}");
+    }
+    let _ = flatpak()
+        .args(["config", "--system", "--set", "languages", &all])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// `app/org.gimp.GIMP/x86_64/stable`'s app id.
@@ -156,6 +202,7 @@ impl Apps {
                 return Err("Unable to reach Flathub. Check the internet connection.".into());
             }
         }
+        keep_languages();
         let _slot = Slot::take();
         self.progress(job, Phase::Downloading, 0);
         // Not `--noninteractive`: it would leave out the steps
@@ -201,6 +248,7 @@ impl Apps {
         if !Path::new(FLATPAK).exists() || !Path::new(DIR).is_dir() {
             return;
         }
+        keep_languages();
         let _ = flatpak()
             .args(["update", "--system", "--noninteractive", "-y"])
             .stdout(Stdio::null())
@@ -277,14 +325,12 @@ impl Apps {
             text
         });
         if let Some(out) = child.stdout.take() {
-            // Flatpak redraws a line with carriage returns as it goes.
-            for line in BufReader::new(out).split(b'\r').map_while(Result::ok) {
-                for part in String::from_utf8_lossy(&line).lines() {
-                    if let (Some(id), Some((phase, percent))) = (job, flatpak_progress(part)) {
-                        self.progress(id, phase, percent);
-                    }
+            let mut progress = FlatpakProgress::default();
+            lines_as_they_come(out, |line| {
+                if let (Some(id), Some((phase, percent))) = (job, progress.line(line)) {
+                    self.progress(id, phase, percent);
                 }
-            }
+            });
         }
         let last = errors_read.join().unwrap_or_default();
         let status = child.wait().map_err(|e| e.to_string())?;
@@ -358,6 +404,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtimes_come_in_english_and_the_languages_chosen_here() {
+        let homes = std::env::temp_dir().join(format!("saule-languages-{}", std::process::id()));
+        let put = |who: &str, text: &str| {
+            fs::create_dir_all(homes.join(who).join(".config/saule")).unwrap();
+            fs::write(homes.join(who).join(".config/saule/wm.conf"), text).unwrap();
+        };
+        assert_eq!(languages(&homes), "en");
+        put("ada", "theme = modern\nlanguage = ar\n");
+        put("ben", "language = en\n");
+        put("cat", "language = he\nlanguages = x\n");
+        put("dan", "language = *;rm\n");
+        assert_eq!(languages(&homes), "en;ar;he");
+        let _ = fs::remove_dir_all(&homes);
+    }
+
+    /// Steam is a 32-bit program, and Proton runs 32-bit games with some:
+    /// the kernel starts them only where it was told to be able to.
+    #[test]
+    fn the_kernel_runs_32_bit_programs() {
+        let options = include_str!("../../../config/kernel.config");
+        for wanted in ["CONFIG_IA32_EMULATION=y", "CONFIG_COMPAT_32BIT_TIME=y"] {
+            assert!(options.lines().any(|line| line == wanted), "{wanted}");
+        }
+    }
+
+    #[test]
     fn nvidia_s_add_on_is_wanted_for_the_driver_running_and_old_ones_are_not() {
         assert_eq!(nvidia_extension("580.196.11\n").as_deref(), Some("nvidia-580-196-11"));
         assert_eq!(nvidia_extension(""), None);
@@ -369,6 +441,11 @@ mod tests {
         assert!(gl_wanted(&dir, "nvidia-580-196-11").is_empty());
         fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform")).unwrap();
         assert_eq!(gl_wanted(&dir, "nvidia-580-196-11"), ["runtime/org.freedesktop.Platform.GL.nvidia-580-196-11/x86_64/1.4"]);
+        // Only apps made with KDE's parts or GNOME's.
+        let kde = dir.join("kde");
+        fs::create_dir_all(kde.join("runtime/org.kde.Platform")).unwrap();
+        fs::create_dir_all(kde.join("runtime/org.freedesktop.Platform.GL.default")).unwrap();
+        assert_eq!(gl_wanted(&kde, "nvidia-580-196-11").len(), 1);
         // An app with 32-bit parts: the 32-bit one too.
         fs::create_dir_all(dir.join("runtime/org.freedesktop.Platform.Compat.i386")).unwrap();
         assert_eq!(gl_wanted(&dir, "nvidia-580-196-11").len(), 2);

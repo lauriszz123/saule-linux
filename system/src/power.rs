@@ -1,14 +1,10 @@
-//! Sleep: when asked, and when the lid closes; and the processor's speed.
+//! The lid, and the processor's speed; and how sleep went (`sleep.rs`).
 //!
-//! Suspending to memory is writing `mem` to `/sys/power/state`; the write
-//! returns when the machine has woken again. The lid is a switch among the
-//! kernel's input devices (the ACPI button driver's "Lid Switch").
+//! The lid is a switch among the kernel's input devices (the ACPI button
+//! driver's "Lid Switch"): closed, the machine is put to sleep.
 //!
-//! How it stands, in `power`:
+//! How it stands, in `power`, after what `sleep.rs` says there:
 //!
-//!   sleeps N       how many times it has been put to sleep. The window
-//!                  manager locks the screen when this goes up, so what
-//!                  wakes is a locked screen
 //!   lid open|closed|none
 //!   lid-action sleep|lock|nothing   what closing the lid does: sleep;
 //!                  only lock the screen (the window manager does, seeing
@@ -33,7 +29,9 @@
 //! as an iPad's and a phone's do.
 //!
 //! The requests (`power …`): `lid sleep|lock|nothing`, `saving on|off`,
-//! `locked on|off`, `busy`.
+//! `locked on|off`, `busy`, and `outside on|off`: another screen is in use
+//! as a desktop. Then, on the charger, closing the lid is not asking for
+//! sleep: the machine is used on that screen, as a Mac's is.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -44,17 +42,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::files;
-
-const STATE: &str = "/sys/power/state";
-/// Where NVIDIA's own driver is told of sleep, when it is loaded.
-const NVIDIA_SLEEP: &str = "/proc/driver/nvidia/suspend";
-
-/// How long the session has to see `sleeps` go up and draw its lock
-/// screen before the machine stops.
-const NOTICE: Duration = Duration::from_millis(700);
+use crate::sleep::{self, Told};
 
 struct Power {
-    sleeps: u64,
+    told: Told,
+    outside: bool,
     lid: &'static str,
     lid_action: &'static str,
     saving: &'static str,
@@ -62,7 +54,8 @@ struct Power {
 }
 
 static POWER: Mutex<Power> = Mutex::new(Power {
-    sleeps: 0,
+    told: Told::NONE,
+    outside: false,
     lid: "none",
     lid_action: "sleep",
     saving: "none",
@@ -70,16 +63,42 @@ static POWER: Mutex<Power> = Mutex::new(Power {
 });
 
 fn say(power: &Power) {
-    files::say(
-        "power",
-        &[
-            format!("sleeps {}", power.sleeps),
-            format!("lid {}", power.lid),
-            format!("lid-action {}", power.lid_action),
-            format!("saving {}", power.saving),
-            format!("locked {}", if power.locked { "on" } else { "off" }),
-        ],
-    );
+    let mut lines = power.told.lines();
+    lines.extend([
+        format!("lid {}", power.lid),
+        format!("lid-action {}", power.lid_action),
+        format!("saving {}", power.saving),
+        format!("locked {}", if power.locked { "on" } else { "off" }),
+    ]);
+    files::say("power", &lines);
+}
+
+/// Change what is told of sleep.
+pub fn tell(change: impl FnOnce(&mut Told)) {
+    if let Ok(mut power) = POWER.lock() {
+        change(&mut power.told);
+        say(&power);
+    }
+}
+
+/// How full the machine's own battery is, where it has one.
+pub fn charge() -> Option<u32> {
+    crate::watch::battery(Path::new(SUPPLIES)).get("capacity")?.parse().ok()
+}
+
+/// Whether the machine runs on its charger, or has no battery.
+fn plugged_in(supplies: &Path) -> bool {
+    let battery = crate::watch::battery(supplies);
+    battery.get("status").is_none_or(|status| status != "Discharging")
+}
+
+/// Whether closing the lid is asking for sleep, as things are now.
+pub fn lid_sleeps() -> bool {
+    POWER.lock().is_ok_and(|power| sleeps_closed(power.lid_action, power.outside, plugged_in(Path::new(SUPPLIES))))
+}
+
+fn sleeps_closed(action: &str, outside: bool, plugged_in: bool) -> bool {
+    action == "sleep" && !(outside && plugged_in)
 }
 
 /// The processors' speed limits, where the kernel lets them be set: each
@@ -262,7 +281,7 @@ pub fn watch_supply() {
             set_governor(GOVERNOR);
         }
         widen_chargers(std::path::Path::new(SUPPLIES));
-        std::thread::sleep(SUPPLY_EVERY);
+        crate::pace::rest(SUPPLY_EVERY);
     });
 }
 
@@ -329,6 +348,7 @@ pub fn ask(rest: &str) {
         ("lid", "sleep") => power.lid_action = "sleep",
         ("lid", "lock") => power.lid_action = "lock",
         ("lid", "nothing") => power.lid_action = "nothing",
+        ("outside", on @ ("on" | "off")) => power.outside = on == "on",
         ("busy", "") => {
             drop(power);
             boost();
@@ -354,37 +374,6 @@ pub fn ask(rest: &str) {
     say(&power);
 }
 
-/// Put the machine to sleep, and come back when it has woken. One at a
-/// time: asked again while it is going down, the second is the first.
-pub fn sleep() {
-    let Ok(mut power) = POWER.try_lock() else {
-        return;
-    };
-    power.sleeps += 1;
-    say(&power);
-    std::thread::sleep(NOTICE);
-
-    // SAFETY: a plain system call.
-    unsafe { libc::sync() };
-    // NVIDIA's own driver keeps its chip's memory only when told the
-    // machine is going to sleep, and told again once it is back
-    // (`../init/src/graphics/nvidia.rs`); nouveau's needs nothing.
-    let nvidia = Path::new(NVIDIA_SLEEP).exists();
-    if nvidia {
-        if let Err(error) = fs::write(NVIDIA_SLEEP, "suspend") {
-            eprintln!("saule-system: NVIDIA's driver would not get ready to sleep: {error}");
-        }
-    }
-    if let Err(error) = fs::write(STATE, "mem") {
-        eprintln!("saule-system: could not sleep: {error}");
-    }
-    if nvidia {
-        if let Err(error) = fs::write(NVIDIA_SLEEP, "resume") {
-            eprintln!("saule-system: NVIDIA's driver did not wake: {error}");
-        }
-    }
-}
-
 /// Watch the lid, in a thread: closing it is asking for sleep.
 pub fn watch_lid() {
     if let Ok(power) = POWER.lock() {
@@ -402,7 +391,8 @@ pub fn watch_lid() {
         let Some(mut lid) = lid else {
             return;
         };
-        set_lid("open");
+        // It may have been started closed.
+        set_lid(if closed(&lid) == Some(true) { "closed" } else { "open" });
 
         // One `struct input_event` on 64-bit Linux: a `timeval`, then
         // type, code and value.
@@ -414,12 +404,12 @@ pub fn watch_lid() {
             if kind == EV_SW && code == SW_LID {
                 if value != 0 {
                     set_lid("closed");
-                    let sleeps = POWER.lock().map(|power| power.lid_action == "sleep");
-                    if sleeps.unwrap_or(true) {
-                        sleep();
+                    if lid_sleeps() {
+                        sleep::lid(true);
                     }
                 } else {
                     set_lid("open");
+                    sleep::lid(false);
                 }
             }
         }
@@ -439,6 +429,22 @@ const SW_LID: u16 = 0x00;
 /// `EVIOCGBIT(ev, len)`: which codes of event type `ev` a device has.
 fn eviocgbit(ev: u16, len: usize) -> libc::Ioctl {
     ((2u64 << 30) | ((len as u64) << 16) | (0x45 << 8) | (0x20 + u64::from(ev))) as libc::Ioctl
+}
+
+/// Whether the lid is closed now, by its switch itself; `None` for a
+/// machine without one.
+pub fn lid_closed() -> Option<bool> {
+    closed(&lid_switch()?)
+}
+
+fn closed(lid: &File) -> Option<bool> {
+    // `EVIOCGSW(len)`: which of the device's switches are on.
+    const EVIOCGSW: libc::Ioctl = ((2u64 << 30) | (8 << 16) | (0x45 << 8) | 0x1b) as libc::Ioctl;
+    let mut on = [0u8; 8];
+    // SAFETY: the request writes at most the length encoded in it into
+    // the array passed, which is that long.
+    let got = unsafe { libc::ioctl(lid.as_raw_fd(), EVIOCGSW, on.as_mut_ptr()) };
+    (got >= 0).then_some(on[0] & (1 << SW_LID) != 0)
 }
 
 /// The input device that has a lid switch, opened to read.
@@ -498,6 +504,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_closed_lid_is_sleep_unless_another_screen_is_used_on_the_charger() {
+        assert!(sleeps_closed("sleep", false, true));
+        assert!(!sleeps_closed("sleep", true, true));
+        assert!(sleeps_closed("sleep", true, false));
+        assert!(!sleeps_closed("lock", false, false));
+        assert!(!sleeps_closed("nothing", false, false));
+    }
 
     #[test]
     fn saving_holds_to_the_base_speed_not_the_slowest() {

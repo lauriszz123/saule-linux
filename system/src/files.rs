@@ -34,6 +34,66 @@ pub fn prepare(owner: Option<(u32, u32)>) -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes of a small file somebody else may have put at `path`: a plain
+/// file of at most `most` bytes. Not a link, which would have root read
+/// for them what they can't; nor a pipe or a device, which would keep it
+/// waiting or never end.
+pub fn read_small(path: &Path, most: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    plain(path)?.take(most).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The same of a file that may be long: its last `most` bytes.
+pub fn read_end(path: &Path, most: u64) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = plain(path)?;
+    let long = file.metadata()?.len();
+    file.seek(SeekFrom::Start(long.saturating_sub(most)))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn plain(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a plain file"));
+    }
+    Ok(file)
+}
+
+/// This thread's reach in the file system, made the account's own until
+/// this is dropped: root reading in a folder whose owner could turn any
+/// part of it into a link (init's `account.rs` has the same).
+pub struct Reach(());
+
+impl Reach {
+    pub fn of(uid: u32, gid: u32) -> Reach {
+        // SAFETY: plain system calls. The group first, while root still.
+        unsafe {
+            libc::setfsgid(gid);
+            libc::setfsuid(uid);
+        }
+        Reach(())
+    }
+}
+
+impl Drop for Reach {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls.
+        unsafe {
+            libc::setfsuid(libc::geteuid());
+            libc::setfsgid(libc::getegid());
+        }
+    }
+}
+
 /// Say how the thing called `name` stands: `lines`, each a name and its
 /// value. Written beside and renamed over, so a reader never sees half.
 pub fn say(name: &str, lines: &[String]) {
@@ -60,6 +120,26 @@ pub fn say_in(folder: &Path, name: &str, lines: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_somebody_else_put_there_is_read_only_as_a_small_plain_file() {
+        let folder = std::env::temp_dir().join(format!("saule-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("key"), "secret").unwrap();
+        assert_eq!(read_small(&folder.join("key"), 100).unwrap(), b"secret");
+        assert_eq!(read_small(&folder.join("key"), 3).unwrap(), b"sec");
+        assert_eq!(read_end(&folder.join("key"), 3).unwrap(), b"ret");
+        assert_eq!(read_end(&folder.join("key"), 100).unwrap(), b"secret");
+        std::os::unix::fs::symlink(folder.join("key"), folder.join("link")).unwrap();
+        assert!(read_small(&folder.join("link"), 100).is_err());
+        assert!(read_small(Path::new("/dev/zero"), 100).is_err());
+        let pipe = CString::new(folder.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(read_small(&folder.join("pipe"), 100).is_err());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn what_is_said_is_the_file_s_lines() {

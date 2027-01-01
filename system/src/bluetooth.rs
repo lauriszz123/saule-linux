@@ -49,6 +49,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::bluez::Told;
 use crate::files;
 use crate::sound::{Sound, Speaker};
 
@@ -81,6 +82,10 @@ const SEARCH: Duration = Duration::from_secs(15);
 pub const LOG: &str = "/run/saule/bluetooth.log";
 const LOG_MOST: u64 = 256 * 1024;
 const PAIRING: u64 = 60;
+/// How often it is looked at while something goes on, and at the longest
+/// while nothing does.
+const EVERY: Duration = Duration::from_secs(3);
+const QUIET: Duration = Duration::from_secs(60);
 /// How long the client may take to answer, and to connect a device.
 const ANSWER: Duration = Duration::from_secs(8);
 /// How long the bus is given to open its socket, once started.
@@ -114,9 +119,12 @@ pub fn start(sound: Sound) -> Bluetooth {
     }
 
     let watching = bluetooth.clone();
-    std::thread::spawn(move || loop {
-        watching.look();
-        std::thread::sleep(Duration::from_secs(3));
+    std::thread::spawn(move || {
+        let mut told = None;
+        loop {
+            watching.look();
+            told = watching.wait(told);
+        }
     });
     bluetooth
 }
@@ -258,6 +266,21 @@ impl Bluetooth {
     }
 
     /// Start what is not running, where there is a radio to run it for.
+    /// Wait until it is to be looked at again: BlueZ has something new
+    /// (`told`, once there is a bus), a search or a device just connected
+    /// is to be followed, or a program that ended is to be started.
+    fn wait(&self, told: Option<Told>) -> Option<Told> {
+        let followed = self.0.lock().is_ok_and(|stands| {
+            stands.scanning_until.is_some()
+                || stands.passkey.is_some()
+                || stands.connected_at.is_some_and(|at| at.elapsed() < SOUND_COMES)
+        });
+        // Said a good deal of while searching, and in bursts: never sooner.
+        crate::pace::rest(EVERY);
+        let mut told = told.or_else(|| Told::at(Path::new(BUS_SOCKET)))?;
+        (followed || told.wait(QUIET)).then_some(told)
+    }
+
     fn look(&self) {
         let radio = fs::read_dir("/sys/class/bluetooth").is_ok_and(|entries| {
             entries

@@ -12,10 +12,14 @@
 //!   app\tID\tNAME\tENTRY       each app: `deb:PACKAGE` or
 //!                              `appimage:NAME`, its name, and its desktop
 //!                              entry (the file's name without `.desktop`)
+//!   still\tID                  one of them nothing updates: it came from a
+//!                              file, and no archive has it (Discord's
+//!                              `.deb`, an AppImage)
 //!
 //! The requests, as many at once as are asked (one each for an app):
 //!
-//!   apps install PACKAGE       an Ubuntu package, with what it needs
+//!   apps install PACKAGE       an Ubuntu package, with what it needs; the
+//!                              update of one that is installed
 //!   apps get ID                the App Store's app ID, as the catalog
 //!                              says this machine installs it: Ubuntu's
 //!                              package or Flathub's (`flatpak:ID`,
@@ -24,6 +28,8 @@
 //!                              person's password first (main.rs)
 //!   apps remove ID             an app installed here, with what nothing
 //!                              else needs
+//!   apps look                  say them again: something was installed or
+//!                              taken away in the Terminal
 //!
 //! Kept, a line an app (ID, name, entry, between tabs), in KEPT.
 
@@ -52,6 +58,8 @@ const KEPT: &str = "/data/system/var/lib/saule/apps";
 /// seen, whichever folder under it a package's files went to (the data
 /// disk's /data/system/usr, or a stick's own, started from it).
 const ENTRIES: &str = "/usr/share/applications";
+/// And where any app's may be, Flathub's too.
+const ENTRY_FOLDERS: [&str; 2] = [ENTRIES, "/var/lib/flatpak/exports/share/applications"];
 /// A toolkit's library, the folder its platform plugins are in, and the
 /// package with its Wayland one.
 const TOOLKIT_PLUGINS: [(&str, &str, &str); 2] = [
@@ -80,6 +88,31 @@ struct Stands {
     state: String,
     jobs: Vec<jobs::Job>,
     apps: Vec<App>,
+    /// The packages among them that no archive has (`pkg still`).
+    still: Vec<String>,
+}
+
+impl Stands {
+    /// What is said of it all, a line each, with the entries in `folders`.
+    fn said(&self, folders: &[&Path]) -> Vec<String> {
+        let mut lines = vec![format!("state {}", self.state)];
+        for job in &self.jobs {
+            lines.push(format!("job\t{}\t{}\t{}", job.id, job.phase.word(), job.percent));
+        }
+        // One whose package was taken away in the Terminal opens nothing:
+        // not said, though kept, for a start with the disk not there.
+        for app in &self.apps {
+            let text = entry_text(&app.entry, folders);
+            if text.is_some() || self.jobs.iter().any(|job| job.id == app.id) {
+                let name = text.and_then(|text| shown_name(&text)).unwrap_or_else(|| app.name.clone());
+                lines.push(format!("app\t{}\t{name}\t{}", app.id, app.entry));
+                if stays(&app.id, &self.still) {
+                    lines.push(format!("still\t{}", app.id));
+                }
+            }
+        }
+        lines
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +133,10 @@ pub fn start() -> Apps {
     std::thread::spawn(move || {
         if later.0.lock().is_ok_and(|s| !s.apps.is_empty()) {
             later.add_plugins();
+            // Reads pkg's lists, seconds of work on a netbook: once the
+            // computer has started.
+            std::thread::sleep(std::time::Duration::from_secs(90));
+            later.find_still();
         }
     });
     // NVIDIA's driver running: its add-on for the Flatpak apps, once the
@@ -119,13 +156,7 @@ impl Apps {
         let Ok(stands) = self.0.lock() else {
             return;
         };
-        let mut lines = vec![format!("state {}", stands.state)];
-        for job in &stands.jobs {
-            lines.push(format!("job\t{}\t{}\t{}", job.id, job.phase.word(), job.percent));
-        }
-        for app in &stands.apps {
-            lines.push(format!("app\t{}\t{}\t{}", app.id, app.name, app.entry));
-        }
+        let lines = stands.said(&ENTRY_FOLDERS.map(Path::new));
         drop(stands);
         files::say("apps", &lines);
     }
@@ -133,6 +164,29 @@ impl Apps {
     fn set(&self, state: &str) {
         if let Ok(mut stands) = self.0.lock() {
             stands.state = state.to_string();
+        }
+        self.say();
+    }
+
+    /// Which of the apps nothing updates, asked of pkg and said.
+    fn find_still(&self) {
+        let packages: Vec<String> = self
+            .0
+            .lock()
+            .map(|s| s.apps.iter().filter_map(|a| a.id.strip_prefix("deb:")).map(str::to_string).collect())
+            .unwrap_or_default();
+        if packages.is_empty() {
+            return;
+        }
+        let Ok(out) = crate::tools::background(PKG).arg("still").args(&packages).output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let found = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        if let Ok(mut stands) = self.0.lock() {
+            stands.still = found;
         }
         self.say();
     }
@@ -154,6 +208,10 @@ impl Apps {
         }
         let (what, given) = rest.split_once(' ').unwrap_or((rest, ""));
         let given = given.trim().to_string();
+        if what == "look" {
+            self.say();
+            return;
+        }
         let waiting = Phase::Waiting;
         match what {
             "get" => match crate::store::find(&given) {
@@ -209,7 +267,13 @@ impl Apps {
     /// the apps its desktop entries are.
     fn install_package(&self, job: &str, given: &str) -> Result<Vec<App>, String> {
         let before = entries();
-        let result = self.follow(&["install", "-y", given], Some(job));
+        // One that is there already, with a newer version: its update.
+        let update = crate::packages::outdated(given);
+        let result = self.follow(&[if update { "upgrade" } else { "install" }, "-y", given], Some(job));
+        if update && result.is_ok() {
+            let package = given.to_string();
+            std::thread::spawn(move || crate::packages::relist(Some(&package)));
+        }
         if result.is_ok() {
             self.add_plugins();
         }
@@ -275,6 +339,13 @@ impl Apps {
         Ok(())
     }
 }
+
+/// Whether app `id` stays as it is: an AppImage, or one of the packages
+/// `still`. Flathub's are updated.
+fn stays(id: &str, still: &[String]) -> bool {
+    id.starts_with("appimage:") || id.strip_prefix("deb:").is_some_and(|package| still.iter().any(|s| s == package))
+}
+
 /// What went wrong with app `name`, as said: "“GIMP” couldn't be
 /// installed. WHY". With several apps installed at once the name says
 /// which; `why`'s own "The app couldn't be …" is not said twice.
@@ -327,15 +398,44 @@ fn package_name(file: &str) -> Option<String> {
     Some(name).filter(|n| out.status.success() && is_name(n))
 }
 
-/// Each desktop entry there is: its id and what it says.
+/// Each desktop entry there is whose program is there.
 fn entries() -> BTreeSet<String> {
-    fs::read_dir(ENTRIES)
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .filter_map(|e| e.file_name().to_str()?.strip_suffix(".desktop").map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    entries_in(Path::new(ENTRIES), &PROGRAMS.map(Path::new))
+}
+
+fn entries_in(folder: &Path, programs: &[&Path]) -> BTreeSet<String> {
+    let Ok(dir) = fs::read_dir(folder) else {
+        return BTreeSet::new();
+    };
+    dir.filter_map(Result::ok)
+        .filter(|e| fs::read_to_string(e.path()).map_or(true, |text| runs(&text, programs)))
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".desktop").map(str::to_string))
+        .collect()
+}
+
+/// Where a program an entry names may be.
+const PROGRAMS: [&str; 3] = ["/usr/bin", "/usr/games", "/usr/local/bin"];
+
+/// Whether the program an entry cannot do without (`TryExec`) is there.
+/// Wine's entry comes with the system, as Ubuntu's package has none: it is
+/// an app from when Wine is installed until it is removed.
+fn runs(text: &str, programs: &[&Path]) -> bool {
+    match text.lines().find_map(|line| line.trim().strip_prefix("TryExec=")).map(str::trim) {
+        None | Some("") => true,
+        // A whole path stays one when joined.
+        Some(program) => programs.iter().any(|folder| folder.join(program).exists()),
+    }
+}
+
+/// The desktop entry `entry`, from the first of `folders` that has it
+/// (Flatpak's are links, to where its app is now). Its name is the one its
+/// windows and its icon go by: the store's may be another ("Heroic", which
+/// is Heroic Games Launcher), and was an app of its own on the home screen.
+fn entry_text(entry: &str, folders: &[&Path]) -> Option<String> {
+    folders
+        .iter()
+        .find_map(|folder| fs::read_to_string(folder.join(format!("{entry}.desktop"))).ok())
+        .filter(|text| runs(text, &PROGRAMS.map(Path::new)))
 }
 
 /// The entries in `after` that were not in `before`, shown ones only,
@@ -352,6 +452,12 @@ fn new_apps(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<(String,
 
 /// The shown entries pkg says `package` put in place.
 fn entries_of(package: &str) -> Vec<(String, String)> {
+    // The system's own entry for it (Wine's).
+    if entries().contains(package) {
+        if let Some(name) = entry_text(package, &[Path::new(ENTRIES)]).as_deref().and_then(shown_name) {
+            return vec![(package.to_string(), name)];
+        }
+    }
     let Ok(out) = Command::new(PKG).args(["files", package]).output() else {
         return Vec::new();
     };
@@ -458,6 +564,53 @@ mod tests {
         assert_eq!(file_kind("/etc/passwd"), None);
         assert_eq!(file_kind("relative.deb"), None);
         assert_eq!(file_kind("/data/home/a/../../../etc/x.deb"), None);
+    }
+
+    #[test]
+    fn an_app_goes_by_its_entry_and_with_it() {
+        let folder = std::env::temp_dir().join(format!("saule-entries-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let entry = "[Desktop Entry]\nType=Application\nName=GNU Image Manipulation Program\nExec=gimp\n";
+        fs::write(folder.join("gimp.desktop"), entry).unwrap();
+        std::os::unix::fs::symlink(folder.join("gone/app.desktop"), folder.join("org.a.B.desktop")).unwrap();
+        let folders = [Path::new("/nowhere"), folder.as_path()];
+        let gimp = entry_text("gimp", &folders).unwrap();
+        assert_eq!(shown_name(&gimp).as_deref(), Some("GNU Image Manipulation Program"));
+        assert!(entry_text("dolphin-emu", &folders).is_none());
+        // A Flatpak's entry, its app gone from under it.
+        assert!(entry_text("org.a.B", &folders).is_none());
+        // Said by the entry's name, as its window and its menu say it, not
+        // the store's; and not at all without its entry.
+        let stands = Stands {
+            state: "idle".into(),
+            apps: kept("deb:gimp\tGIMP\tgimp\ndeb:dolphin-emu\tDolphin\tdolphin-emu\n"),
+            ..Stands::default()
+        };
+        assert_eq!(stands.said(&folders), ["state idle", "app\tdeb:gimp\tGNU Image Manipulation Program\tgimp"]);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn wine_is_an_app_once_it_is_installed() {
+        let folder = std::env::temp_dir().join(format!("saule-wine-{}", std::process::id()));
+        fs::create_dir_all(folder.join("bin")).unwrap();
+        let text = include_str!("../../rootfs/usr/share/applications/wine.desktop");
+        fs::write(folder.join("wine.desktop"), text).unwrap();
+        let bin = folder.join("bin");
+        let before = entries_in(&folder, &[&bin]);
+        assert!(before.is_empty());
+        fs::write(bin.join("wine"), "").unwrap();
+        let after = entries_in(&folder, &[&bin]);
+        assert!(after.contains("wine"));
+        assert_eq!(shown_name(text).as_deref(), Some("Wine"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_app_from_a_file_alone_stays_as_it_is() {
+        let still = ["discord".to_string()];
+        assert!(stays("deb:discord", &still) && stays("appimage:Obsidian", &still));
+        assert!(!stays("deb:code", &still) && !stays("flatpak:discord", &still));
     }
 
     #[test]

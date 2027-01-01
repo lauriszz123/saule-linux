@@ -40,7 +40,7 @@ pub fn watch() {
     std::thread::spawn(|| {
         let mut stuck = Stuck::default();
         loop {
-            std::thread::sleep(EVERY);
+            crate::pace::rest(EVERY);
             let Some(device) = find(Path::new(DEVICES)) else {
                 continue;
             };

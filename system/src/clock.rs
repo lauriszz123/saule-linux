@@ -11,6 +11,10 @@
 //! `synced`): the clock is right as it stands, and what the PC's clock
 //! says from now on is UTC.
 //!
+//! Beside Windows on one computer (the note is `shared`, written by the
+//! installer) the PC's own clock stays in local time, which is what Windows
+//! reads and writes: it is set to that, and the note stays.
+//!
 //! How it stands, in `clock`:
 //!
 //!   synced UNIXTIME|never      when the time was last set from a server
@@ -46,6 +50,19 @@ const RETRY: Duration = Duration::from_secs(20);
 
 const NOTE: &str = "/data/system/clock";
 
+/// Who the clock is told to look again by, for `woke`.
+static LOOK: std::sync::Mutex<Option<Sender<()>>> = std::sync::Mutex::new(None);
+
+/// The machine has slept: its own clock ran on alone, and the wait for
+/// the next look stood still.
+pub fn woke() {
+    if let Ok(look) = LOOK.lock() {
+        if let Some(look) = look.as_ref() {
+            let _ = look.send(());
+        }
+    }
+}
+
 pub struct Clock {
     now: Sender<()>,
 }
@@ -53,6 +70,9 @@ pub struct Clock {
 pub fn start() -> Clock {
     files::say("clock", &["synced never".to_string()]);
     let (now, asked) = mpsc::channel::<()>();
+    if let Ok(mut look) = LOOK.lock() {
+        *look = Some(now.clone());
+    }
     std::thread::spawn(move || loop {
         let wait = match SERVERS.iter().find_map(|server| ask(server)) {
             Some(seconds) => {
@@ -99,10 +119,31 @@ fn set_by_hand(seconds: u64) {
         eprintln!("saule-system: could not set the clock");
         return;
     }
+    keep(seconds);
+}
+
+/// Set the PC's own clock to `seconds`: in UTC, with the note that says
+/// so, or in local time where Windows reads it too.
+fn keep(seconds: u64) {
+    let note = fs::read_to_string(NOTE).unwrap_or_default();
+    if note.trim() == "shared" {
+        // Init says how far ahead of UTC the zone is: "Europe/Tallinn 7200 …".
+        let time = fs::read_to_string("/run/saule/time").unwrap_or_default();
+        if let Some(local) = local_time(seconds, &time) {
+            set_rtc(local);
+        }
+        return;
+    }
     if set_rtc(seconds) && fs::metadata("/data/system").is_ok() {
         let _ = fs::write(format!("{NOTE}.part"), "synced\n")
             .and_then(|()| fs::rename(format!("{NOTE}.part"), NOTE));
     }
+}
+
+/// `seconds` as the zone's clocks show it, by what init says of the zone.
+fn local_time(seconds: u64, time: &str) -> Option<u64> {
+    let ahead: i64 = time.split_whitespace().nth(1)?.parse().ok()?;
+    seconds.checked_add_signed(ahead)
 }
 
 /// What a server says the time is, in Unix seconds, with half the time
@@ -161,10 +202,7 @@ fn set(seconds: u64) {
     // The PC's own clock in UTC, and the note that says so: without the
     // clock set, the note would have the next start read local time as
     // UTC.
-    if set_rtc(seconds) && fs::metadata("/data/system").is_ok() {
-        let _ = fs::write(format!("{NOTE}.part"), "synced\n")
-            .and_then(|()| fs::rename(format!("{NOTE}.part"), NOTE));
-    }
+    keep(seconds);
     files::say("clock", &[format!("synced {seconds}")]);
 }
 
@@ -262,6 +300,13 @@ mod tests {
         assert_eq!(read(&answer(4, 2, 0, 0)), None);
         assert_eq!(read(&[0u8; 20]), None);
         assert_eq!(question()[0], 0x23);
+    }
+
+    #[test]
+    fn beside_windows_the_pc_s_clock_is_ahead_as_the_zone_is() {
+        assert_eq!(local_time(1_000_000, "Europe/Tallinn 7200 0 0\n"), Some(1_007_200));
+        assert_eq!(local_time(1_000_000, "America/Lima -18000 0 0"), Some(982_000));
+        assert_eq!(local_time(1_000_000, ""), None);
     }
 
     #[test]

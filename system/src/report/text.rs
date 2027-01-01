@@ -22,6 +22,15 @@ pub(super) fn read(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `read`, of a file an app could have put there (`files::read_small`): a
+/// link in its place would bring what only root can read into the report,
+/// which is written on the drives plugged in for anybody to open.
+pub(super) fn read_theirs(path: &Path) -> String {
+    crate::files::read_small(path, 32 * 1024 * 1024)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
 pub(super) fn first_line(path: &str) -> String {
     read(path).lines().next().unwrap_or("").trim().to_string()
 }

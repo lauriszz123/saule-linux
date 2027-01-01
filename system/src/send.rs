@@ -49,7 +49,8 @@ pub fn key() -> Option<PathBuf> {
     if let Ok(entries) = fs::read_dir(MEDIA) {
         for entry in entries.flatten() {
             let found = entry.path().join(ON_DRIVE);
-            let Ok(text) = fs::read(&found) else { continue };
+            // Whoever made the drive put it there: no link, no end of bytes.
+            let Ok(text) = crate::files::read_small(&found, 64 * 1024) else { continue };
             if !looks_like_key(&text) || fs::read(kept).is_ok_and(|old| old == text) {
                 continue;
             }

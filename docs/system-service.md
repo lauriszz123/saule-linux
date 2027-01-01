@@ -15,8 +15,25 @@ it running. It is spoken to through files in `/run/saule/system`:
 
 What it does:
 
-- **Sleep**: suspends to memory when asked and when the lid closes. The
-  window manager locks the screen first, so what wakes is locked.
+- **Sleep** (`sleep.rs`): suspends to memory (S3 where the machine has
+  it, else S0 idle) when asked, when the lid closes, and when the window
+  manager says nobody is there or the battery is nearly empty (`sleep
+  idle`, `sleep battery`). Left alone, it first looks for something under
+  way (`awake.rs`: sound playing, a download, something being installed)
+  and says `busy` instead. The screen goes dark and locks before it
+  sleeps (`sleep ready`). Drives on USB are the same ones after it, the
+  network's address and the time are asked for anew, and NVIDIA's driver
+  is told. A sleep the machine refuses is tried three times, one that a
+  driver holds up for 10 seconds or more only once, and the reason said
+  (`failed`).
+  Each sleep is a line in `/data/system/saule-sleep.log`, and in the
+  report: how long, why, what woke it, what it took of the battery, what
+  kept it awake, and one it never woke from.
+  A tablet or a phone does not sleep with its battery nearly empty: the
+  window manager shuts it down at 2 percent (`EmptyBattery`), said on the
+  screen for 30 seconds before, and the charger calls it off.
+  While the screen is off, what is looked at every so often is looked at
+  less often (`pace.rs`).
 - **Sound**: finds the card's volume and its switch among the mixer's
   controls and turns them, with the kernel's own requests (no ALSA
   library but for playing). The volume chosen is kept on the data disk.
@@ -27,6 +44,12 @@ What it does:
   to the sound library in `/etc/asound.conf` for programs started after.
   A game controller's own headset socket (a DualShock 4's, a DualSense's)
   is a USB sound card too, and is not switched to when it is plugged in.
+- **The computer's sound, recorded**: while the window manager records
+  the screen with it (`record-sound 1`), what the programs play is shared
+  between the forwarding to the output and the recorder (`saule_heard`,
+  `sound.rs`), which `sound` says with `recorded 1`. The sound breaks off
+  for a moment as that begins and ends; at any other time nothing of it
+  is there. Only the display server's account can listen.
 - **Game controllers**: PlayStation (DualShock 3 and 4, DualSense), Xbox,
   Switch and Steam controllers, by USB or Bluetooth, with rumble and
   lights (the kernel's own drivers, `config/kernel.config`). Their input
@@ -38,6 +61,11 @@ What it does:
   partitions are mounted under `/run/media`, by their label, FAT, exFAT,
   NTFS or ext, for the session's account to read and write; `eject sdb1`
   flushes and lets go. The file browser lists them.
+- **The desktop** (`desktop.rs`): how much lies in the person's
+  `~/Desktop`, which the display server's account cannot look into, and a
+  number that goes up as it changes. The kernel says when it does
+  (inotify): nothing is asked again at rest. The folder is made where it
+  is missing.
 - **The clock** (`clock.rs`): once the machine is on a network the time
   is asked of a time server (SNTP), the system's clock is set by it, and
   the PC's own clock with it, in UTC; a note in the settings tells init
@@ -100,5 +128,12 @@ PulseAudio on Linux, WSLg's under WSL, Core Audio on a Mac; `SOUND=0`
 throws it away), and `make STICK=stick.img run-netbook` plugs in a USB
 stick with that disk image as its contents. QEMU has no radio, no lid, no
 battery and no backlight, so Wi-Fi, Bluetooth, the battery and brightness
-are seen only on real hardware; and its graphics card comes back from sleep
-with a blank screen (the real ones restore theirs).
+are seen only on real hardware. It sleeps as a real one does, and wakes by
+a key or QEMU's `system_wakeup`, with two faults that are the emulator's:
+its virtio graphics card shows nothing any more once it has slept (the
+plain card does: `-device VGA` in place of `virtio-vga`), and its chipset
+forgets where its power registers were, so that the next sleep returns at
+once, and its power button is not heard, until PCI device 00:1f.0 is given
+back what it held at 0x40 (`01 06 00 00 80`). With 1 GB of memory its USB 3
+controller does not come back either, and no second sleep succeeds; with
+3 GB it does.

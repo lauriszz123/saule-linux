@@ -30,6 +30,17 @@ const SOCKETS: &str = "/run/wpa_supplicant";
 /// refused over and over, never for good.
 const JOIN_TIME: Duration = Duration::from_secs(25);
 
+/// Said to wpa_supplicant once it runs, for every network it joins: with
+/// less than −70 dBm, where a page begins to load slowly, a stronger access
+/// point of the same network is looked for every 30 seconds, and above it
+/// once an hour. Nothing is looked for otherwise while a network is joined,
+/// so that a machine stays on a weak one for as long as it is heard at all.
+const STRONGER: &str = "SET bgscan \"simple:30:-70:3600\"";
+
+/// How long after waking all access points are listened for: the network
+/// itself is joined again within about four seconds.
+const SETTLED: Duration = Duration::from_secs(12);
+
 /// How often the air is looked at again while no network is joined.
 const SCAN_EVERY: Duration = Duration::from_secs(20);
 
@@ -294,6 +305,15 @@ struct Radio {
     scanned: Option<Instant>,
     /// What was asked since the radio was last looked at.
     asked: Vec<String>,
+    /// The wpa_supplicant that runs has been told to keep to the best
+    /// access point.
+    told: bool,
+    /// When the machine woke, until the access points were looked at after.
+    woke: Option<Instant>,
+    /// The access point joined, by its address, and whether that is another
+    /// than when the radio was last looked at.
+    point: String,
+    moved: bool,
 }
 
 #[derive(Clone)]
@@ -312,6 +332,10 @@ pub fn start() -> Wifi {
         joining: None,
         scanned: None,
         asked: Vec::new(),
+        told: false,
+        woke: None,
+        point: String::new(),
+        moved: false,
     })))
 }
 
@@ -322,6 +346,15 @@ impl Wifi {
     pub fn ask(&self, request: &str) {
         if let Ok(mut radio) = self.0.lock() {
             radio.asked.push(request.to_string());
+        }
+    }
+
+    /// The machine has slept. The network is joined again by the first
+    /// access point heard, which is not always the best one: once that is
+    /// done, all are listened for (`STRONGER`).
+    pub fn woke(&self) {
+        if let Ok(mut radio) = self.0.lock() {
+            radio.woke = Some(Instant::now());
         }
     }
 
@@ -364,6 +397,7 @@ impl Radio {
         network::set_up(&interface, true);
         if !self.running() {
             self.supplicant = supplicant(&interface);
+            self.told = false;
             return;
         }
         let Ok(mut control) = Socket::open(&interface) else {
@@ -373,9 +407,16 @@ impl Radio {
             self.act(&mut control, request);
         }
         self.take_in(&mut control);
+        self.stronger(&mut control);
 
         if self.state == State::Joined {
             dhcp.want(&interface, network::WIFI_METRIC);
+            // Another access point may lead to another network under the
+            // same name: the address, the way out and the name servers are
+            // asked for again, which changes nothing where it is the same.
+            if std::mem::take(&mut self.moved) {
+                dhcp.renew();
+            }
         } else {
             dhcp.drop(&interface);
         }
@@ -400,6 +441,18 @@ impl Radio {
         self.signal = 0;
         self.seen.clear();
         self.joining = None;
+    }
+
+    /// Keep to the best of a network's access points: said once to each
+    /// wpa_supplicant started, and looked for a while after waking.
+    fn stronger(&mut self, control: &mut dyn Control) {
+        if !self.told {
+            self.told = control.request(STRONGER).is_ok_and(|said| said.trim() == "OK");
+        }
+        if self.state == State::Joined && self.woke.is_some_and(|woke| woke.elapsed() >= SETTLED) {
+            self.woke = None;
+            let _ = control.request("SCAN");
+        }
     }
 
     fn act(&mut self, control: &mut dyn Control, request: &str) {
@@ -480,9 +533,15 @@ impl Radio {
 
         self.signal = 0;
         if self.state == State::Joined {
+            let point = status_value(&status, "bssid").unwrap_or_default();
+            self.moved |= !self.point.is_empty() && self.point != point;
+            self.point = point.to_string();
             let poll = control.request("SIGNAL_POLL").unwrap_or_default();
             let dbm = status_value(&poll, "RSSI").and_then(|v| v.parse().ok());
             self.signal = signal_of(dbm.unwrap_or(-100));
+        } else {
+            // Joined anew, an address is asked for in any case.
+            self.point.clear();
         }
 
         // Look at the air again now and then while nothing is joined;
@@ -550,21 +609,33 @@ fn supplicant(interface: &str) -> Option<Child> {
         "/run/saule/wifi.conf"
     };
     if !Path::new(kept).exists() {
+        use std::os::unix::fs::OpenOptionsExt;
         let start = format!("ctrl_interface={SOCKETS}\nupdate_config=1\n");
-        std::fs::write(kept, start).ok()?;
         // Passwords are in it.
-        let _ = std::fs::set_permissions(
-            kept,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-        );
+        let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(kept);
+        std::io::Write::write_all(&mut made.ok()?, start.as_bytes()).ok()?;
     }
-    Command::new(SUPPLICANT)
+    private(&mut Command::new(SUPPLICANT))
         .args(["-i", interface, "-D", "nl80211", "-c", kept])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .ok()
+}
+
+/// What `command` writes is root's alone to read. wpa_supplicant writes
+/// its file of networks anew, passwords and all, each time one is joined,
+/// and leaves who may read it to whoever started it: that was everybody.
+fn private(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: umask is async-signal-safe, and nothing is allocated.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +676,12 @@ mod tests {
         02:00:00:00:03:00\t2437\t-80\t[ESS]\tCaf\\xc3\\xa9 Wi-Fi\n\
         02:00:00:00:04:00\t2462\t-90\t[WPA2-PSK-CCMP][ESS]\t\n\
         02:00:00:00:05:00\t2462\t-60\t[WPA3-SAE-CCMP][ESS]\tNeighbour\n";
+
+    #[test]
+    fn what_wpa_supplicant_writes_is_root_s_alone_to_read() {
+        let out = private(Command::new("sh").args(["-c", "umask"])).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_start_matches('0').trim(), "77");
+    }
 
     #[test]
     fn networks_are_listed_once_each_strongest_first() {
@@ -730,6 +807,10 @@ mod tests {
             joining: None,
             scanned: Some(Instant::now()),
             asked: Vec::new(),
+            told: false,
+            woke: None,
+            point: String::new(),
+            moved: false,
         }
     }
 
@@ -786,6 +867,55 @@ mod tests {
         radio.take_in(&mut supplicant);
         assert_eq!(radio.state, State::Failed);
         assert_eq!(radio.name, "Home");
+    }
+
+    #[test]
+    fn a_stronger_access_point_is_looked_for_while_joined() {
+        let mut radio = radio();
+        let mut supplicant = Scripted::new(&[]);
+        radio.stronger(&mut supplicant);
+        radio.stronger(&mut supplicant);
+        // Once for each wpa_supplicant, in quotes: it refuses it without.
+        assert_eq!(supplicant.asked, ["SET bgscan \"simple:30:-70:3600\""]);
+    }
+
+    #[test]
+    fn after_waking_the_access_points_are_listened_for_once() {
+        let mut radio = radio();
+        radio.told = true;
+        radio.state = State::Joined;
+        let mut supplicant = Scripted::new(&[]);
+
+        // Just woken: the network is still being joined again.
+        radio.woke = Some(Instant::now());
+        radio.stronger(&mut supplicant);
+        assert!(supplicant.asked.is_empty());
+
+        radio.woke = Instant::now().checked_sub(SETTLED);
+        radio.stronger(&mut supplicant);
+        radio.stronger(&mut supplicant);
+        assert_eq!(supplicant.asked, ["SCAN"]);
+    }
+
+    #[test]
+    fn another_access_point_has_the_address_asked_for_again() {
+        let mut radio = radio();
+        let at = |point: &str| {
+            let status = format!("bssid={point}\nssid=Home\nwpa_state=COMPLETED\n");
+            Scripted::new(&[("STATUS", status.as_str())])
+        };
+        radio.take_in(&mut at("02:00:00:00:01:00"));
+        assert!(!radio.moved);
+        radio.take_in(&mut at("02:00:00:00:01:00"));
+        assert!(!radio.moved);
+        radio.take_in(&mut at("02:00:00:00:02:00"));
+        assert!(radio.moved);
+
+        // Left and joined again: `udhcpc` has only just been started.
+        radio.moved = false;
+        radio.take_in(&mut Scripted::new(&[("STATUS", "wpa_state=SCANNING\n")]));
+        radio.take_in(&mut at("02:00:00:00:03:00"));
+        assert!(!radio.moved);
     }
 
     #[test]

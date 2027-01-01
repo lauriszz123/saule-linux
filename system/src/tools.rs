@@ -24,19 +24,21 @@
 //!   state   idle | installing | done | failed
 //!   done    COUNT  TOTAL          (installing: how far)
 //!   package NAME                  (installing: which)
+//!   for     web                   (Web's engine alone: `engine.rs`)
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::files;
 
 const LIST: &str = "/usr/share/saule/packages.list";
 const INSTALLED: &str = "/data/system/var/lib/pkg/installed";
-const PKG: &str = "/bin/pkg";
+pub const PKG: &str = "/bin/pkg";
 /// Where the installer leaves the packages a stick carries.
 const INCOMING: &str = "/data/system/var/cache/pkg/incoming";
 
@@ -141,13 +143,13 @@ fn retire() {
     }
 }
 
-/// Once the tools are in: the certificates they trust, the language their
+/// Once the tools are in: their fonts and films, the language their
 /// messages are in, made when it is not (`localedef`, which init would do
 /// at the next start), and the index of their manuals.
 fn settled() {
     setuid_programs();
-    certificates();
     font_rules();
+    films();
     let localedef = Path::new("/usr/bin/localedef");
     if localedef.exists()
         && !Path::new("/usr/lib/locale/locale-archive").exists()
@@ -159,6 +161,7 @@ fn settled() {
             .stderr(Stdio::null())
             .status();
     }
+    crate::region::settle();
     index_manuals();
 }
 
@@ -207,98 +210,37 @@ fn font_rules() {
     let _ = fs::write(at, wanted);
 }
 
-/// Where the certificates every HTTPS connection is checked against are
-/// gathered (curl, git, Python, …), and where they come from.
-const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
-const AUTHORITIES: &str = "/usr/share/ca-certificates";
+/// How mpv draws: the image's `config/mpv.conf`, after what its package
+/// says. By itself mpv goes from one way to the next until one works, and
+/// where no graphics chip is there for Linux apps it stopped on an
+/// assertion on its way to X11 (0.41): no window at all. Made to draw with
+/// OpenGL on the processor instead, a film took ten times the work that
+/// plain pictures (`wlshm`) take.
+const FILMS: &str = "/usr/share/saule/mpv.conf";
+const FILMS_AT: &str = "/data/system/etc/mpv/mpv.conf";
+/// What the system's lines in it begin with.
+const OURS: &str = "# Saule Linux:";
 
-/// The certificates the tools trust, gathered where they look for them:
-/// what ca-certificates' own script does when Ubuntu installs it, which
-/// pkg does not run. Every authority the package has is named in
-/// /etc/ca-certificates.conf, and `update-ca-certificates` gathers them;
-/// without it, they are put together in the bundle directly.
-fn certificates() {
-    if Path::new(BUNDLE).exists() || !Path::new(AUTHORITIES).is_dir() {
+fn films() {
+    let (Ok(wanted), Ok(now)) = (fs::read_to_string(FILMS), fs::read_to_string(FILMS_AT)) else {
         return;
-    }
-    let mut names = Vec::new();
-    collect_certificates(Path::new(AUTHORITIES), Path::new(""), &mut names);
-    names.sort();
-    if names.is_empty() {
-        return;
-    }
-    let conf = Path::new("/data/system/etc/ca-certificates.conf");
-    let _ = fs::write(
-        conf,
-        names.iter().map(|n| format!("{n}\n")).collect::<String>(),
-    );
-    if fs::symlink_metadata("/etc/ca-certificates.conf").is_err() {
-        let _ = std::os::unix::fs::symlink(conf, "/etc/ca-certificates.conf");
-    }
-    let _ = fs::create_dir_all("/data/system/etc/ssl/certs");
-    // Mounted, as init puts folders in /etc, so that a sandbox taking
-    // /etc/ssl into itself takes the certificates and not a link to the
-    // data disk, which it does not have.
-    if fs::symlink_metadata("/etc/ssl").is_err() && !bind_folder("/data/system/etc/ssl", "/etc/ssl")
-    {
-        let _ = std::os::unix::fs::symlink("/data/system/etc/ssl", "/etc/ssl");
-    }
-    let _ = Command::new("/usr/sbin/update-ca-certificates")
-        .arg("--fresh")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !Path::new(BUNDLE).exists() {
-        let bundle: String = names
-            .iter()
-            .filter_map(|name| fs::read_to_string(Path::new(AUTHORITIES).join(name)).ok())
-            .map(|pem| if pem.ends_with('\n') { pem } else { pem + "\n" })
-            .collect();
-        let _ = fs::write(BUNDLE, bundle);
+    };
+    if let Some(text) = with_films(&now, &wanted) {
+        let _ = fs::write(FILMS_AT, text);
     }
 }
 
-/// The folder `from` mounted at `at`, made for it: false where it could
-/// not be, and nothing is left there.
-fn bind_folder(from: &str, at: &str) -> bool {
-    if fs::create_dir(at).is_err() {
-        return false;
+/// mpv's settings `now` with `wanted` at their end, in place of what an
+/// older version of the system put there; None where nothing is to change:
+/// they are there, or somebody chose a way to draw.
+fn with_films(now: &str, wanted: &str) -> Option<String> {
+    let theirs = &now[..now.find(OURS).unwrap_or(now.len())];
+    if theirs.lines().any(|line| line.trim_start().starts_with("vo=")) {
+        return None;
     }
-    let (Ok(source), Ok(target)) = (std::ffi::CString::new(from), std::ffi::CString::new(at))
-    else {
-        let _ = fs::remove_dir(at);
-        return false;
-    };
-    // SAFETY: NUL-terminated paths that outlive the call.
-    let bound = unsafe {
-        libc::mount(
-            source.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND | libc::MS_REC,
-            std::ptr::null(),
-        ) == 0
-    };
-    if !bound {
-        let _ = fs::remove_dir(at);
-    }
-    bound
-}
-
-/// The `.crt` files under `folder`, named from `AUTHORITIES` down.
-fn collect_certificates(folder: &Path, named: &Path, into: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = named.join(entry.file_name());
-        let path = entry.path();
-        if path.is_dir() {
-            collect_certificates(&path, &name, into);
-        } else if path.extension().is_some_and(|e| e == "crt") {
-            into.push(name.to_string_lossy().into_owned());
-        }
-    }
+    let gap = if theirs.is_empty() || theirs.ends_with('\n') { "" } else { "\n" };
+    let text = format!("{theirs}{gap}{wanted}");
+    (text != now).then_some(text)
 }
 
 /// The index `apropos` and `man -k` search, made once when there is none
@@ -404,7 +346,7 @@ pub fn background(program: &str) -> Command {
 }
 
 /// Run pkg, telling in `tools` how far it is.
-fn run(mut pkg: Command) -> bool {
+pub fn run(mut pkg: Command) -> bool {
     let Ok(mut child) = pkg.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
         return false;
     };
@@ -427,22 +369,48 @@ fn progress(line: &str) -> Option<(usize, usize, String)> {
     Some((count.parse().ok()?, total.parse().ok()?, name))
 }
 
-fn say(state: &str, count: usize, total: usize, name: &str) {
-    files::say(
-        "tools",
-        &[
-            format!("state\t{state}"),
-            format!("done\t{count}\t{total}"),
-            format!("package\t{name}"),
-        ],
-    );
+pub fn say(state: &str, count: usize, total: usize, name: &str) {
+    files::say("tools", &said(state, count, total, name, FOR_WEB.load(Ordering::Relaxed)));
+}
+
+/// What is installing is Web's engine alone (`engine.rs`), and not the
+/// tools: the window manager says nothing of it, Web does in its window.
+pub static FOR_WEB: AtomicBool = AtomicBool::new(false);
+
+fn said(state: &str, count: usize, total: usize, name: &str, web: bool) -> Vec<String> {
+    let mut lines = vec![format!("state\t{state}"), format!("done\t{count}\t{total}"), format!("package\t{name}")];
+    if web {
+        lines.push("for\tweb".to_string());
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn web_s_engine_alone_is_told_from_the_tools() {
+        assert_eq!(said("installing", 3, 40, "zsh", false), ["state\tinstalling", "done\t3\t40", "package\tzsh"]);
+        assert_eq!(said("installing", 3, 40, "libgl1", true).last().unwrap(), "for\tweb");
+    }
+
     const ENGINE: &str = "saule-webkit\t2.54.4-saule202612112314\tlibc6,libgles2\t\tpool/saule/saule-webkit.deb\t1a7d\t40364432\t139128\tweb\t0\tWPE WebKit\n";
+
+    #[test]
+    fn mpv_draws_as_the_system_does_unless_somebody_chose() {
+        let wanted = include_str!("../../config/mpv.conf");
+        assert!(wanted.starts_with(OURS));
+        assert!(wanted.contains("\nvo=gpu-next,wlshm\n") && wanted.contains("\ngpu-context=waylandvk,wayland\n"));
+        // As the package leaves them.
+        let made = with_films("hwdec=vaapi\n", wanted).unwrap();
+        assert_eq!(made, format!("hwdec=vaapi\n{wanted}"));
+        assert_eq!(with_films(&made, wanted), None, "once");
+        // As the stick's tools had them, for the processor on every machine.
+        let old = "hwdec=vaapi\n# Saule Linux: through the Wayland bridge, which takes shared memory\nvo=wlshm\n";
+        assert_eq!(with_films(old, wanted).unwrap(), made);
+        assert_eq!(with_films("vo=gpu\n", wanted), None);
+    }
 
     #[test]
     fn an_engine_installed_at_the_same_version_is_not_installed_again() {
@@ -479,5 +447,17 @@ mod tests {
             Some((3, 40, "git".into()))
         );
         assert_eq!(progress("To install: 40 packages"), None);
+    }
+
+    /// What scripts and apps that are a single file count on, and no
+    /// package brings: a `sh` that runs the programs installed, and the
+    /// ways to open a link.
+    #[test]
+    fn what_no_package_brings_comes_with_the_system() {
+        let list = include_str!("../../config/packages.list");
+        let named: Vec<&str> = list.lines().filter(|line| !line.starts_with('#')).flat_map(str::split_whitespace).collect();
+        for wanted in ["dash", "xdg-utils", "desktop-file-utils"] {
+            assert!(named.contains(&wanted), "{wanted}");
+        }
     }
 }

@@ -22,6 +22,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -41,7 +42,28 @@ pub struct Dhcp {
     running: HashMap<String, Child>,
 }
 
+/// The machine has woken since the interfaces were last looked at.
+static WOKE: AtomicBool = AtomicBool::new(false);
+
+/// Told as the machine has slept: the clocks `udhcpc` waits by stood
+/// still, and an address may have been given to another meanwhile.
+pub fn woke() {
+    WOKE.store(true, Ordering::Relaxed);
+}
+
 impl Dhcp {
+    /// Have every address asked for again now: what `udhcpc` does when it
+    /// is sent this signal.
+    pub fn renew(&mut self) {
+        for child in self.running.values_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                // SAFETY: a plain system call, to a child of this program
+                // that has not ended.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGUSR1) };
+            }
+        }
+    }
+
     /// Have an address asked for on `interface`, and kept renewed.
     pub fn want(&mut self, interface: &str, metric: u32) {
         if let Some(child) = self.running.get_mut(interface) {
@@ -190,6 +212,10 @@ pub fn start(wifi: Wifi) {
     std::thread::spawn(move || {
         let mut dhcp = Dhcp::default();
         loop {
+            if WOKE.swap(false, Ordering::Relaxed) {
+                dhcp.renew();
+                wifi.woke();
+            }
             let mut lines = Vec::new();
             for interface in wired() {
                 set_up(&interface.name, true);
@@ -206,7 +232,7 @@ pub fn start(wifi: Wifi) {
             }
             lines.extend(wifi.look(&mut dhcp));
             files::say("network", &lines);
-            std::thread::sleep(Duration::from_secs(2));
+            crate::pace::rest(Duration::from_secs(2));
         }
     });
 }
@@ -218,6 +244,18 @@ fn wired_line(name: &str, cable: bool, address: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_sleep_each_address_is_asked_for_again() {
+        // In udhcpc's place, one that ends as it is sent the signal.
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut dhcp = Dhcp::default();
+        dhcp.running.insert("eth0".into(), child);
+        dhcp.renew();
+        let status = dhcp.running.get_mut("eth0").unwrap().wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGUSR1));
+    }
 
     #[test]
     fn an_interface_s_name_starts_the_request() {
