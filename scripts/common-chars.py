@@ -21,8 +21,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 # file's, read when that list is shown.
 NAMED_SCRIPTS = [(0x0370, 0x03FF), (0x0400, 0x052F), (0x0590, 0x06FF), (0x0E00, 0x0E7F),
                  (0x3040, 0x30FF), (0x4E00, 0x9FFF), (0xAC00, 0xD7AF)]
-# Drawn as shapes or as nothing: the globe key (🌐), variation selectors.
-NOT_FONTS = [(0x1F310, 0x1F310), (0xFE00, 0xFE0F)]
+# Drawn as shapes or as nothing: the globe key (🌐), the clipboard key (📋),
+# variation selectors.
+NOT_FONTS = [(0x1F310, 0x1F310), (0x1F4CB, 0x1F4CB), (0xFE00, 0xFE0F)]
 
 
 def ranges():

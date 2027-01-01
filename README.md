@@ -46,6 +46,7 @@ in [Building and running](docs/building.md).
 | How the machine starts: kernel, init, the session | [docs/booting.md](docs/booting.md) |
 | Installing from a USB stick, and the disk's layout | [docs/installing.md](docs/installing.md) |
 | Graphics drivers: Intel, AMD and NVIDIA | [docs/graphics.md](docs/graphics.md) |
+| Several displays | [docs/displays.md](docs/displays.md) |
 | Updates: from a file and over the internet | [docs/updating.md](docs/updating.md) |
 | Publishing an update | [docs/releasing.md](docs/releasing.md) |
 | Logging in and accounts | [docs/logging-in.md](docs/logging-in.md) |

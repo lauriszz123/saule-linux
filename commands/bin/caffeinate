@@ -1,34 +1,65 @@
 #!/bin/sh
-# caffeinate [-t SECONDS] [COMMAND …]: the screen kept from dimming and
-# locking while COMMAND runs, for SECONDS, or until stopped (Ctrl+C), as
-# on a Mac. -d -i -m -s -u are taken and mean the same here.
+# caffeinate [-dimsu] [-t SECONDS] [-w PID] [COMMAND …]: the computer kept
+# from sleeping by itself while COMMAND runs, for SECONDS, until the
+# process PID ends, or until stopped (Ctrl+C), as on a Mac.
+#   -i -m -s  the computer stays awake, its screen may go off (also with
+#             none of these given)
+#   -d        the screen stays on too
+#   -u        as if somebody were there: the screen on, for 5 seconds
+#             where no time is given
 seconds=""
+process=""
+what=system
+there=""
+usage() {
+    echo "usage: caffeinate [-dimsu] [-t SECONDS] [-w PID] [COMMAND …]" >&2
+    exit 2
+}
 while getopts t:dimsuw: opt; do
     case $opt in
         t) seconds=$OPTARG ;;
-        d | i | m | s | u | w) ;;
-        *) echo "usage: caffeinate [-t SECONDS] [COMMAND …]" >&2; exit 2 ;;
+        w) process=$OPTARG ;;
+        d) what=display ;;
+        u) what=display there=1 ;;
+        i | m | s) ;;
+        *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
+case $seconds$process in
+    *[!0-9]*) usage ;;
+esac
+if [ -n "$there" ] && [ -z "$seconds$process" ] && [ $# -eq 0 ]; then
+    seconds=5
+fi
 
-# A minute at a time, asked again every thirty seconds: stopping, however
-# it happens, lets the screen sleep a minute later at most.
+# A minute at a time, asked again every thirty seconds: however it ends,
+# the computer may sleep a minute later at most.
+name="caffeinate $$"
 keep() {
-    while :; do
-        wmctl awake 60 || exit 1
-        sleep 30
+    while sleep 30; do
+        wmctl awake 60 "$what" "$name" || exit 1
     done
 }
+wmctl awake 60 "$what" "$name" || exit 1
 keep &
 keeper=$!
-trap 'kill $keeper 2>/dev/null; wmctl awake 0' EXIT INT TERM
+trap 'kill $keeper 2>/dev/null; wmctl awake 0 "$what" "$name"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 if [ $# -gt 0 ]; then
     "$@"
     exit $?
+elif [ -n "$process" ]; then
+    while kill -0 "$process" 2>/dev/null || [ -d "/proc/$process" ]; do
+        [ -z "$seconds" ] || [ "$seconds" -gt 0 ] || break
+        sleep 1
+        [ -z "$seconds" ] || seconds=$((seconds - 1))
+    done
 elif [ -n "$seconds" ]; then
-    sleep "$seconds"
+    sleep "$seconds" &
+    wait $!
 else
     wait "$keeper"
 fi

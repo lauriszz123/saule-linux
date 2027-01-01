@@ -192,6 +192,10 @@ endif
 # is formatted by BusyBox's mke2fs (TOOLS=1) as ext2, with no journal and
 # nothing to mend it after a power cut; with neither, not at all.
 FS_TOOLS ?= $(foreach tool,mke2fs e2fsck,$(shell command -v $(tool)))
+# What only the installer has: the tools that make room beside another system
+# (install/src/shrink), Linux's from this machine and Windows' fetched.
+RESIZE_TOOLS ?= $(foreach tool,resize2fs dumpe2fs debugfs,$(shell PATH="$$PATH:/usr/sbin:/sbin" command -v $(tool)))
+NTFS ?= $(BUILD)/tools/ntfs
 
 # Native Saule packages the session may bundle (Shine, …): the image needs
 # the shared libraries they load. And the fonts Shine looks for.
@@ -548,7 +552,7 @@ wayland:
 # Unpacked again only when the packages changed.
 tools: packages
 	@stamp=$(TOOLS_TREE)/var/lib/pkg/installed; \
-	if [ ! -f $$stamp ] || [ $(PACKAGES)/index -nt $$stamp ] || [ scripts/mktools.sh -nt $$stamp ] || [ config/fonts.conf -nt $$stamp ]; then \
+	if [ ! -f $$stamp ] || [ $(PACKAGES)/index -nt $$stamp ] || [ scripts/mktools.sh -nt $$stamp ] || [ config/fonts.conf -nt $$stamp ] || [ config/mpv.conf -nt $$stamp ]; then \
 		scripts/mktools.sh $(PKG) $(PACKAGES) $(TOOLS_TREE) && touch $$stamp; \
 	else echo "tools: $(TOOLS_TREE) is up to date"; fi
 
@@ -565,6 +569,11 @@ usb-image: kernel graphics installer $(GEN_CPIO)
 	scripts/mkskel.sh $(DOTFILES) $(USB)/root/disk/$(SYSTEM_VERSION)/share/skel $(BUILD)/nerd-font
 	cp -a $(GRAPHICS)/base/. $(USB)/root/disk/$(SYSTEM_VERSION)/
 	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/graphics
+	# GRUB, for a computer installed with one from before (install/src/menu.rs).
+	scripts/mkgrub.sh $(USB)/root/grub $(USB)/efi.img
+	mkdir -p $(USB)/root/disk/$(SYSTEM_VERSION)/share/grub
+	mv $(USB)/root/grub/BOOTX64.EFI $(USB)/root/grub/BOOTIA32.EFI $(USB)/root/disk/$(SYSTEM_VERSION)/share/grub/
+	cp $(USB)/root/grub/boot.img $(USB)/root/grub/core.img $(USB)/root/disk/$(SYSTEM_VERSION)/share/grub/
 	for name in amd nvidia-580 nvidia-620; do \
 		cp -a $(GRAPHICS)/$$name $(USB)/root/disk/$(SYSTEM_VERSION)/graphics/$$name || exit 1; \
 	done
@@ -574,9 +583,13 @@ usb-image: kernel graphics installer $(GEN_CPIO)
 		test -f $(WEBKIT)/index || { echo "usb-image: no web engine package in $(WEBKIT) (scripts/build-wpe.sh)"; exit 1; }; \
 		mkdir -p $(USB)/root/packages && cp $(WEBKIT)/index $(WEBKIT)/*.deb $(USB)/root/packages/; fi
 	cp $(BZIMAGE) $(USB)/root/vmlinuz
-	scripts/mkgrub.sh $(USB)/root/grub $(USB)/efi.img
+	scripts/fetch-ntfs.sh $(NTFS)
+	@test $(words $(RESIZE_TOOLS)) = 3 || { echo "usb-image: resize2fs, dumpe2fs and debugfs (e2fsprogs) are needed"; exit 1; }
 	STAGE=$(USB)/stage GEN_INIT_CPIO=$(GEN_CPIO) scripts/mkoverlay.sh $(USB)/root/installer.cpio.gz \
-		--program $(INSTALLER)=/bin/installer --program $(INSTALL_TOOL)=/sbin/saule-install
+		--program $(INSTALLER)=/bin/installer --program $(INSTALL_TOOL)=/sbin/saule-install \
+		$(foreach tool,$(RESIZE_TOOLS),--program $(tool)=/sbin/$(notdir $(tool))) \
+		--own $(NTFS)/usr/lib/x86_64-linux-gnu \
+		--program $(NTFS)/usr/sbin/ntfsresize=/sbin/ntfsresize --program $(NTFS)/usr/bin/ntfscat=/sbin/ntfscat
 	for pack in $(PACKS); do \
 		STAGE=$(USB)/stage GEN_INIT_CPIO=$(GEN_CPIO) scripts/mkoverlay.sh \
 			$(USB)/root/drivers/$$pack.cpio.gz --drivers $(BUILD)/drivers/$$pack || exit 1; \

@@ -1,9 +1,10 @@
 #!/bin/sh
 # open [-a APP] [-e] [-R] [PATH …]: each opened in its app, as on a Mac:
 # a folder in Files, a picture, PDF or Markdown file in Preview, a link
-# in Web, an app's own link (claude://…) in that app, anything else in
-# Editor. -a opens them in APP (or APP alone), -e in Editor, -R shows the
-# file in Files.
+# in Web, an app's own link (claude://…) in that app, a file that a Linux
+# app is there for in that one, an app's package (a .deb, an AppImage) in
+# the App Store to be installed, anything else in Editor. -a opens them in
+# APP (or APP alone), -e in Editor, -R shows the file in Files.
 app="" reveal=0
 while getopts a:eRt opt; do
     case $opt in
@@ -46,9 +47,20 @@ for item in "$@"; do
         if [ -d "$path" ]; then
             with=files
         else
-            case $(echo "${path##*.}" | tr 'A-Z' 'a-z') in
+            end=$(echo "${path##*.}" | tr 'A-Z' 'a-z')
+            case $end in
                 png | jpg | jpeg | pdf | md | markdown) with=preview ;;
-                *) with=editor ;;
+                deb | appimage) with=app-store ;;
+                # The first app the Wayland bridge names for it, but for text.
+                *) with=$(awk -F '\t' -v "end=$end" '$1 == end { if ($4 == "") print $2; exit }' "${SAULE_OPENERS:-/tmp/saule-linux-files}" 2> /dev/null)
+                   if [ -z "$with" ]; then
+                       case $end in
+                           exe | msi)
+                               echo "open: $item is a Windows program; it needs Wine (pkg install wine)" >&2
+                               status=1; continue ;;
+                       esac
+                       with=editor
+                   fi ;;
             esac
         fi
     fi

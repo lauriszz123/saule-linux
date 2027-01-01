@@ -11,8 +11,10 @@ man-db manpages info
 # Editors
 neovim nano
 
-# What scripts expect a system to have
-coreutils findutils grep sed mawk tar gzip bzip2 xz-utils diffutils less
+# What scripts expect a system to have. dash is `sh`: BusyBox's runs its own
+# `readlink`, `sha256sum` and the like whatever is installed, and scripts
+# written for Ubuntu's stop (Steam's installer did)
+dash coreutils findutils grep sed mawk tar gzip bzip2 xz-utils diffutils less
 ncurses-bin ncurses-term procps psmisc util-linux
 # and the languages a person's settings may ask for (en_US.UTF-8 is made
 # from it at the first start: init's software.rs)
@@ -43,6 +45,10 @@ fonts-dejavu-core
 # text in them falls back to Noto Sans CJK (and its Serif), chosen by the
 # page's language by the package's own fontconfig rules
 fonts-noto-cjk
+# Hindi, Thai, Bengali, Tamil and the other writings none of those have,
+# and emoji in colour, for apps and web pages alike, as Ubuntu's own
+# desktop comes with (24 MB to download): they were empty boxes
+fonts-noto-core fonts-noto-color-emoji
 
 # What the Web app's engine needs (saule-webkit, WPE WebKit built by
 # scripts/build-wpe.sh and put with these by `make packages`): the Ubuntu
@@ -64,17 +70,33 @@ shared-mime-info xdg-dbus-proxy zlib1g
 
 # Sound, pictures and video, and a voice for `say`
 alsa-utils mpv ffmpeg imagemagick espeak-ng
+# The drivers by which a graphics chip encodes a recording of the screen
+# (saule-wm's ChipEncoder), and plays video in apps: Intel's from Broadwell
+# on, Intel's before that, and AMD's, which is a link into the Mesa that
+# Xwayland brings (4 MB to download, all but the first being here already).
+# NVIDIA's own driver has no part here for it
+intel-media-va-driver i965-va-driver mesa-va-drivers
 # Sound to a Bluetooth speaker or headphones: BlueALSA, and its plugin for
 # the sound library (saule-system's bluetooth.rs)
 bluez-alsa-utils libasound2-plugin-bluez
-# Sound for Flathub apps, whose sandbox reaches it only through a
-# PulseAudio server: started by the Linux app bridge as one opens, gone a
-# minute after the last (wayland/src/pulse.rs)
+# Sound for apps that play through PulseAudio alone (Flathub's, Mozilla's
+# Firefox, Audacity): started by the Linux app bridge as the first one
+# connects, gone a minute after the last (wayland/src/pulse.rs)
 pulseaudio
 # Windows for apps that draw only for X11 (Dolphin's Flatpak, Wine, older
 # games): an X server shown through the Linux app bridge, started with the
 # first app opened (wayland/src/x11.rs)
 xwayland
+# What Linux apps move files to the Trash and open links with (`gio`), and
+# their settings' tool (`gsettings`): Electron's apps (Claude, Slack) need
+# it or KDE's, which is over a hundred packages and would come instead,
+# being named first
+libglib2.0-bin
+# and what the others do both with, and say with which links are theirs
+# (`xdg-open`, `xdg-mime`, `update-desktop-database`): an app that is a
+# single file (an AppImage) brings none of them (saule-linux#157's
+# launcher could not have its own links)
+xdg-utils desktop-file-utils
 # Apps downloaded as AppImages, unpacked to run without FUSE (saule-system's
 # apps.rs)
 squashfs-tools

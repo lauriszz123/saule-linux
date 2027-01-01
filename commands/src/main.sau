@@ -7,7 +7,9 @@
 --   wmctl copy                      what comes in, put on the clipboard
 --   wmctl shot MODE NAME DELAY      a screenshot (WmSettings.screenshot)
 --   wmctl play PATH                 a sound file played
---   wmctl awake SECONDS             no dimming or locking for that long
+--   wmctl awake SECONDS [display|system] [WHO]
+--                                   kept awake for that long, the screen
+--                                   on too or not; 0 lets go
 --   wmctl rotate TURNS              the screen turned 0-3 quarter turns clockwise
 --   wmctl launch APP [ARGUMENT]     an app opened
 --   wmctl drive REQUEST             a drive request ("eject sdb1")
@@ -38,6 +40,38 @@ class Answer implements WmAppEvents
 
   -- Nor drops (`WmSettings.takeDrops`).
   fn dropped(paths: table<string>, x: float, y: float)
+  end
+
+  -- Nor what is dragged: it has no window.
+  fn dragEntered(window: integer, paths: table<string>, x: float, y: float, wish: string)
+  end
+
+  fn dragMoved(x: float, y: float, wish: string)
+  end
+
+  fn dragLeft()
+  end
+
+  fn dragEnded(how: string)
+  end
+
+  -- Nor a menu of its own, nor Quick Look: nothing of it is shown.
+  fn contextChosen(id: string)
+  end
+
+  fn lookSaid(what: string)
+  end
+
+  -- Nor files open that could be moved.
+  fn fileMoved(was: string, now: string)
+  end
+
+  -- Nor a window of its own to fill the screen with.
+  fn fullScreen(window: integer, on: boolean)
+  end
+
+  -- Nor that the session ends: it has nothing to keep.
+  fn ending()
   end
 
   -- Nor media keys: it plays nothing (`WmSettings.setPlaying`).
@@ -121,7 +155,8 @@ class Main
           Main.fail("this screen cannot be turned.")
         end
       elseif command == "awake" then
-        to.stayAwake(Main.number(args[2], 60))
+        -- awake SECONDS [display|system] [WHO], 0 letting go.
+        to.keepAwake(args[4] ?? "wmctl", args[3] ?? "display", Main.number(args[2], 60))
       elseif command == "launch" then
         local arguments: table<string> = {}
         if args[3] != nil then

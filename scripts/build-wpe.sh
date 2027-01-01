@@ -164,7 +164,7 @@ engine() {
             -I/out/usr/include/wpe-webkit-2.0 -I/out/usr/include/wpe-webkit-2.0/wpe-platform \
             -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include \
             -I/usr/include/libsoup-3.0 -I/usr/include/libdrm -I/usr/include/gstreamer-1.0 \
-            /web/engine.c /web/extensions.c /web/video.c /web/memory.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
+            /web/engine.c /web/drag.c /web/extensions.c /web/video.c /web/memory.c -o /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so \
             -L/out/usr/lib/x86_64-linux-gnu -lWPEWebKit-2.0 -lsoup-3.0 -lgio-2.0 -lgobject-2.0 -lglib-2.0 -lgbm -lepoxy -lgstreamer-1.0 \
             -Wl,-z,defs -Wl,--as-needed
     strip --strip-unneeded "$out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so"
@@ -223,7 +223,7 @@ test_engine() {
                 "/web/tests/${name}_test.c" -o "/tmp/${name}_test" \
                 /out/usr/lib/x86_64-linux-gnu/saule-web/libsaule-web-engine.so -lglib-2.0
             "/tmp/${name}_test"
-        done' sh ${TESTS:-files downloads blockers scriptlets cursor links}
+        done' sh ${TESTS:-files drag downloads blockers scriptlets cursor links}
 }
 
 # The install and the engine as saule-webkit, a .deb in build/webkit with

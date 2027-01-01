@@ -82,15 +82,11 @@ if command -v localedef >/dev/null 2>&1 && [ -d "$tree/usr/share/i18n/locales" ]
     I18NPATH="$tree/usr/share/i18n" localedef --prefix="$tree" -i en_US -f UTF-8 en_US.UTF-8
 fi
 
-# mpv's picture: drawn by the processor in a plain Wayland window
-# (wlshm), which mpv does not try of itself. The Wayland bridge takes
-# windows' pixels in shared memory only, so mpv's OpenGL output finds no
-# way in, and in failing over to X11 mpv stopped on an assertion: no
-# window at all.
+# How mpv draws (config/mpv.conf; system/src/tools.rs says why).
 conf="$tree/etc/mpv/mpv.conf"
 if [ -f "$conf" ]; then
-    sed -i '/^# Saule Linux:/d; /^vo=/d' "$conf"
-    printf '%s\n' "# Saule Linux: through the Wayland bridge, which takes shared memory" "vo=wlshm" >>"$conf"
+    sed -i '/^# Saule Linux:/,$d' "$conf"
+    cat "$(dirname "$0")/../config/mpv.conf" >>"$conf"
 fi
 
 # Which fonts Linux apps' generic families are (config/fonts.conf).

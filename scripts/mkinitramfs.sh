@@ -254,6 +254,8 @@ if [ -n "${SYSTEM:-}" ]; then
     # Which fonts Linux apps' generic families are: saule-system puts it
     # among fontconfig's rules (system/src/tools.rs).
     install -D -m 0644 "$(dirname "$0")/../config/fonts.conf" "$STAGE/usr/share/saule/fonts.conf"
+    # How mpv draws, put into its settings by saule-system likewise.
+    install -D -m 0644 "$(dirname "$0")/../config/mpv.conf" "$STAGE/usr/share/saule/mpv.conf"
     # Web as the system's browser, for Linux apps: a link an app opens
     # (Epic Games' sign-in page) goes through the desktop portal, which
     # opens it in the default browser, and with none showed a chooser
@@ -340,7 +342,8 @@ if [ -n "${ALSA:-}" ] && [ -d "$ALSA" ]; then
     rm -rf "$STAGE/usr/share/alsa/topology" "$STAGE/usr/share/alsa/ucm" "$STAGE/usr/share/alsa/ucm2"
 fi
 
-# Every zone's file and the list of them (zone1970.tab); not the copies
+# Every zone's file, the list of them (zone1970.tab) and the countries'
+# names (iso3166.tab, which the installer asks by); not the copies
 # under other names for old programs, nor the tables nothing here reads.
 if [ -n "${ZONEINFO:-}" ] && [ -d "$ZONEINFO" ]; then
     zones=$STAGE/usr/share/zoneinfo
@@ -348,7 +351,7 @@ if [ -n "${ZONEINFO:-}" ] && [ -d "$ZONEINFO" ]; then
     cp -a "$ZONEINFO/." "$zones/"
     rm -rf "$zones/posix" "$zones/right" "$zones/localtime" "$zones/posixrules" \
         "$zones/Factory" "$zones/leap-seconds.list" "$zones/leapseconds" \
-        "$zones/tzdata.zi" "$zones/iso3166.tab" "$zones/zone.tab" "$zones/zonenow.tab"
+        "$zones/tzdata.zi" "$zones/zone.tab" "$zones/zonenow.tab"
 fi
 
 # Bluetooth: BlueZ's daemon and its command-line client, the bus they
@@ -427,6 +430,16 @@ if [ -n "$TOOLS_BUSYBOX" ]; then
     done
     # Where scripts look for their shell: `#!/bin/sh`.
     [ -e "$STAGE/bin/sh" ] || ln -s ../usr/bin/sh "$STAGE/bin/sh"
+fi
+
+# The locale programs are started in (C.UTF-8): in "Try It First" nothing
+# else brings one, and GTK, foot and Java then take every accented letter
+# for a mistake. An installed system has libc-bin's, and lets go of this.
+if [ -d /usr/lib/locale/C.utf8 ]; then
+    mkdir -p "$STAGE/usr/lib/locale"
+    cp -r /usr/lib/locale/C.utf8 "$STAGE/usr/lib/locale/"
+else
+    echo "mkinitramfs: no C.utf8 locale here: programs tried from the stick have none" >&2
 fi
 
 # Every program in the tree must find its libraries there: one that

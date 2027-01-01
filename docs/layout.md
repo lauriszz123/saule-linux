@@ -68,7 +68,11 @@ system/                  saule-system (Rust): what the session asks the
                          what is running and how busy the machine is,
                          for Task Manager
   src/requests.rs        requests, as files dropped in a folder
-  src/power.rs           sleep, and the lid
+  src/power.rs           the battery's status, the lid, the speed
+  src/sleep.rs           sleep: every way in, and what follows it
+  src/sleeplog.rs        each sleep, kept for the report
+  src/awake.rs           what it is not put to sleep for
+  src/pace.rs            slower while the screen is off
   src/sound.rs           the volume, through the card's control device
   src/backlight.rs       the screen's brightness
   src/disks.rs           drives plugged in: mounted, and let go of
