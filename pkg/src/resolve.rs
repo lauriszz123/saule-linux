@@ -43,7 +43,10 @@ pub const NEVER: [&str; 7] = [
 ///   and ends the program where it is not there.
 /// - The table of accents typed with a dead key (an umlaut on its own),
 ///   which every toolkit reads through libxkbcommon from X11's folder.
-pub const COMPANIONS: [(&str, &str); 8] = [
+/// - What draws SVG for Qt: the icons of its apps' buttons are SVG, and
+///   were not there at all. Falkon has none of its own and does not say
+///   whose it wants: KDE's.
+pub const COMPANIONS: [(&str, &str); 11] = [
     ("libxkbcommon0", "libx11-data"),
     ("libnss3", "libsecret-1-0"),
     ("libepoxy0", "libegl1"),
@@ -51,6 +54,9 @@ pub const COMPANIONS: [(&str, &str); 8] = [
     ("libqt5gui5t64", "qtwayland5"),
     ("libqt5gui5-gles", "qtwayland5"),
     ("libqt6gui6", "qt6-wayland"),
+    ("libqt5gui5t64", "libqt5svg5"),
+    ("libqt6gui6", "qt6-svg-plugins"),
+    ("falkon", "breeze-icon-theme"),
     ("shared-mime-info", "desktop-file-utils"),
 ];
 
@@ -274,7 +280,7 @@ mod tests {
 
     #[test]
     fn what_ubuntu_leaves_unsaid_comes_along() {
-        for (with, companion) in [("libnss3", "libsecret-1-0"), ("libepoxy0", "libegl1"), ("libxkbcommon0", "libx11-data")] {
+        for (with, companion) in [("libnss3", "libsecret-1-0"), ("libepoxy0", "libegl1"), ("libxkbcommon0", "libx11-data"), ("libqt6gui6", "qt6-svg-plugins"), ("libqt5gui5t64", "libqt5svg5")] {
             let index = Index::from([p(with, "", &[]), p(companion, "", &[])]);
             assert_eq!(plan(&index, &HashSet::new(), &[with.to_string()]).order.len(), 2, "{with}");
         }

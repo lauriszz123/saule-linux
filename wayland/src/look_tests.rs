@@ -230,3 +230,12 @@ fn a_gtk_4_app_that_fills_the_screen_has_no_buttons_of_its_own_to_see() {
         assert!(rule(of).contains("min-width: 0; min-height: 0; margin: 0;"), "{of}");
     }
 }
+
+#[test]
+fn qt_apps_take_the_icons_drawn_for_the_dark_unless_others_were_chosen() {
+    let (dark, light) = (Look::parse(DARK), Look::parse("mode light\n"));
+    let set = |look: &Look, have: &str| icons(look, have).map(|(_, keys)| keys[0].1.clone());
+    assert_eq!(set(&dark, "").as_deref(), Some("breeze-dark"));
+    assert_eq!(set(&light, "[Icons]\nTheme=breeze-dark\n").as_deref(), Some("breeze"));
+    assert_eq!(set(&dark, "[Icons]\nTheme=Papirus\n"), None);
+}

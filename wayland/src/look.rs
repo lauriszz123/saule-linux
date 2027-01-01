@@ -437,6 +437,18 @@ fn kde(look: &Look, family: &str) -> Vec<(String, Vec<(String, String)>)> {
     ]
 }
 
+/// The icons Qt's apps take for their buttons, if they have none of their
+/// own: KDE's, those drawn for dark windows in the dark, where the others
+/// are black on black. Another set somebody chose (`have`) stays.
+fn icons(look: &Look, have: &str) -> Option<(String, Vec<(String, String)>)> {
+    let chosen = value_in(have, "Icons", "Theme").unwrap_or_default();
+    if !["", "breeze", "breeze-dark"].contains(&chosen.as_str()) {
+        return None;
+    }
+    let set = if look.dark { "breeze-dark" } else { "breeze" };
+    Some(("Icons".into(), vec![("Theme".into(), set.into())]))
+}
+
 /// The settings file `text` with `wanted` in it, group by group: what else
 /// is in it stays as it was.
 fn merged(text: &str, wanted: &[(String, Vec<(String, String)>)]) -> String {
@@ -574,7 +586,9 @@ fn write(look: &Look, family: &str, config: &Path, data: &Path, flatpak: bool) -
     }
     let globals = config.join("kdeglobals");
     let have = fs::read_to_string(&globals).unwrap_or_default();
-    put(&globals, &merged(&have, &kde(look, family)))?;
+    let mut told = kde(look, family);
+    told.extend(icons(look, &have));
+    put(&globals, &merged(&have, &told))?;
     if flatpak {
         let overrides = data.join("flatpak/overrides/global");
         let have = fs::read_to_string(&overrides).unwrap_or_default();
