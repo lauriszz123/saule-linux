@@ -15,9 +15,13 @@
 //! it starts Minecraft, which loads for longer than an app has to end, and
 //! went down with it. So an app is left alone while anything it started has
 //! a window; and one that closed its last window itself, having started
-//! something as it did, is left while that loads (`LOADING` at most).
+//! something as it did, is left while that loads (`LOADING` at most). An
+//! app with an item in the bar (`tray.rs`) is still on the screen: a chat
+//! that goes on listening with its window closed is meant to, and is
+//! brought back or ended from there.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long an app has to end after its window was asked to close.
@@ -46,9 +50,11 @@ struct Watched {
 
 /// A process, from `/proc/PID/stat`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Process {
-    pid: i32,
+pub(crate) struct Process {
+    pub(crate) pid: i32,
     parent: i32,
+    /// It is a sandbox's (Flatpak's), round what runs in it.
+    round: bool,
     /// When it started, in seconds since the computer did.
     started: f64,
 }
@@ -59,9 +65,11 @@ pub struct Ending {
 }
 
 impl Ending {
-    /// The app that is process `pid` has a window.
+    /// The app that is process `pid` has a window. A helper of the bus with
+    /// one is no app: the portal goes on being asked for files, settings
+    /// and links once its dialog has closed.
     pub fn opened(&mut self, pid: i32) {
-        if pid > 1 {
+        if pid > 1 && !serves(pid) {
             self.apps.entry(pid).or_default();
         }
     }
@@ -73,12 +81,28 @@ impl Ending {
         }
     }
 
-    /// Every second or so: `showing` is the processes with a window now.
-    pub fn check(&mut self, showing: &[i32]) {
+    /// Process `pid` is not ended, window or none: it was quit, and answers.
+    pub fn leave(&mut self, pid: i32) {
+        self.apps.remove(&pid);
+    }
+
+    /// Whether an app has no window (`showing` is those that have), and is
+    /// to be looked at again soon.
+    pub fn waits(&self, showing: &[i32]) -> bool {
+        self.apps.iter().any(|(pid, app)| app.told.is_some() || !showing.contains(pid))
+    }
+
+    /// Every second or so: `showing` is the processes with a window now,
+    /// `items` those with an item in the bar, `quits` those that are being
+    /// quit (`quitting.rs`).
+    pub fn check(&mut self, showing: &[i32], items: &[i32], quits: &[i32]) {
         let now = Instant::now();
         // Read once, and only with an app that has no window.
         let mut running: Option<Vec<Process>> = None;
         self.apps.retain(|&pid, app| {
+            if quits.contains(&pid) {
+                return true;
+            }
             if let Some((when, tree)) = &app.told {
                 if now.duration_since(*when) >= FORCED {
                     for &each in tree {
@@ -102,7 +126,8 @@ impl Ending {
             }
             let running = running.get_or_insert_with(processes);
             let tree = tree_from(pid, running);
-            if tree.iter().any(|each| showing.contains(each)) {
+            let item = |of: &i32| tree.contains(of) || tree_from(whole(*of, running), running).contains(&pid);
+            if tree.iter().any(|each| showing.contains(each)) || items.iter().any(item) {
                 app.empty = None;
                 return true;
             }
@@ -130,7 +155,22 @@ impl Ending {
     }
 }
 
-fn alive(pid: i32) -> bool {
+/// Whether process `pid` is one the message bus started to serve all apps.
+fn serves(pid: i32) -> bool {
+    let program = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+    let stat = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let parent = process_in(pid, &stat(pid), 1.0).map(|process| stat(process.parent));
+    is_helper(&program, &parent.unwrap_or_default())
+}
+
+/// `program` lies where no app does, among those other programs start, and
+/// the bus started it (`parent` is from `/proc/PID/stat`): an app the bus
+/// starts, as GNOME's are, is in /usr/bin.
+fn is_helper(program: &Path, parent: &str) -> bool {
+    program.iter().any(|folder| folder == "libexec") && parent.contains("(dbus-daemon)")
+}
+
+pub(crate) fn alive(pid: i32) -> bool {
     std::fs::metadata(format!("/proc/{pid}")).is_ok()
 }
 
@@ -144,7 +184,7 @@ fn since_start() -> f64 {
 }
 
 /// Every process running.
-fn processes() -> Vec<Process> {
+pub(crate) fn processes() -> Vec<Process> {
     // SAFETY: a plain system call.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let mut found = Vec::new();
@@ -162,13 +202,15 @@ fn processes() -> Vec<Process> {
 /// spaces: the state, the parent and, 20th, the start in `ticks` a second.
 /// None for one that has ended and is only still listed.
 fn process_in(pid: i32, stat: &str, ticks: f64) -> Option<Process> {
-    let mut after = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let end = stat.rfind(')')?;
+    let round = stat[..end].ends_with("(bwrap");
+    let mut after = stat[end + 1..].split_whitespace();
     if matches!(after.next()?, "Z" | "X") {
         return None;
     }
     let parent = after.next()?.parse().ok()?;
     let started = after.nth(17)?.parse::<f64>().ok()? / ticks;
-    Some(Process { pid, parent, started })
+    Some(Process { pid, parent, round, started })
 }
 
 /// The process of `tree`, under its first, that started within the last
@@ -180,8 +222,27 @@ fn started_since(tree: &[i32], running: &[Process], within: Duration, now: f64) 
         .map(|each| each.pid)
 }
 
+/// The sandbox `pid` is in, else itself: what speaks for a Flatpak app on
+/// the bus is another process than the app, beside it in there.
+fn whole(pid: i32, running: &[Process]) -> i32 {
+    let mut top = pid;
+    let mut at = pid;
+    while let Some(parent) = running.iter().find(|p| p.pid == at).and_then(|p| running.iter().find(|q| q.pid == p.parent)) {
+        if parent.round {
+            top = parent.pid;
+        }
+        at = parent.pid;
+    }
+    top
+}
+
+/// Whether `item` speaks on the bus for `pid`, beside it in a sandbox.
+pub(crate) fn beside(item: i32, pid: i32, running: &[Process]) -> bool {
+    tree_from(whole(item, running), running).contains(&pid)
+}
+
 /// `pid` and every process under it.
-fn tree_from(pid: i32, running: &[Process]) -> Vec<i32> {
+pub(crate) fn tree_from(pid: i32, running: &[Process]) -> Vec<i32> {
     let mut tree = vec![pid];
     let mut at = 0;
     while at < tree.len() {
@@ -203,7 +264,7 @@ mod tests {
     #[test]
     fn a_process_is_read_past_a_name_with_spaces() {
         let stat = "597 (WebKit Web) S 596 597 1 0 -1 4194560 1 0 0 0 5 2 0 0 20 0 9 0 12345 1000 200";
-        assert_eq!(process_in(597, stat, 100.0), Some(Process { pid: 597, parent: 596, started: 123.45 }));
+        assert_eq!(process_in(597, stat, 100.0), Some(Process { pid: 597, parent: 596, round: false, started: 123.45 }));
         assert_eq!(process_in(597, &stat.replace(") S", ") Z"), 100.0), None);
         // This one, as the system says it: started before now, not long ago.
         let me = std::process::id() as i32;
@@ -217,10 +278,18 @@ mod tests {
         // epiphany 551 → bwrap 595 → bwrap 596 → web process 597; 566 the
         // network process; 700 someone else's.
         let running = [(595, 551), (596, 595), (597, 596), (566, 551), (700, 142), (551, 142)]
-            .map(|(pid, parent)| Process { pid, parent, started: 0.0 });
+            .map(|(pid, parent)| Process { pid, parent, round: false, started: 0.0 });
         let mut tree = tree_from(551, &running);
         tree.sort();
         assert_eq!(tree, vec![551, 566, 595, 596, 597]);
+    }
+
+    #[test]
+    fn a_helper_of_the_bus_is_no_app() {
+        let (bus, shell) = ("137 (dbus-daemon) S 1 137", "137 (sh) S 1 137");
+        assert!(is_helper(Path::new("/usr/libexec/xdg-desktop-portal-gtk"), bus));
+        assert!(!is_helper(Path::new("/usr/bin/gnome-calculator"), bus));
+        assert!(!is_helper(Path::new("/usr/libexec/some-app"), shell));
     }
 
     #[test]
@@ -228,9 +297,9 @@ mod tests {
         let mut ending = Ending::default();
         let me = std::process::id() as i32;
         ending.opened(me);
-        ending.check(&[me]);
+        ending.check(&[me], &[], &[]);
         assert!(ending.apps[&me].empty.is_none());
-        ending.check(&[]);
+        ending.check(&[], &[], &[]);
         assert!(ending.apps[&me].empty.is_some());
         assert!(ending.apps[&me].told.is_none());
     }
@@ -261,20 +330,20 @@ mod tests {
         let (mut shell, pid, game) = launcher();
         // Loading, past the time an app has to end: both are left.
         let mut ending = windowless(pid, LEFT + Duration::from_secs(1));
-        ending.check(&[]);
+        ending.check(&[], &[], &[]);
         assert!(ending.apps[&pid].told.is_none());
         assert!(alive(pid) && alive(game));
         // The game on the screen, however long: the launcher counts as there,
         // closed by hand or not.
         ending = windowless(pid, LOADING * 2);
         ending.asked(pid);
-        ending.check(&[game]);
+        ending.check(&[game], &[], &[]);
         assert!(ending.apps[&pid].told.is_none());
         assert!(ending.apps[&pid].empty.is_none());
         // Closed by hand with nothing on the screen: ended, with all of it.
         ending = windowless(pid, ASKED);
         ending.asked(pid);
-        ending.check(&[]);
+        ending.check(&[], &[], &[]);
         assert_eq!(ending.apps[&pid].told.as_ref().unwrap().1, vec![pid, game]);
         let _ = shell.wait();
     }
@@ -284,15 +353,27 @@ mod tests {
         let (mut shell, pid, game) = launcher();
         // What it started, it started long before its window went.
         let running = [
-            Process { pid, parent: 1, started: 10.0 },
-            Process { pid: game, parent: pid, started: 20.0 },
+            Process { pid, parent: 1, round: false, started: 10.0 },
+            Process { pid: game, parent: pid, round: false, started: 20.0 },
         ];
         assert_eq!(started_since(&[pid, game], &running, LEFT + BEFORE, 100.0), None);
         assert_eq!(started_since(&[pid, game], &running, LEFT + BEFORE, 30.0), Some(game));
         // And nothing that never shows a window is left for good.
         let mut ending = windowless(pid, LOADING);
-        ending.check(&[]);
+        ending.check(&[], &[], &[]);
         assert!(ending.apps[&pid].told.is_some());
         let _ = shell.wait();
+    }
+
+    /// Flatpak's: the app is process 12, and 21 speaks for it on the bus.
+    #[test]
+    fn what_speaks_for_a_sandbox_is_of_its_app() {
+        let process = |pid, parent, round| Process { pid, parent, round, started: 0.0 };
+        let running = [process(2, 1, false), process(10, 2, true), process(11, 10, true), process(12, 11, false), process(20, 10, true), process(21, 20, false), process(30, 2, false)];
+        assert_eq!(whole(21, &running), 10);
+        assert!(tree_from(whole(21, &running), &running).contains(&12));
+        assert_eq!(whole(30, &running), 30);
+        let said = "12 (bwrap) S 11 1 1 0 -1 4194560 1 0 0 0 5 2 0 0 20 0 9 0 12345 1000 200";
+        assert!(process_in(12, said, 100.0).unwrap().round);
     }
 }

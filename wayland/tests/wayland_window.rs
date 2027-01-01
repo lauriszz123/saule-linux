@@ -108,13 +108,13 @@ fn a_window_of_a_fixed_size_is_opened_at_it() {
     let id = app.commit(&mut bridge, 1);
     let shown = &bridge.desk.windows[&id];
     assert!(!shown.resizable);
-    // In points: as many pixels as the app draws.
-    assert_eq!(shown.size, (384, 512));
+    // In points, which are what the app counts in.
+    assert_eq!(shown.size, (480, 640));
     bridge.until("its size", |_| {
         app.turn();
         (app.client.told == (480, 640)).then_some(())
     });
-    bridge.say(id, "configure", vec![Wire::Int(480), Wire::Int(640)]);
+    bridge.say(id, "configure", vec![Wire::Int(600), Wire::Int(800)]);
     app.rest(&mut bridge);
     assert_eq!((app.client.told, bridge.desk.opened), ((480, 640), 1));
 }
@@ -165,6 +165,28 @@ fn a_size_fixed_once_the_window_is_open_is_kept_too() {
     app.toplevel.set_max_size(0, 0);
     let third = app.commit(&mut bridge, 3);
     assert!(bridge.desk.windows[&third].resizable);
+}
+
+#[test]
+fn a_size_fixed_for_a_moment_and_not_drawn_is_let_go_by() {
+    let Some(mut bridge) = Bridge::start("wayland-moment", (1920, 1080)) else {
+        return;
+    };
+    let mut app = App::made(&mut bridge);
+    app.fix((480, 640));
+    app.commit(&mut bridge, 1);
+    app.rest(&mut bridge);
+    // GTK 3, its shadow counted in; and right again.
+    app.fix((520, 680));
+    app.surface.commit();
+    app.rest(&mut bridge);
+    app.fix((480, 640));
+    app.surface.commit();
+    app.rest(&mut bridge);
+    assert_eq!(bridge.desk.opened, 1);
+    // One that stays is taken in the end.
+    app.fix((500, 660));
+    app.commit(&mut bridge, 2);
 }
 
 #[test]

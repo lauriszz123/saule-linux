@@ -14,11 +14,18 @@ const LIST: &str = "/tmp/saule-linux-links";
 
 pub fn tell() {
     let apps: Vec<App> = crate::apps::entries().into_iter().filter(|app| crate::apps::draws_here(&app.exec)).collect();
-    let part = format!("{LIST}.{}", std::process::id());
-    if fs::write(&part, lines(&apps)).is_ok() {
+    say(LIST, &lines(&apps));
+    crate::openers::tell(&apps);
+}
+
+/// `text` in the file `at`, for every account to read: written beside it
+/// and renamed over it, so that nobody reads half.
+pub fn say(at: &str, text: &str) {
+    let part = format!("{at}.{}", std::process::id());
+    if fs::write(&part, text).is_ok() {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o644));
-        let _ = fs::rename(&part, LIST);
+        let _ = fs::rename(&part, at);
     }
 }
 

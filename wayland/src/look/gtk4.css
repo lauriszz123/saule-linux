@@ -1,0 +1,28 @@
+/* The accent, where the toolkit's own theme has its blue. */
+@define-color theme_selected_bg_color @accent;
+@define-color theme_selected_fg_color @on;
+@define-color theme_unfocused_selected_bg_color @accent;
+@define-color theme_unfocused_selected_fg_color @on;
+@define-color accent_color @accent;
+@define-color accent_bg_color @accent;
+@define-color accent_fg_color @on;
+textview > text > selection:focus-within, label > selection:focus-within, spinbutton:not(.vertical) > text > selection:focus-within, entry > text > selection:focus-within, editablelabel > stack > text > selection:focus-within { background-color: alpha(@accent, 0.4); }
+iconview:selected, columnview.view:selected, columnview.view > listview > row:selected, treeview.view:selected, treeview.view:selected:focus, listview > row:selected, list > row:selected, gridview > child:selected, flowbox > flowboxchild:selected, calendar > grid > label.day-number:selected, modelbutton.flat:selected, row.activatable:selected, row.activatable:selected:hover { background-color: @accent; color: @on; }
+rubberband { border-color: @accent; background-color: alpha(@accent, 0.2); }
+spinbutton:focus-within:not(.vertical), entry:focus-within { outline-color: alpha(@accent, 0.6); }
+button:focus:focus-visible, label:focus:focus-visible, gridview > child:focus:focus-visible, flowbox > flowboxchild:focus:focus-visible, columnview.view:focus:focus-visible, treeview.view:focus:focus-visible { outline-color: alpha(@accent, 0.6); }
+entry > progress > trough > progress { border-color: @accent; }
+button.suggested-action, button.suggested-action:hover { border-color: @deep; background-image: image(@accent); color: @on; text-shadow: none; }
+button.suggested-action:active, button.suggested-action:checked { border-color: @deep; background-image: image(@deep); color: @on; }
+button.suggested-action.flat { border-color: transparent; background-image: none; color: @accent; }
+notebook > header.top > tabs > tab:checked { box-shadow: inset 0 -4px @accent; }
+notebook > header.bottom > tabs > tab:checked { box-shadow: inset 0 4px @accent; }
+notebook > header.left > tabs > tab:checked { box-shadow: inset -4px 0 @accent; }
+notebook > header.right > tabs > tab:checked { box-shadow: inset 4px 0 @accent; }
+scrollbar > range > trough > slider:hover:active { background-color: @accent; }
+switch:checked { border-color: @deep; background-color: @accent; color: @on; text-shadow: none; }
+switch:checked > slider { border-color: @deep; }
+check:checked, radio:checked, check:indeterminate, radio:indeterminate, check:checked:hover, radio:checked:hover, check:indeterminate:hover, radio:indeterminate:hover { background-image: image(@accent); background-color: @accent; border-color: @deep; color: @on; }
+progressbar > trough > progress, scale > trough > highlight { border-color: @deep; background-color: @accent; }
+levelbar > trough > block.high, levelbar > trough > block.filled:not(.low) { border-color: @accent; background-color: @accent; }
+link, button.link { color: @link; }

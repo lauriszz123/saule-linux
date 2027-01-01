@@ -21,7 +21,6 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::delegate_compositor;
 use smithay::delegate_data_device;
 use smithay::delegate_output;
-use smithay::delegate_seat;
 use smithay::delegate_shm;
 use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
@@ -50,6 +49,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, SERIAL_COUNTER};
@@ -61,8 +61,9 @@ use smithay::wayland::compositor::{
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::selection::data_device::{
     set_data_device_focus,
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    DataDeviceHandler, DataDeviceState,
 };
+use smithay::wayland::selection::primary_selection::set_primary_focus;
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::delegate_kde_decoration;
@@ -73,21 +74,26 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 use smithay::reexports::wayland_server::WEnum;
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::{SurfaceCachedState, 
-    PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, XWaylandClientData};
 
-use crate::compose::{self, Area, Frame, Pixels, SurfacePixels};
+use crate::compose::{self, Area, Picture, Pixels, SurfacePixels};
 use crate::clipboard;
 use crate::keys;
+use crate::popups::Placed;
 use crate::saule::{self, Said};
 
 /// How big a window is made before the window manager has said: an app
 /// draws at it until then.
 const FIRST_SIZE: (i32, i32) = (800, 560);
+
+/// How large a window that asks for no window manager is at least, to be
+/// one that is meant to be seen by itself: apps have small ones to talk by.
+const ALONE: i32 = 64;
 
 /// The screen apps are told of until the window manager says its size.
 const SCREEN: (i32, i32) = (1920, 1080);
@@ -98,7 +104,12 @@ pub struct Window {
     /// Open popups, the lowest first.
     pub popups: Vec<PopupSurface>,
     /// An X11 app's menus, lists and tooltips over it, the lowest first.
-    x11_popups: Vec<X11Surface>,
+    pub(crate) x11_popups: Vec<X11Surface>,
+    /// Those shown in windows of their own (`popups.rs`).
+    pub(crate) over: Vec<crate::popups::Over>,
+    /// The room they have on the screen, in points from its corner, as last
+    /// said; None where they are drawn in it.
+    pub(crate) room: Option<Rectangle<i32, Logical>>,
     /// Popups that asked for the keyboard (menus): which of them.
     pub grabbing: Vec<WlSurface>,
     pub dirty: bool,
@@ -108,21 +119,26 @@ pub struct Window {
     /// The Super key is down: what the window manager sends with it is
     /// a Mac's Command shortcut, which a Linux app mostly has on Ctrl
     /// (`keys::command_as`). Super itself is not passed on.
-    command: bool,
+    pub(crate) command: bool,
     /// The keys pressed as such, the key each was sent as, and the
     /// modifiers it was sent with, let go with it.
-    commanded: Vec<(u32, u32, Vec<u32>)>,
+    pub(crate) commanded: Vec<(u32, u32, Vec<u32>)>,
+    /// Option (`keys::is_option`) held, and let go of for the app: what was
+    /// pressed with it is Ctrl's (`keys::word_as`). Pressed again for the
+    /// next key that is not.
+    pub(crate) lifted: Vec<u32>,
     /// A terminal's app (`is_terminal`): its copy and paste take Shift
     /// as well, Ctrl+C being the shell's.
-    terminal: bool,
+    pub(crate) terminal: bool,
     /// Where each popup's surface was drawn, and the box it covers.
-    placed_popups: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)>,
-    title: String,
+    placed_popups: Vec<Placed>,
+    pub(crate) title: String,
+    /// The app it was said to be: its desktop entry and its name.
+    pub(crate) app: Option<(String, String)>,
     /// What was shown last, kept to draw only what changes on it.
-    frame: Option<Frame>,
-    /// Each surface drawn into it, where, and how big: when any of that
-    /// changes, it is all drawn again.
-    layout: Vec<(WlSurface, Point<i32, Logical>, (usize, usize))>,
+    pub(crate) picture: Picture,
+    /// The size in pixels the window manager last gave it.
+    pub(crate) told: Option<(i32, i32)>,
     /// The app's GPU buffers the display server has been given for this
     /// window (`gpu.rs`), oldest first, and whether its frames come from
     /// them now.
@@ -131,7 +147,7 @@ pub struct Window {
     /// The display server would not take them: drawn here from now on.
     gpu_failed: bool,
     /// The app's process, where the connection says (`ending`).
-    pid: Option<i32>,
+    pub(crate) pid: Option<i32>,
     /// Since when its first commit has waited for the window manager to
     /// say its size: told in its first configure, so that the app draws
     /// its first frame at the size it is shown at, not one of its own
@@ -141,12 +157,25 @@ pub struct Window {
     /// that drew its first frame at a size of its own and let the one it
     /// was told go by (RetroArch) is told once more (`configure_due`).
     wanted: Option<((i32, i32), std::time::Instant)>,
-    /// Whether the window manager was told the app draws the window's
-    /// whole frame (`draws_own_frame`), as last told.
-    own_frame: Option<bool>,
-    /// The size in pixels its app fixed (`x11::fixed`): the size it is
-    /// shown at, where the window manager gives it as good as that.
-    fixed: Option<(i32, i32)>,
+    /// Since when its app fixes another size than it draws (`xdg_refixed`).
+    refixing: Option<std::time::Instant>,
+    /// Whose frame the window has, as the window manager was last told, and
+    /// how that is made out where its app draws its own (`frames.rs`).
+    pub(crate) own_frame: Option<crate::frame::Frame>,
+    pub(crate) reading: Option<crate::frame::Reading>,
+    /// An X11 app's window, opened as large as the screen: a game's.
+    pub(crate) covering: bool,
+    /// Its app asked for it to be maximised, and has not asked it back.
+    zoomed: bool,
+    /// When it was last pressed, and how far from its top, in pixels.
+    pub(crate) pressed: Option<(Instant, f64)>,
+    /// The size its app fixed (`x11::fixed`), a Wayland app's in points and
+    /// an X11 one's in pixels: the size it is shown at, where the window
+    /// manager gives it as good as that.
+    pub(crate) fixed: Option<(i32, i32)>,
+    /// The least its app may be shown at, in points, as the window manager
+    /// was last told it (`frames::tell_least`).
+    pub(crate) least: (i32, i32),
 }
 
 impl Window {
@@ -157,24 +186,34 @@ impl Window {
             toplevel,
             popups: Vec::new(),
             x11_popups: Vec::new(),
+            over: Vec::new(),
+            room: None,
             grabbing: Vec::new(),
             dirty: false,
             focused: false,
             held: Vec::new(),
             command: false,
             commanded: Vec::new(),
+            lifted: Vec::new(),
             terminal: false,
             placed_popups: Vec::new(),
-            frame: None,
-            layout: Vec::new(),
+            picture: Picture::default(),
+            told: None,
             shared: Vec::new(),
             shared_on: false,
             gpu_failed: false,
             title: String::new(),
+            app: None,
             waiting: None,
             wanted: None,
+            refixing: None,
             own_frame: None,
+            reading: None,
+            covering: false,
+            zoomed: false,
+            pressed: None,
             fixed: None,
+            least: (0, 0),
         }
     }
 }
@@ -208,9 +247,13 @@ pub(crate) fn draws_own_frame(x11: bool, said: Option<bool>, x11_frameless: bool
 
 /// A Wayland app's window before its first commit: only then has it said
 /// what the window is, its size and whether that is fixed among it, and it
-/// is opened as that (`State::xdg_opened`).
+/// is opened as that (`State::xdg_opened`). A dialog that fixes no size is
+/// opened at the one it draws itself at, told none: how much it holds only
+/// its app knows, and it stands over a window, not beside others.
 struct Coming {
     surface: ToplevelSurface,
+    /// Told to choose its size.
+    choosing: bool,
     fullscreen: bool,
     asked: Vec<Asked>,
 }
@@ -218,11 +261,24 @@ struct Coming {
 fn title_of(surface: &ToplevelSurface) -> String {
     with_states(surface.wl_surface(), |states| {
         let data = states.data_map.get::<XdgToplevelSurfaceData>();
-        data.and_then(|d| d.lock().unwrap().title.clone()).unwrap_or_default()
+        data.and_then(|d| d.lock().unwrap().title.as_deref().map(plain)).unwrap_or_default()
     })
 }
 
-/// The size in pixels a Wayland app fixed for its window (a dialog's): the
+fn app_id(surface: &ToplevelSurface) -> String {
+    with_states(surface.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>();
+        data.and_then(|d| d.lock().unwrap().app_id.clone()).unwrap_or_default()
+    })
+}
+
+/// `title` as the window manager is told it: one that begins with a tab
+/// says something else of its window there (`popups.rs`).
+fn plain(title: &str) -> String {
+    title.trim_start_matches('\t').to_string()
+}
+
+/// The size in points a Wayland app fixed for its window (a dialog's): the
 /// least and the most it may be, where they are one.
 fn fixed_size(surface: &WlSurface) -> Option<(i32, i32)> {
     let (least, most) = with_states(surface, |states| {
@@ -233,10 +289,17 @@ fn fixed_size(surface: &WlSurface) -> Option<(i32, i32)> {
     crate::x11::fixed(Some(least), Some(most)).then_some((least.w, least.h))
 }
 
+/// The surface of `root`'s, placed at `at`, that takes the pointer at
+/// `point`, and where it is.
+fn taking(root: &WlSurface, at: Point<i32, Logical>, point: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
+    compose::placed(root, at).into_iter().rev().find(|(surface, at)| compose::takes(surface, *at, point))
+}
+
 /// What an app asks of its window with its own buttons (`State::asked`).
 pub(crate) enum Asked {
     Minimise,
     Zoom,
+    Unzoom,
     Move,
 }
 
@@ -259,7 +322,15 @@ impl Shell {
         }
     }
 
-    fn close(&self) {
+    /// What its app calls itself in it, best first.
+    pub(crate) fn names(&self) -> Vec<String> {
+        match self {
+            Shell::Xdg(toplevel) => vec![app_id(toplevel)],
+            Shell::X11(window) => vec![window.class(), window.instance()],
+        }
+    }
+
+    pub(crate) fn close(&self) {
         match self {
             Shell::Xdg(toplevel) => toplevel.send_close(),
             Shell::X11(window) => {
@@ -268,6 +339,10 @@ impl Shell {
         }
     }
 }
+
+/// How long an app may go on drawing another size than the one it fixes
+/// now, before its window is shown at that one all the same.
+const REFIXED: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long an app has to take the size it was told before it is told
 /// again.
@@ -317,20 +392,34 @@ pub struct State {
     #[allow(dead_code)]
     pub output: Output,
     /// The screen's own size, as the window manager last said (`fit_screen`).
-    screen: (i32, i32),
-    /// How many of its pixels a point is.
-    scale: f64,
+    pub(crate) screen: (i32, i32),
+    /// How many of its pixels a point is (`scale.rs`).
+    pub(crate) scale: f64,
+    _scales: crate::scale::Scales,
     pub display: saule::Display,
     pub windows: Vec<Window>,
     coming: Vec<Coming>,
     /// X11 apps' windows (`x11.rs`).
     pub x11: crate::x11::X11,
+    pub(crate) server: crate::x11_server::Server,
+    pub(crate) status: crate::status::Status,
+    pub(crate) drag: crate::drag::Drag,
     pub xwayland_shell: XWaylandShellState,
     pub(crate) start: Instant,
     /// The clipboard (`clipboard.rs`).
     pub(crate) copies: clipboard::Copies,
+    pub(crate) asks: crate::asks::Asks,
+    pub(crate) typing: crate::typing::Typing,
+    pub(crate) touch: crate::touch::Touch,
+    pub(crate) copying: clipboard::Ways,
     /// The window the pointer is over, for its cursor.
     pub(crate) under: Option<u64>,
+    /// The buttons that are down, Linux's numbers, each with the display
+    /// server's window it was pressed in.
+    pub(crate) buttons: Vec<(u64, u32)>,
+    /// The display server's window it was last said to be in, a menu's too.
+    pub(crate) pointed: Option<u64>,
+    pub(crate) cursors: crate::cursors::Cursors,
     /// The pointer held in place for a game (`hold.rs`).
     pub(crate) hold: crate::hold::Hold,
     /// Pinches as touchpads give them (`pointer-gestures`), which browsers
@@ -346,7 +435,13 @@ pub struct State {
     pinch: Option<(f64, Instant)>,
     /// Apps that have had a window, ended once they have none
     /// (`ending`).
+    /// The apps being quit (`quitting.rs`).
+    pub(crate) quits: Vec<crate::quitting::Quit>,
     pub ending: crate::ending::Ending,
+    /// The look apps are given, and followed (`look.rs`).
+    pub(crate) looks: crate::look::Looks,
+    /// The frame each app's last window had, by what the app calls itself.
+    pub(crate) frames: std::collections::HashMap<String, crate::frame::Frame>,
 }
 
 /// How long after the last of a pinch it is over.
@@ -366,7 +461,8 @@ impl State {
     /// `gpu`: the render device apps are to draw on, where they draw on
     /// the chip (`gpu::decide`); None where they draw on the processor.
     pub fn new(dh: &DisplayHandle, mut display: saule::Display, layout: &str, gpu: Option<libc::dev_t>) -> State {
-        let compositor = CompositorState::new::<State>(dh);
+        // The sixth version tells each surface its scale.
+        let compositor = CompositorState::new_v6::<State>(dh);
         let xdg = XdgShellState::new::<State>(dh);
         let shm = ShmState::new::<State>(dh, vec![]);
         let mut seat_state = SeatState::new();
@@ -413,7 +509,7 @@ impl State {
         let _ = output.create_global::<State>(dh);
         let (screen, scale) = display.screen().unwrap_or((SCREEN, 1.0));
         let mode = screen_mode(screen);
-        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        output.change_current_state(Some(mode), None, Some(crate::scale::output(scale)), Some((0, 0).into()));
         output.set_preferred(mode);
         State {
             dh: dh.clone(),
@@ -435,41 +531,80 @@ impl State {
             output,
             screen,
             scale,
+            _scales: crate::scale::Scales::new(dh),
             display,
             windows: Vec::new(),
             coming: Vec::new(),
             x11: crate::x11::X11::default(),
+            server: crate::x11_server::Server::default(),
+            status: crate::status::Status::default(),
+            drag: crate::drag::Drag::default(),
             xwayland_shell: XWaylandShellState::new::<State>(dh),
             start: Instant::now(),
             copies: clipboard::Copies::default(),
+            asks: crate::asks::Asks::new(dh),
+            typing: crate::typing::Typing::new(dh),
+            touch: crate::touch::Touch::default(),
+            copying: clipboard::Ways::new(dh),
             under: None,
+            buttons: Vec::new(),
+            pointed: None,
+            cursors: crate::cursors::Cursors::default(),
             hold: crate::hold::Hold::new(dh),
             gestures: PointerGesturesState::new::<State>(dh),
             _cursor_shapes: CursorShapeManagerState::new::<State>(dh),
             pinch: None,
             ending: crate::ending::Ending::default(),
+            quits: Vec::new(),
+            looks: crate::look::Looks::new(),
+            frames: std::collections::HashMap::new(),
         }
     }
 
     /// Apps left without a window ended (`ending`): every second or so.
-    pub fn end_windowless(&mut self) {
-        let showing: Vec<i32> = self.windows.iter().filter_map(|w| w.pid).collect();
-        self.ending.check(&showing);
+    fn showing(&self) -> Vec<i32> {
+        self.windows.iter().filter_map(|w| w.pid).collect()
     }
 
-    /// How long the main loop may wait: not past the end of a pinch.
+    pub fn end_windowless(&mut self) {
+        let showing = self.showing();
+        let quits = self.quit_pids();
+        self.ending.check(&showing, &self.status.pids(), &quits);
+    }
+
+    /// How long the main loop may wait, in milliseconds: not past the end of
+    /// a pinch, nor anything else that is only a time to come. For as long as
+    /// it takes (-1) with nothing of the kind: no app here moves, and nothing
+    /// wakes the processor (#97).
     pub fn wait_ms(&self) -> i32 {
-        let sizing = self.windows.iter().any(|w| w.waiting.is_some() || w.wanted.is_some());
-        if self.pinch.is_some() || sizing {
+        let sizing = self.windows.iter().any(|w| w.waiting.is_some() || w.wanted.is_some() || w.refixing.is_some());
+        if self.pinch.is_some() || sizing || self.drag.waits() {
             50
         } else {
-            1000
+            // Nor past a frame to be made out, or a look to be taken in.
+            let of = |wait: std::time::Duration| wait.as_millis().min(i32::MAX as u128 - 1) as i32 + 1;
+            let ending = self.ending.waits(&self.showing()).then_some(1000);
+            let quits = (!self.quits.is_empty()).then_some(250);
+            let waits = [
+                self.frames_wait().map(of),
+                self.looks.wait_ms(),
+                self.awake_wait().map(of),
+                self.server.idle_wait().map(of),
+                ending,
+                quits,
+            ];
+            waits.into_iter().flatten().min().unwrap_or(-1)
         }
     }
 
     /// New windows whose size the window manager hasn't said in time:
     /// configured without one, the app choosing.
     pub fn configure_due(&mut self) {
+        let refixed = |w: &Window| w.refixing.is_some_and(|since| since.elapsed() >= REFIXED);
+        let roots: Vec<_> = self.windows.iter().filter(|w| refixed(w)).filter_map(|w| w.toplevel.wl_surface()).collect();
+        for root in roots {
+            self.xdg_refixed(&root);
+        }
         for window in &mut self.windows {
             // X11 windows are sized as they are shown (`x11_shown`).
             let Shell::Xdg(toplevel) = window.toplevel.clone() else {
@@ -522,13 +657,13 @@ impl State {
         pointer.frame(self);
     }
 
-    fn time(&self) -> u32 {
+    pub(crate) fn time(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
     }
 
     /// Window `surface` to fill the screen (`on`) or not: said to the
     /// window manager, and to the app in its toplevel's state.
-    fn fullscreen(&mut self, shell: Shell, on: bool) {
+    pub(crate) fn fullscreen(&mut self, shell: Shell, on: bool) {
         if let Some(coming) = self.coming_as(&shell) {
             coming.fullscreen = on;
             return;
@@ -583,8 +718,19 @@ impl State {
         let key = self.windows[at].key;
         match what {
             Asked::Minimise => self.display.minimise(key),
-            Asked::Zoom => self.display.zoom(key),
-            Asked::Move => self.display.start_move(key),
+            // Back again only where the app had it so: GTK 4 says of every
+            // window it opens that it is not maximised.
+            Asked::Unzoom if !std::mem::take(&mut self.windows[at].zoomed) => {}
+            Asked::Zoom | Asked::Unzoom if self.bar_double_clicked(at) => self.display.title_action(key),
+            Asked::Zoom => {
+                self.windows[at].zoomed = true;
+                self.display.zoom(key);
+            }
+            Asked::Unzoom => self.display.zoom(key),
+            Asked::Move => {
+                self.finger_taken();
+                self.display.start_move(key);
+            }
         }
     }
 
@@ -592,7 +738,7 @@ impl State {
         self.coming.iter_mut().find(|c| matches!(shell, Shell::Xdg(surface) if surface == &c.surface))
     }
 
-    fn window_of(&self, surface: &WlSurface) -> Option<usize> {
+    pub(crate) fn window_of(&self, surface: &WlSurface) -> Option<usize> {
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -610,19 +756,38 @@ impl State {
         })
     }
 
-    fn by_key(&self, key: u64) -> Option<usize> {
+    pub(crate) fn by_key(&self, key: u64) -> Option<usize> {
         self.windows.iter().position(|w| w.key == key)
     }
 
     // ---- What the display server said -----------------------------------
 
     pub fn said(&mut self, key: u64, said: Said) {
-        let Some(at) = self.by_key(key) else {
+        if self.status_said(key, &said) {
             return;
+        }
+        // A menu's window: what happens to it happens in the one it is over.
+        let (at, from) = match (self.by_key(key), self.over_by_key(key)) {
+            (Some(at), _) => (at, None),
+            (None, Some((at, from))) => (at, Some((f64::from(from.0), f64::from(from.1)))),
+            (None, None) => return,
+        };
+        let said = match (from, said) {
+            (None, said) => said,
+            (Some((dx, dy)), Said::Pointer(x, y)) => Said::Pointer(x + dx, y + dy),
+            (Some((dx, dy)), Said::Zoom(by, x, y)) => Said::Zoom(by, x + dx, y + dy),
+            // Pressed somewhere that is neither a menu nor their window.
+            (Some(_), Said::Close) => return self.dismiss_popups(at),
+            (Some(_), said @ (Said::Moved(..) | Said::Touch(_) | Said::Leave | Said::Button(..) | Said::Wheel(..))) => said,
+            // Its size and scale are its app's, and the keyboard the
+            // window's under it.
+            (Some(_), _) => return,
         };
         match said {
             Said::Configure(w, h) => {
                 if w > 0 && h > 0 {
+                    self.windows[at].told = Some((w as i32, h as i32));
+                    self.turned_screen((w as i32, h as i32));
                     let toplevel = match self.windows[at].toplevel.clone() {
                         Shell::Xdg(toplevel) => toplevel,
                         Shell::X11(window) => {
@@ -632,7 +797,7 @@ impl State {
                             return;
                         }
                     };
-                    let size = crate::x11::given((w as i32, h as i32), self.windows[at].fixed);
+                    let size = self.points_told((w as i32, h as i32), self.windows[at].fixed);
                     self.windows[at].wanted = Some((size, std::time::Instant::now()));
                     toplevel.with_pending_state(|state| state.size = Some(size.into()));
                     if toplevel.is_initial_configure_sent() {
@@ -642,17 +807,29 @@ impl State {
                     }
                 }
             }
+            Said::Scale(scale) => self.rescale(scale),
             Said::Focus(focused) => self.focus(at, focused),
             Said::Key(name, down) => self.key(at, &name, down),
             Said::Text(text) => self.text(at, &text),
             Said::Pointer(x, y) => {
-                if !self.turned_to(at, x, y) {
+                self.pointed = Some(key);
+                self.x11_pulled_to(at, x, y);
+                if !self.dragged_to(at, x, y) && !self.turned_to(at, x, y) {
                     self.motion(at, x, y);
                 }
             }
             Said::Moved(by, raw) => self.turned(at, by, raw),
-            Said::Touch(touching) => self.hold.touching = touching,
+            Said::Touch(touching) => {
+                self.hold.touching = touching;
+                if touching {
+                    self.fingers();
+                }
+            }
+            // It may have come to a menu, or from one, before this was said.
+            Said::Leave if self.drag_left_window(at) => {}
+            Said::Leave if self.pointed != Some(key) => {}
             Said::Leave => {
+                self.pointed = None;
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = self.time();
                 let pointer = self.pointer.clone();
@@ -663,6 +840,15 @@ impl State {
             Said::Button(button, down) => {
                 self.end_pinch();
                 self.hold.pressed = down;
+                if let Some(code) = keys::button(button) {
+                    self.buttons.retain(|(_, b)| *b != code);
+                    if down {
+                        self.buttons.push((key, code));
+                    }
+                }
+                if button == 1 && !down && (self.x11_pull_ends() || self.drag_let_go()) {
+                    return;
+                }
                 self.button(at, button, down)
             }
             Said::Zoom(by, x, y) => {
@@ -714,6 +900,7 @@ impl State {
             Said::Close => {
                 if let Some(pid) = self.windows[at].pid {
                     self.ending.asked(pid);
+                    self.not_quit(pid);
                 }
                 self.windows[at].toplevel.close()
             }
@@ -757,31 +944,14 @@ impl State {
             let keyboard = self.keyboard.clone();
             keyboard.set_focus(self, target, serial);
         } else {
-            // Every key let go of: the window manager has the keyboard now,
-            // and would never say so.
-            // Those pressed as Command's were sent as others.
-            self.windows[at].command = false;
-            let mut held = std::mem::take(&mut self.windows[at].held);
-            for (code, key, with) in std::mem::take(&mut self.windows[at].commanded) {
-                held.retain(|&c| c != code);
-                held.push(key);
-                held.extend(with.into_iter().rev());
-            }
-            let time = self.time();
+            self.keys_up(at);
             let keyboard = self.keyboard.clone();
-            for code in held {
-                keyboard.input::<(), _>(
-                    self,
-                    (code + 8).into(),
-                    smithay::backend::input::KeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
             self.dismiss_popups(at);
             if self.keyboard.current_focus().is_some_and(|f| self.window_of(&f) == Some(at)) {
                 keyboard.set_focus(self, None, serial);
+                // Smithay says where the keyboard comes, not that it goes.
+                self.typing.focus(None);
+                self.say_typing();
             }
         }
     }
@@ -805,6 +975,11 @@ impl State {
         let Some(code) = keys::code(name) else {
             return;
         };
+        // Copied elsewhere since this window had the keyboard, which it
+        // need not have lost: by a command, or chosen in the history.
+        if down && keys::pastes(code, self.windows[at].command, &self.windows[at].held) {
+            self.take_clipboard();
+        }
         if keys::is_super(code) {
             self.windows[at].command = down;
             return;
@@ -822,9 +997,39 @@ impl State {
                 return;
             }
         }
-        if down && self.windows[at].command && !keys::is_modifier(code) {
+        // Option, which the app thinks is up already.
+        if !down && self.windows[at].lifted.contains(&code) {
+            self.windows[at].lifted.retain(|&c| c != code);
+            return;
+        }
+        // With Option held, only a word's keys come as Command's.
+        let option = |c: &u32| keys::is_option(*c);
+        let window = &self.windows[at];
+        if down && window.command && (window.held.iter().any(option) || !window.lifted.is_empty()) {
+            if window.held.contains(&code) {
+                return;
+            }
+            if let Some(chord) = keys::word_as(code, window.terminal) {
+                // Ctrl first: Alt pressed and let go of alone is a menu bar.
+                let with = self.press_with(at, chord.with);
+                let window = &mut self.windows[at];
+                let up: Vec<u32> = window.held.extract_if(.., |c| keys::is_option(*c)).collect();
+                window.held.push(code);
+                window.lifted.extend(&up);
+                for option in up {
+                    self.send_key(option, false);
+                }
+                self.send_key(chord.key, true);
+                self.windows[at].commanded.push((code, chord.key, with));
+                return;
+            }
+        } else if down && self.windows[at].command && !keys::is_modifier(code) {
             // Held down: the app repeats it itself.
             if self.windows[at].held.contains(&code) {
+                return;
+            }
+            // Quits the app, whatever its own key for that is.
+            if code == keys::Q && !self.windows[at].held.iter().any(|&c| keys::is_modifier(c)) && !self.quit(at) {
                 return;
             }
             if let Some(chord) = keys::command_as(code, self.windows[at].terminal) {
@@ -841,6 +1046,12 @@ impl State {
                 self.send_key(chord.key, true);
                 self.windows[at].commanded.push((code, chord.key, with));
                 return;
+            }
+        }
+        if down && !keys::is_modifier(code) {
+            for option in std::mem::take(&mut self.windows[at].lifted) {
+                self.windows[at].held.push(option);
+                self.send_key(option, true);
             }
         }
         let held = &mut self.windows[at].held;
@@ -866,13 +1077,17 @@ impl State {
             return;
         }
         let keyboard = self.keyboard.clone();
-        let keys: Vec<(u32, &'static [u32])> = keyboard.with_xkb_state(self, |context| {
+        let keys: Vec<Result<(u32, &'static [u32]), char>> = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             // Safety: the keymap is only read here, while the lock is held.
             let keymap = unsafe { xkb.keymap() };
-            text.chars().filter_map(|c| keys::find(keymap, c)).collect()
+            text.chars().map(|c| keys::find(keymap, c).ok_or(c)).collect()
         });
-        for (code, with) in keys {
+        // Emoji are several characters that belong together.
+        if keys.iter().any(Result::is_err) && self.typing.put(text) {
+            return;
+        }
+        for (code, with) in keys.into_iter().flatten() {
             for &modifier in with {
                 self.send_key(modifier, true);
             }
@@ -884,7 +1099,7 @@ impl State {
         }
     }
 
-    fn send_key(&mut self, code: u32, down: bool) {
+    pub(crate) fn send_key(&mut self, code: u32, down: bool) {
         let state = if down {
             smithay::backend::input::KeyState::Pressed
         } else {
@@ -902,42 +1117,33 @@ impl State {
         );
     }
 
-    /// The surface under (`x`, `y`) of window `at`'s frame, and where its
-    /// top left is in the frame.
-    fn under(&self, at: usize, x: f64, y: f64) -> Option<(WlSurface, Point<i32, Logical>)> {
+    /// The surface under (`x`, `y`) of window `at`, in its points, and where
+    /// its top left is.
+    pub(crate) fn surface_under(&self, at: usize, x: f64, y: f64) -> Option<(WlSurface, Point<i32, Logical>)> {
         let window = &self.windows[at];
         let point = Point::<f64, Logical>::from((x, y));
-        for (surface, origin, rect) in window.placed_popups.iter().rev() {
-            if rect.to_f64().contains(point) {
-                return Some((surface.clone(), *origin));
+        for popup in window.placed_popups.iter().rev() {
+            if let Some(found) = taking(&popup.surface, popup.origin, point) {
+                return Some(found);
             }
         }
         let root = window.toplevel.wl_surface()?;
         let g = compose::geometry(&root);
-        for (surface, origin) in compose::placed(&root, (-g.loc.x, -g.loc.y).into()).into_iter().rev() {
-            let size = with_states(&surface, |states| {
-                states
-                    .data_map
-                    .get::<SurfacePixels>()
-                    .map(|p| {
-                        let p = p.borrow();
-                        (p.w as i32, p.h as i32)
-                    })
-                    .unwrap_or((0, 0))
-            });
-            if Rectangle::<i32, Logical>::new(origin, size.into()).to_f64().contains(point) {
-                return Some((surface, origin));
-            }
-        }
-        None
+        taking(&root, (-g.loc.x, -g.loc.y).into(), point)
     }
 
-    fn motion(&mut self, at: usize, x: f64, y: f64) {
-        let focus = self
-            .under(at, x, y)
-            .map(|(surface, origin)| (surface, origin.to_f64()));
-        self.under = Some(self.windows[at].key);
+    /// The pointer is at (`x`, `y`) of window `at`, in the screen's pixels.
+    pub(crate) fn motion(&mut self, at: usize, x: f64, y: f64) {
         self.hold.at = (x, y);
+        let unit = self.unit(at);
+        let (x, y) = (x / unit, y / unit);
+        let focus = self
+            .surface_under(at, x, y)
+            .map(|(surface, origin)| (surface, origin.to_f64()));
+        if self.touch.down {
+            return self.finger_moved(focus, (x, y));
+        }
+        self.under = Some(self.windows[at].key);
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.time();
         let pointer = self.pointer.clone();
@@ -948,11 +1154,12 @@ impl State {
     fn button(&mut self, at: usize, button: i64, down: bool) {
         // A click outside a menu that has the keyboard closes the menus.
         if down && !self.windows[at].grabbing.is_empty() {
-            let location = self.pointer.current_location();
+            let unit = self.unit(at);
+            let location = Point::<f64, Logical>::from((self.hold.at.0 / unit, self.hold.at.1 / unit));
             let inside = self.windows[at]
                 .placed_popups
                 .iter()
-                .any(|(_, _, rect)| rect.to_f64().contains(location));
+                .any(|popup| popup.rect.to_f64().contains(location));
             if !inside {
                 self.dismiss_popups(at);
                 return;
@@ -961,6 +1168,12 @@ impl State {
         let Some(code) = keys::button(button) else {
             return;
         };
+        if down {
+            self.pressed_at(at, self.hold.at.1);
+        }
+        if button == 1 && self.finger(at, down) {
+            return;
+        }
         let state = if down {
             smithay::backend::input::ButtonState::Pressed
         } else {
@@ -981,6 +1194,20 @@ impl State {
         window.grabbing.clear();
         window.placed_popups.clear();
         window.dirty = true;
+        // The keyboard is the window's again: the app destroys the menu
+        // only once it is gone from here (`popup_destroyed`).
+        if window.focused && matches!(window.toplevel, Shell::Xdg(_)) {
+            let (target, keyboard) = (self.keyboard_target(at), self.keyboard.clone());
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+        let window = &self.windows[at];
+        // X11's are told by the keyboard going, and it is back at once.
+        if let Shell::X11(shown) = window.toplevel.clone() {
+            if window.focused && !window.x11_popups.is_empty() {
+                self.x11.unfocus(&shown);
+                self.x11.focus(&shown);
+            }
+        }
     }
 
     // ---- X11 windows (`x11.rs`) -------------------------------------------
@@ -995,50 +1222,66 @@ impl State {
     }
 
     /// An X11 window asked to be shown: a window here, at the size it
-    /// asked for until the window manager says one. A menu or a list
-    /// that is not override-redirect (`is_popup`) is drawn in the window
-    /// of its app's it is over.
+    /// asked for until the window manager says one. A menu or a tooltip
+    /// that is not override-redirect (`x11::over_window`) is shown over the
+    /// window of its app's it is for, as those that are.
     pub(crate) fn x11_shown(&mut self, window: X11Surface) {
         if self.x11_has(&window) {
             return;
         }
-        if window.is_popup() && self.x11_owner(&window).is_some() {
+        if crate::x11::over_window(&window) && self.x11_owner(&window).is_some() {
             self.x11_popup(window);
             return;
         }
         // Asked again with each window: the screen may have been turned,
         // or be another by now.
         if let Some((screen, scale)) = self.display.screen() {
-            (self.screen, self.scale) = (screen, scale);
+            self.screen = screen;
+            self.rescale(scale);
         }
+        self.x11.read_first(&window);
         let size = crate::x11::first_size(window.geometry(), FIRST_SIZE);
         let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
-        let title = window.title();
-        let fixed = (!crate::x11::resizable(&window)).then_some(size);
-        let Some(key) = self.open_sized(&title, size, fixed.is_some()) else {
-            let _ = window.close();
-            return;
-        };
+        let title = plain(&window.title());
         // The app's process, as the X server knows it (not the one inside
         // a Flatpak sandbox, which a window may say).
         let pid = window.get_client_pid().ok().map(|pid| pid as i32);
+        // A dialog shown before its window (VLC's question about privacy)
+        // would be made as large as an app's window is.
+        let early = crate::x11::of_another(&window) && !self.is_over(&Shell::X11(window.clone()), pid);
+        let fixed = (early || !crate::x11::resizable(&window)).then_some(size);
+        let points = if fixed.is_some() { crate::x11::points(size, self.scale) } else { size };
+        let told = self.title_opening(&Shell::X11(window.clone()), pid, &title);
+        let Some(key) = self.open_sized(&told, points, fixed.is_some()) else {
+            let _ = window.close();
+            return;
+        };
         if let Some(pid) = pid {
             self.ending.opened(pid);
         }
         let mut shown = Window::new(key, Shell::X11(window.clone()), pid);
         shown.title = title;
         shown.fixed = fixed;
+        shown.covering = size.0 >= self.screen.0 && size.1 >= self.screen.1;
         self.windows.push(shown);
+        self.say_children(self.windows.len() - 1);
         self.x11_named(&window);
         self.fit_screen();
+        let first = crate::x11::first(&window);
+        if first.fullscreen {
+            self.x11_fullscreen(window, true);
+        } else if first.maximised {
+            self.asked(&Shell::X11(window), Asked::Zoom);
+        }
     }
 
-    /// A window of the display server's for an app's of `size` pixels.
-    /// One of a `fixed` size is asked for in points, so that it is shown
-    /// in as many pixels as its app draws; another is as large as its
-    /// numbers say in points, the app being asked to fill it.
-    fn open_sized(&mut self, title: &str, size: (i32, i32), fixed: bool) -> Option<u64> {
-        let (w, h) = if fixed { crate::x11::points(size, self.scale) } else { size };
+    /// A window of the display server's for an app's, of `size` points: an
+    /// X11 app's of a `fixed` size is as many as its pixels are, and any
+    /// other X11 app's as many as its numbers say, the app being asked to
+    /// fill it.
+    fn open_sized(&mut self, title: &str, (w, h): (i32, i32), fixed: bool) -> Option<u64> {
+        // For the files dragged over it.
+        self.display.follow();
         self.display.open(title, w as i64, h as i64, !fixed)
     }
 
@@ -1050,13 +1293,33 @@ impl State {
         let Some(at) = self.x11_at(window) else {
             return;
         };
-        let fixed = (!crate::x11::resizable(window)).then_some(size);
+        // One fixed as it was shown before its window (`x11_shown`) stays so.
+        let fixed = (crate::x11::of_another(window) || !crate::x11::resizable(window)).then_some(size);
         let same = self.windows[at].fixed == fixed;
         if self.windows[at].fixed.is_none() || same || window.is_fullscreen() || size.0 <= 0 || size.1 <= 0 {
             let _ = window.configure(None);
             return;
         }
-        if !self.reopen(at, size, fixed) {
+        self.x11_reopen(at, window, size, fixed);
+    }
+
+    /// The app of an X11 window that was opened as one of any size now
+    /// fixes it at `size`: shown so, where it is another than it has. One
+    /// that fixes the size it was given keeps its window.
+    pub(crate) fn x11_fixed(&mut self, window: &X11Surface, size: (i32, i32)) {
+        let has = window.geometry().size;
+        let Some(at) = self.x11_at(window).filter(|at| self.windows[*at].fixed.is_none()) else {
+            return;
+        };
+        if window.is_fullscreen() || crate::x11::given((has.w, has.h), Some(size)) == size {
+            return;
+        }
+        self.x11_reopen(at, window, size, Some(size));
+    }
+
+    fn x11_reopen(&mut self, at: usize, window: &X11Surface, size: (i32, i32), fixed: Option<(i32, i32)>) {
+        let points = if fixed.is_some() { crate::x11::points(size, self.scale) } else { size };
+        if !self.reopen(at, points, fixed) {
             return;
         }
         let _ = window.configure(Rectangle::new((0, 0).into(), size.into()));
@@ -1065,45 +1328,56 @@ impl State {
     }
 
     /// Window `at` shown in another of the display server's, of `size`
-    /// pixels, `fixed` or not. False where it would give none.
+    /// points, `fixed` or not. False where it would give none.
     fn reopen(&mut self, at: usize, size: (i32, i32), fixed: Option<(i32, i32)>) -> bool {
-        let title = self.windows[at].title.clone();
+        let window = &self.windows[at];
+        let (shell, pid, title) = (window.toplevel.clone(), window.pid, window.title.clone());
+        let title = self.title_opening(&shell, pid, &title);
         let Some(key) = self.open_sized(&title, size, fixed.is_some()) else {
             return false;
         };
+        // Its menus' windows are over the one that goes.
+        self.close_popups(at);
         let shown = &mut self.windows[at];
         let before = std::mem::replace(&mut shown.key, key);
         shown.fixed = fixed;
         // Said of the window before, or drawn for it.
         shown.own_frame = None;
-        shown.frame = None;
-        shown.layout.clear();
+        shown.reading = None;
+        shown.app = None;
+        shown.picture.forget();
+        shown.told = None;
         shown.shared.clear();
         shown.shared_on = false;
         shown.dirty = true;
-        self.display.close(before);
+        self.close_shown(before);
+        self.say_children(at);
         true
     }
 
     /// A Wayland app's window, its first commit made: opened at the size it
-    /// fixed, where it did, and otherwise at one the window manager then
-    /// says its own of.
-    fn xdg_opened(&mut self, coming: Coming) {
+    /// fixed, where it did, and otherwise at `first`, which the window
+    /// manager then says its own of.
+    fn xdg_opened(&mut self, coming: Coming, first: (i32, i32)) {
         let surface = coming.surface;
         if let Some((screen, scale)) = self.display.screen() {
-            (self.screen, self.scale) = (screen, scale);
+            self.screen = screen;
+            self.rescale(scale);
         }
         let fixed = fixed_size(surface.wl_surface());
         let title = title_of(&surface);
-        let Some(key) = self.open_sized(&title, fixed.unwrap_or(FIRST_SIZE), fixed.is_some()) else {
-            surface.send_close();
-            return;
-        };
         let pid = surface
             .wl_surface()
             .client()
             .and_then(|client| client.get_credentials(&self.dh).ok())
             .map(|credentials| credentials.pid);
+        let told = self.title_opening(&Shell::Xdg(surface.clone()), pid, &title);
+        let least = crate::frames::least(&Shell::Xdg(surface.clone()), self.scale);
+        let size = fixed.unwrap_or((first.0.max(least.0), first.1.max(least.1)));
+        let Some(key) = self.open_sized(&told, size, fixed.is_some()) else {
+            surface.send_close();
+            return;
+        };
         if let Some(pid) = pid {
             self.ending.opened(pid);
         }
@@ -1111,6 +1385,7 @@ impl State {
         window.title = title;
         window.fixed = fixed;
         self.windows.push(window);
+        self.tell_least(self.windows.len() - 1);
         self.app_id_changed(surface.clone());
         if let Some(size) = fixed {
             surface.with_pending_state(|state| state.size = Some(size.into()));
@@ -1128,6 +1403,10 @@ impl State {
     /// A Wayland app that fixes its window's size only once it is open, or
     /// another, or none any more: shown in another, as an X11 one is
     /// (`x11_resized`).
+    ///
+    /// Another size than it draws is waited for: GTK 3 fixes its window at
+    /// one too large by its shadow for a moment, and the window was shown in
+    /// another and back (GIMP's welcome).
     fn xdg_refixed(&mut self, surface: &WlSurface) {
         let Some(at) = self.windows.iter().position(|w| matches!(&w.toplevel, Shell::Xdg(t) if t.wl_surface() == surface))
         else {
@@ -1140,11 +1419,18 @@ impl State {
         let told = toplevel.with_pending_state(|state| {
             (!state.states.contains(xdg_toplevel::State::Fullscreen)).then_some(state.size)
         });
+        let drawn = compose::geometry(surface).size;
+        if before.is_some() && before != fixed && fixed.is_some_and(|size| size != (drawn.w, drawn.h)) {
+            if self.windows[at].refixing.get_or_insert_with(Instant::now).elapsed() < REFIXED {
+                return;
+            }
+        }
+        self.windows[at].refixing = None;
         // Not while it fills the screen, nor for the size it has already.
         let Some(told) = told.filter(|_| before != fixed) else {
             return;
         };
-        let told = told.map(|size| (size.w, size.h));
+        let told: Option<(i32, i32)> = told.map(|size| (size.w, size.h));
         if before.is_none() && told == fixed {
             return;
         }
@@ -1161,6 +1447,18 @@ impl State {
         toplevel.send_configure();
     }
 
+    /// A window became `size`, which the screen as last heard of has no
+    /// room for: it was turned, or is another.
+    fn turned_screen(&mut self, size: (i32, i32)) {
+        if size.0 <= self.screen.0 && size.1 <= self.screen.1 {
+            return;
+        }
+        if let Some((screen, _)) = self.display.screen().filter(|(screen, _)| *screen != self.screen) {
+            self.screen = screen;
+            self.fit_screen();
+        }
+    }
+
     /// Tell apps of a screen as large as the real one, or as the largest
     /// X11 window where that is larger. X keeps the pointer within its
     /// screen, and every X11 window is at that screen's corner: in one
@@ -1175,7 +1473,7 @@ impl State {
         if before == Some(mode) {
             return;
         }
-        self.output.change_current_state(Some(mode), None, None, None);
+        self.tell_output(mode);
         self.output.set_preferred(mode);
         if let Some(before) = before {
             self.output.delete_mode(before);
@@ -1196,19 +1494,31 @@ impl State {
                 return found;
             }
         }
-        self.windows
-            .iter()
-            .position(|w| w.focused && is_x11(w))
-            .or_else(|| self.windows.iter().rposition(is_x11))
+        // Its app's own, before another's.
+        let pid = window.get_client_pid().ok().map(|pid| pid as i32);
+        let own = |w: &Window| is_x11(w) && pid.is_some() && w.pid == pid;
+        let windows = || self.windows.iter();
+        windows()
+            .position(|w| w.focused && own(w))
+            .or_else(|| windows().rposition(own))
+            .or_else(|| windows().position(|w| w.focused && is_x11(w)))
+            .or_else(|| windows().rposition(is_x11))
     }
 
-    /// An X11 window over another shown: drawn in that one's window.
+    /// An X11 window its app places itself shown: over the one it is for.
+    /// With none to be over it is the app's window: a picture shown while
+    /// it starts, a game as large as the screen.
     pub(crate) fn x11_popup(&mut self, window: X11Surface) {
         let Some(at) = self.x11_owner(&window) else {
+            let size = window.geometry().size;
+            if size.w >= ALONE && size.h >= ALONE {
+                self.x11_shown(window);
+            }
             return;
         };
         if !self.windows[at].x11_popups.contains(&window) {
             self.windows[at].x11_popups.push(window);
+            self.x11_popup_opens(at);
         }
         self.windows[at].dirty = true;
     }
@@ -1217,8 +1527,7 @@ impl State {
     /// longer drawn.
     pub(crate) fn x11_gone(&mut self, window: &X11Surface) {
         if let Some(at) = self.x11_at(window) {
-            let gone = self.windows.remove(at);
-            self.display.close(gone.key);
+            self.close_window(at);
             self.fit_screen();
             return;
         }
@@ -1246,22 +1555,12 @@ impl State {
         let Some(at) = self.x11_at(window) else {
             return;
         };
-        let key = self.windows[at].key;
-        let title = window.title();
+        let title = plain(&window.title());
         if self.windows[at].title != title {
-            self.windows[at].title = title.clone();
-            self.display.set_title(key, &title);
+            self.windows[at].title = title;
+            self.say_title(at);
         }
-        let (class, instance) = (window.class(), window.instance());
-        let pid = self.windows[at].pid;
-        let app = crate::apps::of_window(&class)
-            .or_else(|| crate::apps::of_window(&instance))
-            .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
-        match app {
-            Some(app) => self.display.set_app(key, &app.id, &app.name),
-            None if !class.is_empty() => self.display.set_app(key, &class, &crate::apps::name_from(&class)),
-            None => {}
-        }
+        self.say_app(at, &[window.class(), window.instance()]);
     }
 
     pub(crate) fn x11_fullscreen(&mut self, window: X11Surface, on: bool) {
@@ -1286,7 +1585,7 @@ impl State {
 
     /// Each window something changed in, drawn again and shown.
     pub fn present(&mut self) {
-        let time = self.time();
+        self.show_cursor();
         for at in 0..self.windows.len() {
             if !self.windows[at].dirty {
                 continue;
@@ -1299,7 +1598,8 @@ impl State {
             if g.size.w <= 0 || g.size.h <= 0 {
                 continue;
             }
-            let (w, h) = (g.size.w as usize, g.size.h as usize);
+            let unit = self.unit(at);
+            let (w, h) = (compose::pixels_in(g.size.w, unit) as usize, compose::pixels_in(g.size.h, unit) as usize);
             // Its frame, the app's or the window manager's, as it is shown.
             let own = match &self.windows[at].toplevel {
                 Shell::Xdg(_) => {
@@ -1308,113 +1608,59 @@ impl State {
                     });
                     draws_own_frame(false, said, false)
                 }
-                Shell::X11(window) => draws_own_frame(true, None, window.is_decorated()),
+                Shell::X11(window) => draws_own_frame(true, None, window.is_decorated() || window.is_override_redirect()),
             };
-            if self.windows[at].own_frame != Some(own) {
-                self.windows[at].own_frame = Some(own);
-                let key = self.windows[at].key;
-                self.display.set_own_frame(key, own);
-            }
             let mut drawn = compose::placed(&root, (-g.loc.x, -g.loc.y).into());
-            // The popups, each from where its parent's window is.
-            let mut placed: Vec<(WlSurface, Point<i32, Logical>, Rectangle<i32, Logical>)> = Vec::new();
-            for popup in self.windows[at].popups.clone() {
-                let rect = with_states(popup.wl_surface(), |states| {
-                    states
-                        .data_map
-                        .get::<XdgPopupSurfaceData>()
-                        .map(|d| d.lock().unwrap().current.geometry)
-                        .unwrap_or_default()
-                });
-                let parent_origin = popup
-                    .get_parent_surface()
-                    .and_then(|parent| placed.iter().find(|(s, _, _)| *s == parent).map(|(_, _, r)| r.loc))
-                    .unwrap_or_default();
-                let own = compose::geometry(popup.wl_surface());
-                let rect = Rectangle::new(parent_origin + rect.loc, rect.size);
-                let origin = rect.loc - own.loc;
-                drawn.extend(compose::placed(popup.wl_surface(), origin));
-                placed.push((popup.wl_surface().clone(), origin, rect));
+            // The popups, in windows of their own, or here.
+            let placed = self.popups_placed(at);
+            let apart = self.windows[at].room.is_some();
+            if apart || !self.windows[at].over.is_empty() {
+                self.show_popups(at, &placed);
             }
-            // An X11 app's, where each is on the X screen against its window.
-            if let Shell::X11(window) = &self.windows[at].toplevel {
-                let on_screen = window.geometry();
-                for popup in self.windows[at].x11_popups.clone() {
-                    let Some(surface) = popup.wl_surface() else {
-                        continue;
-                    };
-                    let rect = crate::x11::over(popup.geometry(), on_screen);
-                    drawn.extend(compose::placed(&surface, rect.loc));
-                    placed.push((surface, rect.loc, rect));
+            if !apart {
+                for popup in &placed {
+                    drawn.extend(compose::placed(&popup.surface, popup.origin));
                 }
             }
             self.windows[at].placed_popups = placed;
-
-            // What to draw again: all of it when anything moved, came,
-            // went or changed size; else what the apps said changed.
-            let layout: Vec<_> = drawn.iter().map(|(s, p)| (s.clone(), *p, compose::size_of(s))).collect();
+            let drawn: Vec<_> = drawn
+                .into_iter()
+                .map(|(surface, at)| (surface.clone(), compose::target(&surface, at, unit)))
+                .collect();
 
             // Straight from the app's GPU buffer, uncopied: a window that
             // is one surface drawn on the chip, with nothing over it.
-            let alone = drawn.iter().filter(|(s, _)| compose::size_of(s) != (0, 0)).count() == 1;
-            let through = (self.gpu_on
-                && !self.windows[at].gpu_failed
-                && self.windows[at].popups.is_empty()
-                && self.windows[at].x11_popups.is_empty()
-                && alone
-                && g.loc == (0, 0).into())
-            .then(|| compose::gpu_buffer(&root))
-            .flatten()
-            .filter(|(dmabuf, _)| crate::gpu::size(dmabuf) == (w, h));
+            let alone = drawn.iter().filter(|(_, target)| !target.area.is_empty()).count() == 1;
+            let through = (self.gpu_on && !self.windows[at].gpu_failed && alone && g.loc == (0, 0).into())
+                .then(|| compose::gpu_buffer(&root, unit))
+                .flatten()
+                .filter(|(dmabuf, _)| crate::gpu::size(dmabuf) == (w, h));
             if let Some((dmabuf, buffer)) = through {
-                if self.show_from_gpu(at, dmabuf, buffer, w, h) {
+                // A menu over it changed, and not the window.
+                let still = self.windows[at].shared_on && !compose::has_changed(&root);
+                if still || self.show_from_gpu(at, dmabuf.clone(), buffer, w, h) {
+                    self.frame_drawn(at, own, (w, h), Some(&dmabuf));
                     compose::passed(&root);
-                    let window = &mut self.windows[at];
                     // Drawn whole, the next time it is drawn here.
-                    window.frame = None;
-                    window.layout = layout;
+                    self.windows[at].picture.forget();
                     for (surface, _) in &drawn {
                         compose::release(surface);
                     }
-                    self.frame_done(at, root, time);
+                    self.frame_done(at, root);
                     continue;
                 }
                 self.windows[at].gpu_failed = true;
                 eprintln!("saule-wayland: the display server did not take an app's GPU buffers: its window is drawn here");
             }
             // Drawn here: what was drawn on the chip is read first.
-            for (surface, _) in &drawn {
-                compose::read_gpu(surface);
-            }
             let window = &mut self.windows[at];
             window.shared_on = false;
-            let (mut frame, kept) = match window.frame.take() {
-                Some(frame) if (frame.w, frame.h) == (w, h) => (frame, true),
-                _ => (Frame::new(w, h), false),
-            };
-            let fresh = !kept || window.layout != layout;
-            let mut area = None::<compose::Area>;
-            for (surface, origin) in &drawn {
-                if let Some(changed) = compose::take_changed(surface, *origin) {
-                    area = Some(area.map_or(changed, |a| a.union(changed)));
-                }
-            }
-            let area = if fresh { Some(frame.whole()) } else { area.map(|a| a.within(frame.whole())) };
-            window.layout = layout;
-            if let Some(area) = area.filter(|a| !a.is_empty()) {
-                frame.clear(area);
-                for (surface, origin) in &drawn {
-                    frame.draw(surface, *origin, area);
-                }
-                let key = window.key;
+            if let (Some(area), Some(frame)) = (window.picture.draw(drawn, (w, h), false), &window.picture.frame) {
                 let whole = area == frame.whole();
-                self.display.show(key, &frame.data, w, h, (!whole).then_some(area));
+                self.display.show(window.key, &frame.data, w, h, (!whole).then_some(area));
             }
-            self.windows[at].frame = Some(frame);
-            for (surface, _) in &drawn {
-                compose::release(surface);
-            }
-            self.frame_done(at, root, time);
+            self.frame_drawn(at, own, (w, h), None);
+            self.frame_done(at, root);
         }
     }
 
@@ -1447,31 +1693,30 @@ impl State {
     }
 
     /// Window `at` was drawn: each of its surfaces may draw its next frame.
-    fn frame_done(&mut self, at: usize, root: WlSurface, time: u32) {
-        {
-            let mut surfaces = vec![root];
-            surfaces.extend(self.windows[at].popups.iter().map(|p| p.wl_surface().clone()));
-            surfaces.extend(self.windows[at].x11_popups.iter().filter_map(|p| p.wl_surface()));
-            for surface in surfaces {
-                with_surface_tree_downward(
-                    &surface,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |_, states, _| {
-                        for callback in states
-                            .cached_state
-                            .get::<SurfaceAttributes>()
-                            .current()
-                            .frame_callbacks
-                            .drain(..)
-                        {
-                            callback.done(time);
-                        }
-                    },
-                    |_, _, _| true,
-                );
-            }
+    fn frame_done(&mut self, at: usize, root: WlSurface) {
+        let window = &self.windows[at];
+        let mut surfaces = vec![root];
+        surfaces.extend(window.popups.iter().map(|p| p.wl_surface().clone()));
+        surfaces.extend(window.x11_popups.iter().filter_map(|p| p.wl_surface()));
+        for surface in surfaces {
+            self.surface_drawn(&surface);
         }
+    }
+
+    /// `surface` was drawn, and what is in it: its app may draw the next.
+    pub(crate) fn surface_drawn(&self, surface: &WlSurface) {
+        let time = self.time();
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| {
+                for callback in states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.drain(..) {
+                    callback.done(time);
+                }
+            },
+            |_, _, _| true,
+        );
     }
 }
 
@@ -1479,22 +1724,38 @@ impl State {
 /// its buffer back.
 fn take_buffer(surface: &WlSurface) {
     with_states(surface, |states| {
-        let (assignment, damage) = {
+        let (assignment, scale, damage) = {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let current = attributes.current();
-            let damage: Vec<Area> = current
+            // Taken out: what is left there is added to by every commit after.
+            let damage: Vec<(bool, Area)> = current
                 .damage
-                .iter()
+                .drain(..)
                 .map(|d| match d {
-                    Damage::Surface(r) => Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h),
-                    Damage::Buffer(r) => Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h),
+                    Damage::Surface(r) => (false, Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h)),
+                    Damage::Buffer(r) => (true, Area::of(r.loc.x, r.loc.y, r.size.w, r.size.h)),
                 })
                 .collect();
-            (current.buffer.take(), damage)
+            (current.buffer.take(), current.buffer_scale, damage)
         };
         states.data_map.insert_if_missing(SurfacePixels::default);
         let pixels = states.data_map.get::<SurfacePixels>().expect("just inserted");
-        let said = damage.iter().fold(None, |all: Option<Area>, a| Some(all.map_or(*a, |b| b.union(*a))));
+        pixels.borrow_mut().scale = scale;
+        // In the buffer's pixels, `(w, h)` of them, whichever it was said in.
+        let view = *states.cached_state.get::<smithay::wayland::viewporter::ViewportCachedState>().current();
+        let said = |(w, h): (usize, usize)| {
+            damage.iter().fold(None, |all: Option<Area>, (own, area)| {
+                let area = match (own, view.size()) {
+                    (true, _) => *area,
+                    (false, None) => area.times((f64::from(scale), f64::from(scale))),
+                    (false, Some(size)) if view.src.is_none() && size.w > 0 && size.h > 0 => {
+                        area.times((w as f64 / f64::from(size.w), h as f64 / f64::from(size.h)))
+                    }
+                    (false, Some(_)) => Area::of(0, 0, w as i32, h as i32),
+                };
+                Some(all.map_or(area, |b| b.union(area)))
+            })
+        };
         match assignment {
             // Drawn on the app's chip: the buffer is kept, not read — it
             // may go to the display server as it is (`present`).
@@ -1506,7 +1767,7 @@ fn take_buffer(surface: &WlSurface) {
                 let mut p = pixels.borrow_mut();
                 let whole = Area::of(0, 0, w as i32, h as i32);
                 let same = p.w == w && p.h == h && p.data.len() == w * h;
-                let changed = match said {
+                let changed = match said((w, h)) {
                     Some(area) if same => area.within(whole),
                     _ => whole,
                 };
@@ -1527,7 +1788,7 @@ fn take_buffer(surface: &WlSurface) {
                     }
                 }
                 drop(p);
-                ensure_viewport_valid(states, (w as i32, h as i32).into());
+                ensure_viewport_valid(states, (w as i32 / scale.max(1), h as i32 / scale.max(1)).into());
             }
             Some(BufferAssignment::NewBuffer(buffer)) => {
                 // From the chip to memory: what was drawn there is behind.
@@ -1555,7 +1816,7 @@ fn take_buffer(surface: &WlSurface) {
                     // are the size they were; else all of them.
                     let same = p.w == w && p.h == h && p.data.len() == w * h && !p.behind;
                     p.behind = false;
-                    let changed = match said {
+                    let changed = match said((w, h)) {
                         Some(area) if same => area.within(whole),
                         _ => whole,
                     };
@@ -1582,7 +1843,7 @@ fn take_buffer(surface: &WlSurface) {
                     if !changed.is_empty() {
                         p.changed = Some(p.changed.map_or(changed, |c| c.union(changed)));
                     }
-                    ensure_viewport_valid(states, (w as i32, h as i32).into());
+                    ensure_viewport_valid(states, (w as i32 / scale.max(1), h as i32 / scale.max(1)).into());
                 });
                 buffer.release();
             }
@@ -1604,6 +1865,10 @@ fn take_buffer(surface: &WlSurface) {
 // ---- Smithay's handlers ------------------------------------------------------
 
 impl CompositorHandler for State {
+    fn new_surface(&mut self, surface: &WlSurface) {
+        self.scale_surface(surface);
+    }
+
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor
     }
@@ -1620,8 +1885,17 @@ impl CompositorHandler for State {
         take_buffer(surface);
         match self.coming.iter().position(|c| c.surface.wl_surface() == surface) {
             Some(at) => {
-                let coming = self.coming.remove(at);
-                self.xdg_opened(coming);
+                let coming = &mut self.coming[at];
+                let chooses = !coming.fullscreen && coming.surface.parent().is_some() && fixed_size(surface).is_none();
+                let drawn = compose::geometry(surface).size;
+                if chooses && !coming.choosing {
+                    coming.choosing = true;
+                    coming.surface.send_configure();
+                } else if !coming.choosing || drawn.w > 0 && drawn.h > 0 {
+                    let first = if coming.choosing { (drawn.w, drawn.h) } else { FIRST_SIZE };
+                    let coming = self.coming.remove(at);
+                    self.xdg_opened(coming, first);
+                }
             }
             None => self.xdg_refixed(surface),
         }
@@ -1649,7 +1923,12 @@ impl CompositorHandler for State {
         }
         if let Some(at) = self.window_of(surface) {
             self.windows[at].dirty = true;
+            if !self.quits.is_empty() {
+                self.quit_drew(self.windows[at].pid, compose::share_changed(surface));
+            }
         }
+        self.cursors.changed(surface);
+        self.drag.moved_icon(surface);
     }
 }
 
@@ -1668,6 +1947,10 @@ impl XdgShellHandler for State {
         &mut self.xdg
     }
 
+    fn client_pong(&mut self, client: smithay::wayland::shell::xdg::ShellClient) {
+        self.quit_ponged(&client);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         surface.with_pending_state(|state| {
             for tiled in [
@@ -1680,15 +1963,15 @@ impl XdgShellHandler for State {
             }
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        self.coming.push(Coming { surface, fullscreen: false, asked: Vec::new() });
+        self.coming.push(Coming { surface, choosing: false, fullscreen: false, asked: Vec::new() });
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
-        if let Some(parent) = surface.get_parent_surface() {
-            if let Some(at) = self.window_of(&parent) {
-                self.windows[at].popups.push(surface);
-            }
+        self.position(&surface, positioner);
+        let parent = surface.get_parent_surface();
+        match parent.and_then(|parent| self.window_of(&parent)) {
+            Some(at) => self.windows[at].popups.push(surface),
+            None => surface.send_popup_done(),
         }
     }
 
@@ -1704,10 +1987,7 @@ impl XdgShellHandler for State {
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
-        surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
-            state.positioner = positioner;
-        });
+        self.position(&surface, positioner);
         surface.send_repositioned(token);
         let _ = surface.send_configure();
     }
@@ -1727,14 +2007,14 @@ impl XdgShellHandler for State {
         self.asked(&Shell::Xdg(surface), Asked::Minimise);
     }
 
-    // Never told it is maximised, an app asks the same each time: the
+    // Never told it is maximised, most apps ask the same each time: the
     // window manager's zoom, in and out.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.asked(&Shell::Xdg(surface), Asked::Zoom);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        self.asked(&Shell::Xdg(surface), Asked::Zoom);
+        self.asked(&Shell::Xdg(surface), Asked::Unzoom);
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
@@ -1744,8 +2024,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.coming.retain(|c| c.surface != surface);
         if let Some(at) = self.windows.iter().position(|w| w.toplevel == Shell::Xdg(surface.clone())) {
-            let window = self.windows.remove(at);
-            self.display.close(window.key);
+            self.close_window(at);
         }
     }
 
@@ -1768,42 +2047,27 @@ impl XdgShellHandler for State {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
-        let app_id = with_states(surface.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|d| d.lock().unwrap().app_id.clone())
-                .unwrap_or_default()
-        });
+        let app_id = app_id(&surface);
         let shell = Shell::Xdg(surface.clone());
-        let Some(key) = self.windows.iter().find(|w| w.toplevel == shell).map(|w| w.key) else {
+        let Some(at) = self.windows.iter().position(|w| w.toplevel == shell) else {
             return;
         };
-        let mut pid = None;
-        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == shell) {
-            window.terminal = keys::is_terminal(&app_id);
-            pid = window.pid;
-        }
-        // An app_id that names no app: the Flathub app it runs in, if it
-        // is one (`apps::flatpak_of`).
-        let app = crate::apps::of_window(&app_id)
-            .or_else(|| pid.and_then(crate::apps::flatpak_of).and_then(|id| crate::apps::of_window(&id)));
-        match app {
-            Some(app) => self.display.set_app(key, &app.id, &app.name),
-            None if !app_id.is_empty() => self.display.set_app(key, &app_id, &crate::apps::name_from(&app_id)),
-            None => {}
-        }
+        self.windows[at].terminal = keys::is_terminal(&app_id);
+        self.say_app(at, &[app_id]);
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
         let title = title_of(&surface);
-        if let Some(window) = self.windows.iter_mut().find(|w| w.toplevel == Shell::Xdg(surface.clone())) {
-            if window.title != title {
-                window.title = title.clone();
-                let key = window.key;
-                self.display.set_title(key, &title);
+        if let Some(at) = self.windows.iter().position(|w| w.toplevel == Shell::Xdg(surface.clone())) {
+            if self.windows[at].title != title {
+                self.windows[at].title = title;
+                self.say_title(at);
             }
         }
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.xdg_parented(surface);
     }
 }
 
@@ -1818,23 +2082,14 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|s| self.dh.get_client(s.id()).ok());
-        set_data_device_focus(&self.dh, seat, client);
+        set_data_device_focus(&self.dh, seat, client.clone());
+        set_primary_focus(&self.dh, seat, client);
+        self.typing.focus(focused);
+        self.say_typing();
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        let Some(key) = self.under else {
-            return;
-        };
-        // Every pointer is one of Saule's (shine's names), so a Linux app
-        // looks like the rest of the system. An app drawing its own image
-        // (`Surface`) gets the arrow: its theme's picture is not shown. One
-        // hiding it (a video player full screen) has none.
-        let name = match image {
-            CursorImageStatus::Named(icon) => keys::cursor_name(icon),
-            CursorImageStatus::Hidden => "none",
-            _ => "arrow",
-        };
-        self.display.set_cursor(key, name);
+        self.cursors.wants(image);
     }
 }
 
@@ -1843,13 +2098,15 @@ impl SelectionHandler for State {
     type SelectionUserData = ();
 
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        if let Some(source) = source.filter(|_| clipboard::is_clipboard(ty)) {
-            self.copied(clipboard::From::Wayland, &source.mime_types());
+        match source {
+            Some(source) if clipboard::is_clipboard(ty) => self.copied(clipboard::From::Wayland, &source.mime_types()),
+            Some(source) => self.marked(clipboard::From::Wayland, source.mime_types()),
+            None => {}
         }
     }
 
-    fn send_selection(&mut self, _ty: SelectionTarget, _mime_type: String, fd: OwnedFd, _seat: Seat<Self>, _: &()) {
-        clipboard::give(self.copied_text(), fd);
+    fn send_selection(&mut self, ty: SelectionTarget, mime: String, fd: OwnedFd, _seat: Seat<Self>, _: &()) {
+        self.paste(clipboard::From::Wayland, ty, mime, fd);
     }
 }
 
@@ -1857,10 +2114,11 @@ impl DataDeviceHandler for State {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device
     }
-}
 
-impl ClientDndGrabHandler for State {}
-impl ServerDndGrabHandler for State {}
+    fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+        self.drag_action(available, preferred)
+    }
+}
 
 impl OutputHandler for State {}
 
@@ -1913,7 +2171,6 @@ delegate_cursor_shape!(State);
 delegate_compositor!(State);
 delegate_shm!(State);
 delegate_xdg_shell!(State);
-delegate_seat!(State);
 delegate_data_device!(State);
 delegate_output!(State);
 delegate_xdg_decoration!(State);

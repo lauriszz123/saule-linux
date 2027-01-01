@@ -24,6 +24,12 @@ use smithay::{delegate_pointer_constraints, delegate_relative_pointer};
 
 use crate::state::State;
 
+/// The titles that say to the window manager that an app has the pointer
+/// held, and no longer: what hides at the screen's edges stays away
+/// meanwhile. No other window's begins with a tab.
+const HOLDS: &str = "\thold\ton";
+const HOLD_ENDS: &str = "\thold\toff";
+
 pub struct Hold {
     _constraints: PointerConstraintsState,
     _relative: RelativePointerManagerState,
@@ -74,10 +80,20 @@ impl State {
         if by != self.hold.by {
             if let Some(before) = std::mem::replace(&mut self.hold.by, by) {
                 self.display.hold_pointer(before, false);
+                self.say_hold(before, HOLD_ENDS);
             }
             if let Some(key) = by {
                 self.display.hold_pointer(key, true);
+                self.say_hold(key, HOLDS);
             }
+        }
+    }
+
+    /// `said` of window `key`, and its own title after it.
+    fn say_hold(&mut self, key: u64, said: &str) {
+        if let Some(at) = self.windows.iter().position(|window| window.key == key) {
+            self.display.set_title(key, said);
+            self.say_title(at);
         }
     }
 
@@ -101,6 +117,9 @@ impl State {
         if self.hold.by != Some(self.windows[at].key) {
             return;
         }
+        let unit = self.unit(at);
+        let points = |(x, y): (f64, f64)| (x / unit, y / unit);
+        let (by, raw) = (points(by), points(raw));
         let pointer = self.pointer.clone();
         // The surface that has the lock, whatever is over it by now.
         let focus = pointer.current_focus().map(|surface| (surface, Point::from((0.0, 0.0))));

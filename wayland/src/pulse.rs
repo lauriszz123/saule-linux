@@ -1,46 +1,46 @@
-//! Sound for Flathub apps (saule-linux#118).
+//! Sound for Linux apps that play through PulseAudio (saule-linux#118).
 //!
 //! The system plays sound through ALSA alone: programs play into the
 //! default device, mixed, and saule-system forwards it to the output
-//! chosen (`../../system/src/sound.rs`). A Flatpak app's sandbox has no
-//! sound devices; it reaches sound only through a PulseAudio server's
-//! socket (`$XDG_RUNTIME_DIR/pulse/native`). So before a Flathub app is
-//! opened, a PulseAudio server is started, playing into that same default
-//! device, where the output chosen, Bluetooth and the volume all apply as
-//! for any other program.
+//! chosen (`../../system/src/sound.rs`). Many Linux apps cannot: a Flatpak
+//! app's sandbox has no sound devices, only a PulseAudio server's socket
+//! (`$XDG_RUNTIME_DIR/pulse/native`); Mozilla's Firefox plays through
+//! PulseAudio or not at all; Audacity finds no device whatever where no
+//! server answers. So there is a server for them, playing into that same
+//! default device, where the output chosen, Bluetooth and the volume all
+//! apply as for any other program.
 //!
-//! Only then: a machine with no Flathub app open runs no server and pays
-//! nothing for it. The server is ended a minute after the last Flathub
-//! app has closed and the last program playing through it has gone
-//! ([`watch`]), and the next app opened starts it again. Programs that
-//! are not Flathub's find it too, once it runs (a game's SDL looks for
-//! PulseAudio first), and one still playing kept no sound when the
-//! server was ended under it.
-//! It does not end itself when idle (`--exit-idle-time`): an app that
-//! has played nothing yet (Epic Games' launcher before a video) is not
-//! one of its clients, and a server that left a minute after the app
-//! opened left the app silent for the rest of its life.
+//! It runs only while it is used. The socket is this program's, open from
+//! the start ([`listen`]), and the first app to connect to it has the
+//! server started, which is handed the socket as systemd would hand it
+//! (`LISTEN_FDS`) and takes the app that waits there. It leaves by itself
+//! once nobody has been connected for a minute; the socket stays, and the
+//! next app to connect starts it again. That goes for an app already open
+//! as well: Epic Games' launcher, which plays nothing until its first
+//! video, was silent when the socket left with the server, as a sandbox
+//! keeps the one it was given.
+//!
+//! Until then it costs a thread asleep.
 
-use std::os::unix::net::UnixStream;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = "/usr/bin/pulseaudio";
-/// How long the server stays once no Flathub app is open.
-const IDLE: Duration = Duration::from_secs(60);
-/// How often the open apps are looked at.
-const LOOK: Duration = Duration::from_secs(5);
-/// How long an app is held back for the server to start.
-const START: Duration = Duration::from_secs(3);
+/// How long the server stays with nobody connected, in seconds.
+const IDLE: u32 = 60;
+/// A server that left sooner than this never served.
+const SERVED: Duration = Duration::from_secs(1);
 
-/// Whether the program an app's entry starts (`program`, then `args`) is
-/// a Flathub app: `flatpak run …`.
-pub fn is_flatpak(program: &Path, args: &[String]) -> bool {
-    program.file_name().is_some_and(|name| name == "flatpak") && args.first().is_some_and(|word| word == "run")
-}
+/// Whether the socket is listened on already.
+static LISTENING: AtomicBool = AtomicBool::new(false);
 
-/// The server's socket, where the sandbox looks for it.
+/// The server's socket, where every app and the sandbox look for it.
 fn socket() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
     Some(Path::new(&runtime).join("pulse/native"))
@@ -54,7 +54,7 @@ fn socket() -> Option<PathBuf> {
 pub fn arguments() -> Vec<String> {
     vec![
         "--daemonize=no".into(),
-        "--exit-idle-time=-1".into(),
+        format!("--exit-idle-time={IDLE}"),
         "--use-pid-file=no".into(),
         "--realtime=no".into(),
         "--high-priority=no".into(),
@@ -71,101 +71,107 @@ pub fn arguments() -> Vec<String> {
     ]
 }
 
-/// A server there for the app about to open: started, unless one is,
-/// and waited for (up to `START`). Without PulseAudio on the system the
-/// app opens anyway, silent as before.
-pub fn ready() {
+/// Has the server start when an app connects. Asked for at the start and
+/// again as each app opens: the server may have been installed since (a
+/// first start fetches it after the desktop is there). Without it there
+/// is no socket either, and apps play through ALSA where they can.
+pub fn listen() {
+    if LISTENING.load(Ordering::Relaxed) || !Path::new(SERVER).exists() {
+        return;
+    }
     let Some(socket) = socket() else {
         return;
     };
-    if UnixStream::connect(&socket).is_ok() || !Path::new(SERVER).exists() {
+    // One that somebody else runs is used as it is.
+    if UnixStream::connect(&socket).is_ok() {
         return;
     }
-    let child = Command::new(SERVER)
-        .args(arguments())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
+    let listener = match bind(&socket) {
+        Ok(listener) => listener,
         Err(error) => {
-            eprintln!("saule-wayland: sound for Flathub apps did not start: {error}");
+            eprintln!("saule-wayland: no sound for apps that use PulseAudio: {error}");
             return;
         }
     };
-    let began = Instant::now();
-    while began.elapsed() < START {
-        if UnixStream::connect(&socket).is_ok() {
-            break;
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            eprintln!("saule-wayland: sound for Flathub apps stopped as it started: {status}");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    LISTENING.store(true, Ordering::Relaxed);
+    let started = std::thread::Builder::new().name("sound".into()).spawn(move || loop {
+        wait_for_one(&listener);
+        serve(&listener, SERVER, &arguments());
+    });
+    if let Err(error) = started {
+        LISTENING.store(false, Ordering::Relaxed);
+        eprintln!("saule-wayland: no sound for apps that use PulseAudio: {error}");
     }
-    std::thread::spawn(move || watch(child, socket));
 }
 
-/// Ends the server once no Flathub app has been open, and no program
-/// connected to it at `socket`, for [`IDLE`]; and waits for it, so it is
-/// not left a zombie.
-fn watch(mut child: std::process::Child, socket: PathBuf) {
-    let mut none_since: Option<Instant> = None;
+/// The socket at `path`, in a folder of the person's own, in place of one
+/// nobody listens on any more.
+fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(folder) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    }
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    UnixListener::bind(path)
+}
+
+/// Asleep until an app waits at the socket. It is left there, for the
+/// server to take.
+fn wait_for_one(listener: &UnixListener) {
+    let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     loop {
-        std::thread::sleep(LOOK);
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
-        }
-        let unix = std::fs::read_to_string("/proc/net/unix").unwrap_or_default();
-        if any_flatpak_open(Path::new("/proc")) || connected(&unix, &socket) > 0 {
-            none_since = None;
-        } else if none_since.get_or_insert_with(Instant::now).elapsed() >= IDLE {
-            let _ = child.kill();
-            let _ = child.wait();
+        // SAFETY: one pollfd over a descriptor that `listener` holds open.
+        if unsafe { libc::poll(&mut fd, 1, -1) } > 0 {
             return;
         }
     }
 }
 
-/// How many programs are connected to the server at `socket`, from the
-/// kernel's list of Unix sockets (`/proc/net/unix`, as `unix`): each
-/// connection the server took is listed under its socket's path,
-/// connected (state 03); the socket it listens on is not.
-fn connected(unix: &str, socket: &Path) -> usize {
-    let path = socket.to_string_lossy();
-    unix.lines()
-        .skip(1)
-        .filter(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            fields.len() >= 8 && fields[5] == "03" && fields[7] == path
-        })
-        .count()
+/// Runs the server until it leaves. One that could not start leaves the
+/// apps that wait hung up on, not waiting for ever: they go on without.
+fn serve(listener: &UnixListener, server: &str, arguments: &[String]) {
+    let began = Instant::now();
+    let how = run(listener, server, arguments);
+    let said = match how {
+        Ok(status) if status.success() && began.elapsed() >= SERVED => return,
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    eprintln!("saule-wayland: the sound server stopped as it started: {said}");
+    hang_up(listener);
 }
 
-/// Whether a process runs in a Flathub app's sandbox: one whose root
-/// has Flatpak's `/.flatpak-info`.
-fn any_flatpak_open(proc: &Path) -> bool {
-    std::fs::read_dir(proc).into_iter().flatten().flatten().any(|entry| {
-        entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
-            && entry.path().join("root/.flatpak-info").is_file()
-    })
+/// The server run with the socket as its descriptor 3, and told so as
+/// systemd tells (sd_listen_fds(3)): with its own process number, which
+/// only the process itself knows before it is the server. Hence the shell,
+/// which becomes it.
+fn run(listener: &UnixListener, server: &str, arguments: &[String]) -> io::Result<std::process::ExitStatus> {
+    let socket: OwnedFd = listener.try_clone()?.into();
+    Command::new("/bin/sh")
+        .args(["-c", "export LISTEN_FDS=1 LISTEN_PID=$$; exec \"$0\" \"$@\" 3<&0 0</dev/null", server])
+        .args(arguments)
+        .stdin(Stdio::from(socket))
+        .stdout(Stdio::null())
+        .status()
+}
+
+/// Everyone waiting at the socket, taken and let go of.
+fn hang_up(listener: &UnixListener) {
+    if listener.set_nonblocking(true).is_ok() {
+        while listener.accept().is_ok() {}
+        let _ = listener.set_nonblocking(false);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
-    fn a_flathub_app_is_one_started_by_flatpak_run() {
-        let run = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<String>>();
-        assert!(is_flatpak(Path::new("/usr/bin/flatpak"), &run(&["run", "org.srb2.SRB2"])));
-        assert!(!is_flatpak(Path::new("/usr/bin/flatpak"), &run(&["list"])));
-        assert!(!is_flatpak(Path::new("/usr/bin/mpv"), &run(&["run"])));
-    }
-
-    #[test]
-    fn the_server_plays_into_the_default_device() {
+    fn the_server_plays_into_the_default_device_and_leaves_when_unused() {
         let args = arguments();
         assert!(args.contains(&"-n".to_string()), "no configuration of its own");
         assert!(args.iter().any(|a| a.starts_with("--load=module-alsa-sink device=default")));
@@ -175,47 +181,69 @@ mod tests {
         assert!(args.contains(&"--fail=no".to_string()), "a computer without a microphone still plays");
         assert!(args.iter().any(|a| a.starts_with("--load=module-native-protocol-unix")));
         assert!(args.contains(&"--daemonize=no".to_string()));
+        assert!(args.contains(&"--exit-idle-time=60".to_string()));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("saule-pulse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    }
+
+    /// A server as PulseAudio is one: it believes `LISTEN_PID` only where
+    /// it is its own, takes who waits at descriptor 3, answers, and leaves.
+    const STAND_IN: &str = "import os,socket,sys,time\n\
+        assert os.environ['LISTEN_PID'] == str(os.getpid()) and os.environ['LISTEN_FDS'] == '1'\n\
+        app, _ = socket.socket(fileno=3).accept()\n\
+        app.sendall(b'served')\n\
+        app.close()\n\
+        time.sleep(1.1)\n";
+
+    #[test]
+    fn an_app_that_connects_has_the_server_started_and_so_has_the_next_one() {
+        let folder = folder("serve");
+        let socket = folder.join("pulse/native");
+        let listener = bind(&socket).unwrap();
+        for _ in 0..2 {
+            // The app is there before the server is.
+            let mut app = UnixStream::connect(&socket).unwrap();
+            wait_for_one(&listener);
+            serve(&listener, "/usr/bin/python3", &["-c".into(), STAND_IN.into()]);
+            let mut said = String::new();
+            app.read_to_string(&mut said).unwrap();
+            assert_eq!(said, "served");
+            assert!(socket.exists(), "the socket outlives the server");
+        }
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
-    fn the_server_never_leaves_by_itself_while_an_app_has_played_nothing() {
-        // Ended by `watch` once no Flathub app is open, never when idle:
-        // Epic Games opened, played nothing for a minute, and its videos
-        // were silent from then on.
-        let args = arguments();
-        assert!(args.contains(&"--exit-idle-time=-1".to_string()), "{args:?}");
-        assert!(!args.iter().any(|a| a.starts_with("--exit-idle-time=") && a != "--exit-idle-time=-1"));
+    fn an_app_is_hung_up_on_where_the_server_cannot_start() {
+        let folder = folder("fail");
+        let socket = folder.join("pulse/native");
+        let listener = bind(&socket).unwrap();
+        let mut app = UnixStream::connect(&socket).unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = app.write_all(b"hello");
+        serve(&listener, "/bin/false", &[]);
+        // An end or a reset, and no wait.
+        let answer = app.read(&mut [0; 8]);
+        assert!(!matches!(&answer, Ok(n) if *n > 0), "{answer:?}");
+        assert!(
+            !matches!(&answer, Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "left waiting"
+        );
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
-    fn a_flathub_app_is_open_while_a_process_runs_in_its_sandbox() {
-        let proc = std::env::temp_dir().join(format!("saule-pulse-proc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&proc);
-        std::fs::create_dir_all(proc.join("12/root")).unwrap();
-        std::fs::create_dir_all(proc.join("self/root")).unwrap();
-        std::fs::write(proc.join("self/root/.flatpak-info"), "[Application]\nname=x\n").unwrap();
-        assert!(!any_flatpak_open(&proc), "an ordinary program, and no pid");
-        std::fs::create_dir_all(proc.join("503/root")).unwrap();
-        std::fs::write(proc.join("503/root/.flatpak-info"), "[Application]\nname=com.epicgames.launcher\n").unwrap();
-        assert!(any_flatpak_open(&proc));
-        let _ = std::fs::remove_dir_all(&proc);
-    }
-
-    #[test]
-    fn the_server_stays_while_a_program_plays_through_it() {
-        let dir = std::env::temp_dir().join(format!("saule-pulse-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let socket = dir.join("native");
-        let _ = std::fs::remove_file(&socket);
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let unix = || std::fs::read_to_string("/proc/net/unix").unwrap();
-        assert_eq!(connected(&unix(), &socket), 0, "listening is no program");
-        let game = UnixStream::connect(&socket).unwrap();
-        let (taken, _) = listener.accept().unwrap();
-        assert_eq!(connected(&unix(), &socket), 1);
-        drop(game);
-        drop(taken);
-        assert_eq!(connected(&unix(), &socket), 0);
-        let _ = std::fs::remove_dir_all(dir);
+    fn a_socket_nobody_listens_on_is_replaced() {
+        let folder = folder("stale");
+        let socket = folder.join("pulse/native");
+        drop(bind(&socket).unwrap());
+        assert!(UnixStream::connect(&socket).is_err());
+        let _listener = bind(&socket).unwrap();
+        assert!(UnixStream::connect(&socket).is_ok());
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

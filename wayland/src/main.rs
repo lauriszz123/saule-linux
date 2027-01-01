@@ -12,20 +12,49 @@
 //! app started then is given), and ends when the display server does.
 //! Settings finds it as `saule.wayland` (`saule::SERVICE`).
 
+mod appearance;
 mod apps;
+mod asks;
+mod awake;
+mod body;
 mod clipboard;
-mod gpu;
-mod hold;
-mod links;
-mod icons;
 mod compose;
+mod cursors;
+mod documents;
+mod drag;
 mod ending;
+mod folders;
+mod formats;
+mod foreign;
+mod frame;
+mod frames;
+mod gpu;
+mod held;
+mod hold;
+mod icons;
 mod keys;
+mod links;
+mod look;
 mod media;
+mod notices;
+mod openers;
+mod pictures;
+mod popups;
 mod pulse;
+mod quitting;
 mod saule;
+mod scale;
+mod secrets;
 mod state;
+mod status;
+mod touch;
+mod tray;
+mod typing;
+mod wake;
 mod x11;
+mod x11_drag;
+mod x11_out;
+mod x11_server;
 
 use std::sync::Arc;
 
@@ -35,12 +64,28 @@ use state::{ClientState, State};
 
 /// What apps started from here are told, so they come here and draw as
 /// Wayland apps do rather than looking for X11.
-const APP_ENV: [(&str, &str); 10] = [
+const APP_ENV: [(&str, &str); 14] = [
+    // Flatpak's apps too, for "Open With" and its like.
+    ("XDG_DATA_DIRS", "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"),
+    // Which desktop this is. Chromium, and Electron's apps with it, choose
+    // where to keep passwords by this alone, and with none they know have
+    // nowhere (`secrets.rs`). GNOME's own name promises more than is here:
+    // Zoom looks for GNOME's keyboard settings by it, and ends without.
+    ("XDG_CURRENT_DESKTOP", "Saule:Pantheon"),
     ("XDG_SESSION_TYPE", "wayland"),
-    ("GDK_BACKEND", "wayland"),
-    ("QT_QPA_PLATFORM", "wayland"),
+    // X11 second, for an app that carries its own GTK or Qt without
+    // Wayland: named Wayland alone, a Qt app like that ends at once.
+    ("GDK_BACKEND", "wayland,x11"),
+    ("QT_QPA_PLATFORM", "wayland;xcb"),
+    // Qt's own reader of KDE's settings, which `look.rs` writes.
+    ("QT_QPA_PLATFORMTHEME", "kde"),
+    ("KDE_SESSION_VERSION", "6"),
     ("MOZ_ENABLE_WAYLAND", "1"),
-    ("SDL_VIDEODRIVER", "wayland"),
+    // SDL 3's variable. SDL 2's, SDL_VIDEODRIVER, is left alone: a game
+    // carries an SDL of its own, many without Wayland, and those before
+    // 2.0.22 take one name alone and end where they have no such driver.
+    // Left alone they draw for X11, as on any other desktop.
+    ("SDL_VIDEO_DRIVER", "wayland,x11"),
     // No udev here to say that a game controller was connected: SDL's
     // games look in /dev/input themselves, as they do in a Flatpak, and
     // find one connected while they run.
@@ -86,10 +131,12 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
             "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
              \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
              <busconfig>\n  <type>session</type>\n  <listen>{address}</listen>\n\
-             \x20 <standard_session_servicedirs/>\n\
+             \x20 <standard_session_servicedirs/>\n  <servicedir>{}</servicedir>\n\
              \x20 <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n\
              \x20   <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
-             \x20   <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n"
+             \x20   <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n",
+            // Last, so that the ones installed come before it.
+            appearance::named_in(std::path::Path::new(&runtime)).display()
         ),
     );
     if written.is_err() {
@@ -114,6 +161,10 @@ fn main() {
     // that is running, with a link of its own to open (`links.rs`), which gives it what it needs to come there. What the window
     // manager's search has init run, as the person, for a Linux app found.
     let args: Vec<String> = std::env::args().collect();
+    if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "Xwayland") {
+        eprintln!("saule-wayland: no Xwayland: {}", x11_server::stand_in(&args[1..]));
+        std::process::exit(1);
+    }
     if let [_, flag, id, link @ ..] = args.as_slice() {
         if flag == "--open" {
             let link = link.first().map(String::as_str);
@@ -130,6 +181,13 @@ fn main() {
                 std::process::exit(1);
             }
             return;
+        }
+    }
+    // `saule-wayland --icon PICTURE OUT.png`: an SVG drawn, for `pkg face`.
+    if let [_, flag, picture, out] = args.as_slice() {
+        if flag == "--icon" {
+            let drawn = icons::draw(picture.as_ref(), out.as_ref());
+            std::process::exit(if drawn.is_some() { 0 } else { 1 });
         }
     }
     if let Err(e) = run() {
@@ -176,7 +234,15 @@ fn run() -> Result<(), String> {
     let (bus, there) = session_bus();
     if there {
         media::watch();
+        awake::watch();
+        secrets::watch();
+        notices::watch();
     }
+
+    folders::name();
+
+    // Sound for apps that play through PulseAudio (`pulse.rs`).
+    pulse::listen();
 
     let mut state = State::new(&dh, saule, &layouts, device.map(|(dev, _)| dev));
     // Xwayland's events, and its window manager's (`x11.rs`).
@@ -184,12 +250,16 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("no event loop: {e}"))?;
     eprintln!("saule-wayland: listening at {name} (keyboard: {})", if layouts.is_empty() { "us" } else { &layouts });
 
+    state.server.listen();
+    if there {
+        state.status.start();
+    }
+
     let mut seen = Vec::new();
-    let mut told = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut there_are = apps::Watch::new();
     let mut ended = std::time::Instant::now();
     loop {
-        if told.elapsed() >= std::time::Duration::from_secs(5) {
-            told = std::time::Instant::now();
+        if there_are.due() {
             apps::tell(&mut seen);
         }
         let mut fds: Vec<libc::pollfd> = Vec::new();
@@ -206,13 +276,38 @@ fn run() -> Result<(), String> {
         for fd in state.reading_fds() {
             watch(fd);
         }
+        if let Some(fd) = state.x11.fd() {
+            watch(fd);
+        }
+        if let Some(fd) = state.drag.reading_fd() {
+            watch(fd);
+        }
+        watch(wake::MAIN.fd());
+        if let Some(fd) = there_are.fd() {
+            watch(fd);
+        }
+        if let Some(fd) = state.status.fd() {
+            watch(fd);
+        }
+        if let Some(fd) = state.server.fd() {
+            watch(fd);
+        }
+        if let Some(fd) = state.looks.fd() {
+            watch(fd);
+        }
+        // Whichever is first; -1 is never.
+        let wait = [state.wait_ms(), there_are.wait_ms()].into_iter().filter(|ms| *ms >= 0).min().unwrap_or(-1);
         // SAFETY: `fds` is an array of `fds.len()` pollfds over descriptors
         // this process holds open.
         unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, state.wait_ms());
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait);
         }
 
+        wake::MAIN.heard();
+
         while let Ok(Some(stream)) = listener.accept() {
+            state.take_clipboard();
+            state.look_wanted();
             if let Err(e) = dh.clone().insert_client(stream, Arc::new(ClientState::default())) {
                 eprintln!("saule-wayland: a client could not be taken in: {e}");
             }
@@ -231,15 +326,49 @@ fn run() -> Result<(), String> {
         state.pinch_due();
         state.configure_due();
         state.hold_due();
+        state.look_due();
+        state.frames_due();
         let windows = state.windows.len();
-        for (id, link) in state.display.service(windows).opened {
-            // X11 apps' server, with the first app: it may be one.
-            x11::start(&mut state, &events.handle(), drawing);
+        let service = state.display.service(windows);
+        for id in service.raised {
+            state.raise(&id);
+        }
+        for (id, link) in service.opened {
+            // Before the first app looks for them (`cursors.rs`).
+            if let Some(home) = std::env::var_os("HOME") {
+                if let Err(e) = cursors::install(std::path::Path::new(&home)) {
+                    eprintln!("saule-wayland: apps have no pointers of ours: {e}");
+                }
+            }
+            // And what it is to look like (`look.rs`).
+            state.looks.opening();
+            // It may be running: its window comes forward, or another it
+            // shows itself. (Electron's apps ask for that, but with nothing
+            // that says the person wanted it.)
+            state.raise(&id);
+            // An X11 app's display: it may be installed by now.
+            state.server.listen();
             if !apps::open(&id, link.as_deref()) {
                 eprintln!("saule-wayland: could not open {id}");
             }
         }
+        if crate::notices::wanted() {
+            state.display.follow();
+        }
+        state.drag_due();
+        x11_server::start_due(&mut state, &events.handle(), drawing);
+        if state.x11.ended {
+            state.x11_ended(&events.handle());
+        }
+        state.x11_due();
+        state.status_due();
+        state.x11_idle_due(&events.handle());
+        if let Some(gone) = state.server.gone.take() {
+            let _ = display.backend().dispatch_single_client(&mut state, gone.id());
+        }
+        state.awake_due();
         state.read_copies();
+        state.quits_due();
         if ended.elapsed() >= std::time::Duration::from_secs(1) {
             ended = std::time::Instant::now();
             state.end_windowless();

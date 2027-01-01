@@ -134,4 +134,11 @@ fn a_game_that_takes_the_pointer_hears_the_mouse_past_the_window_s_edge() {
     app.x.xfixes_show_cursor(app.window).unwrap();
     app.x.flush().unwrap();
     bridge.until("the pointer let go", |bridge| bridge.desk.holding.is_none().then_some(()));
+    // And the window manager is told each time, which keeps what hides at the
+    // screen's edges away meanwhile.
+    bridge.until("the last of it said", |bridge| {
+        let said: Vec<&str> =
+            bridge.desk.asked.iter().filter(|(of, text)| *of == id && text.starts_with("hold")).map(|(_, text)| &**text).collect();
+        (said == ["hold on", "hold off", "hold on", "hold off"]).then_some(())
+    });
 }

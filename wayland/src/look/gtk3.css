@@ -1,0 +1,47 @@
+/* The accent, where the toolkit's own theme has its blue. */
+@define-color theme_selected_bg_color @accent;
+@define-color theme_selected_fg_color @on;
+@define-color theme_unfocused_selected_bg_color @accent;
+@define-color theme_unfocused_selected_fg_color @on;
+@define-color accent_color @accent;
+@define-color accent_bg_color @accent;
+@define-color accent_fg_color @on;
+* { -gtk-secondary-caret-color: @accent; }
+.view:selected:focus, .view:selected, .view:backdrop:selected, .view text:selected:focus, textview text:selected:focus, .view text:selected, textview text:selected, .view text selection:focus, .view text selection, textview text selection:focus, textview text selection, textview text selection:backdrop, iconview:selected:focus, iconview:selected, iconview text selection:focus, iconview text selection, flowbox flowboxchild:selected, entry selection, spinbutton:not(.vertical) selection, label selection, label:backdrop selection, modelbutton.flat:selected, treeview.view:selected:focus, treeview.view:selected, treeview.view:backdrop:selected, row:selected, row:selected:backdrop, row.activatable:selected, row.activatable:selected:hover, row.activatable:selected:backdrop, calendar:selected, .content-view .tile:selected, menu menuitem:hover, .menu menuitem:hover, .context-menu menuitem:hover, treeview.view acceleditor > label, popover.emoji-picker .emoji :hover { background-color: @accent; color: @on; }
+row:selected label, menu menuitem:hover label, menu menuitem:hover accelerator { color: @on; }
+.rubberband, rubberband, .content-view rubberband, treeview.view rubberband, flowbox rubberband { border-color: @accent; background-color: alpha(@accent, 0.2); }
+spinbutton:focus:not(.vertical), entry:focus, treeview entry:focus, .osd entry:focus { box-shadow: inset 0 0 0 1px @accent; border-color: @accent; }
+spinbutton:not(.vertical) image:active, entry image:active { color: @accent; }
+spinbutton:not(.vertical) progress, entry progress { border-color: @accent; }
+button.suggested-action, button.suggested-action:hover { border-color: @deep; background-image: image(@accent); color: @on; text-shadow: none; -gtk-icon-shadow: none; }
+button.suggested-action:active, button.suggested-action:checked { border-color: @deep; background-image: image(@deep); color: @on; }
+button.suggested-action:backdrop, button.suggested-action.flat:backdrop { border-color: @accent; background-image: image(@accent); color: @on; }
+button.suggested-action.flat, button.suggested-action.flat:backdrop { border-color: transparent; background-image: none; color: @accent; }
+menubar > menuitem:hover, .menubar > menuitem:hover { box-shadow: inset 0 -3px @accent; color: @accent; }
+notebook > header.top > tabs > tab:checked { box-shadow: inset 0 -4px @accent; }
+notebook > header.bottom > tabs > tab:checked { box-shadow: inset 0 4px @accent; }
+notebook > header.left > tabs > tab:checked { box-shadow: inset -4px 0 @accent; }
+notebook > header.right > tabs > tab:checked { box-shadow: inset 4px 0 @accent; }
+scrollbar slider:hover:active { background-color: @accent; }
+switch:checked, switch:backdrop:checked { border-color: @deep; background-color: @accent; color: @on; text-shadow: none; }
+switch:checked > slider, switch:backdrop:checked > slider { border-color: @deep; }
+check:checked, radio:checked, check:indeterminate, radio:indeterminate, check:checked:hover, radio:checked:hover, check:checked:backdrop, radio:checked:backdrop, check:indeterminate:hover, radio:indeterminate:hover, check:indeterminate:backdrop, radio:indeterminate:backdrop, .content-view:not(list) check:checked { background-image: image(@accent); background-color: @accent; border-color: @deep; color: @on; }
+progressbar progress, scale highlight { border-color: @deep; background-color: @accent; }
+progressbar progress:backdrop, scale highlight:backdrop { border-color: @accent; }
+levelbar block.high, levelbar block:not(.empty):not(.low) { border-color: @accent; background-color: @accent; }
+paned > separator:selected { background-image: image(@accent); }
+placessidebar row.sidebar-new-bookmark-row { color: @accent; }
+*:link, button:link, button:link > label { color: @link; }
+/* The window's own buttons stand where Saule's are drawn over them. */
+headerbar button.titlebutton, .titlebar button.titlebutton, headerbar.default-decoration button.titlebutton { min-width: 14px; min-height: 14px; padding: 0; margin: 0; border: none; background: none; box-shadow: none; }
+headerbar box.left > button.titlebutton:first-child, .titlebar box.left > button.titlebutton:first-child { margin-left: 3px; }
+headerbar box.left > button.titlebutton:first-child:dir(rtl), .titlebar box.left > button.titlebutton:first-child:dir(rtl) { margin-left: 0; margin-right: 3px; }
+headerbar box.left > button.titlebutton:last-child, .titlebar box.left > button.titlebutton:last-child { margin-right: 7px; }
+headerbar box.left > button.titlebutton:last-child:dir(rtl), .titlebar box.left > button.titlebutton:last-child:dir(rtl) { margin-right: 0; margin-left: 7px; }
+headerbar box.left > button.titlebutton:only-child, .titlebar box.left > button.titlebutton:only-child { margin-right: 47px; }
+headerbar box.left > button.titlebutton:only-child:dir(rtl), .titlebar box.left > button.titlebutton:only-child:dir(rtl) { margin-right: 0; margin-left: 47px; }
+headerbar box.right > button.titlebutton:last-child, .titlebar box.right > button.titlebutton:last-child { margin-right: 3px; }
+headerbar box.right > button.titlebutton:first-child, .titlebar box.right > button.titlebutton:first-child { margin-left: 7px; }
+headerbar box.right > button.titlebutton:only-child, .titlebar box.right > button.titlebutton:only-child { margin-left: 47px; }
+/* Shadow and corners are the window's own, drawn round it. */
+decoration, .csd decoration, .solid-csd decoration { border-radius: 0; box-shadow: none; margin: 0; border: none; }

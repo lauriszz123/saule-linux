@@ -1,0 +1,22 @@
+/* Written by Saule Linux. The window buttons of GTK 4 apps stand where
+   Saule's are drawn over them, and what is beside them clear of those. */
+windowcontrols:not(.empty) { border-spacing: 0; margin: 0; }
+windowcontrols.start:not(.empty):dir(ltr), windowcontrols.end:not(.empty):dir(rtl) { margin-right: 4px; }
+windowcontrols.start:not(.empty):dir(rtl), windowcontrols.end:not(.empty):dir(ltr) { margin-left: 4px; }
+windowcontrols > button, headerbar.default-decoration windowcontrols > button { min-width: 20px; min-height: 20px; padding: 0; margin: 0; background: none; box-shadow: none; }
+windowcontrols > button > image, headerbar.default-decoration windowcontrols > button > image { min-width: 14px; min-height: 14px; -gtk-icon-size: 14px; padding: 0; margin: 0 3px; background: none; box-shadow: none; }
+/* A dialog has only some of them: as much room, as all three are drawn. */
+windowcontrols.start > button:only-child:dir(ltr) { margin-right: 40px; }
+windowcontrols.end > button:only-child:dir(ltr) { margin-left: 40px; }
+windowcontrols.start > button:only-child:dir(rtl) { margin-left: 40px; }
+windowcontrols.end > button:only-child:dir(rtl) { margin-right: 40px; }
+windowcontrols.start > button:first-child:nth-last-child(2):dir(ltr) { margin-right: 20px; }
+windowcontrols.end > button:last-child:nth-child(2):dir(ltr) { margin-left: 20px; }
+/* Shadow and corners are the window's own, drawn round it. */
+window.csd, window.solid-csd { border-radius: 0; box-shadow: none; margin: 0; outline: none; }
+/* Filling the screen it has none to see: Saule's come with the menu bar, and
+   the app's own here did nothing. No larger than nothing, so not pressed. (GTK 3 puts its
+   whole title bar away.) */
+window.fullscreen windowcontrols:not(.empty) { margin: 0; }
+window.fullscreen windowcontrols > button:nth-child(n):dir(ltr), window.fullscreen windowcontrols > button:nth-child(n):dir(rtl) { min-width: 0; min-height: 0; margin: 0; opacity: 0; }
+window.fullscreen windowcontrols > button > image { min-width: 0; min-height: 0; margin: 0; -gtk-icon-size: 0; }

@@ -20,6 +20,10 @@ use saule_ipc::{CallError, ConnId, Handler, Looper, ObjRef, SharedMemory, Wire, 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Buffer;
 
+use crate::awake::{Keep, What};
+use crate::compose::Area;
+use crate::popups::Place;
+
 /// The events object's interface, as Shine's own windows name it.
 const EVENTS_INTERFACE: &str = "ShineWindowEvents";
 
@@ -36,29 +40,39 @@ const SERVICE_KEY: u64 = 0;
 /// Ask the bridge that is running to open the app `id`, with `link` where
 /// it is to open one: true when it would.
 pub fn open_in_running(id: &str, link: Option<&str>) -> bool {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
-    let mut looper = Looper::new();
     // A bridge started just now for this (init's launcher, after it had
     // stopped) is listening within moments: waited for, five seconds at most.
+    let opened = ask_running("open", std::iter::once(id).chain(link), 50);
+    // Then a moment for it to be acted on, which is on the bridge's next
+    // turn.
+    std::thread::sleep(Duration::from_millis(200));
+    opened
+}
+
+/// Ask the bridge that is running to bring the app `id` to the front.
+pub fn raise_in_running(id: &str) -> bool {
+    ask_running("raise", [id].into_iter(), 0)
+}
+
+/// `method` asked of the bridge that is running, tried again `tries` times,
+/// a tenth of a second apart, where it is not there.
+fn ask_running<'a>(method: &str, words: impl Iterator<Item = &'a str>, mut tries: u32) -> bool {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let mut looper = Looper::new();
     let socket = std::path::Path::new(&runtime).join(SOCKET);
-    let mut tries = 0;
     let conn = loop {
         match looper.connect_at(&socket) {
             Ok(conn) => break conn,
-            Err(_) if tries < 50 => {
-                tries += 1;
+            Err(_) if tries > 0 => {
+                tries -= 1;
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(_) => return false,
         }
     };
-    let said = std::iter::once(id).chain(link).map(|part| Wire::Str(part.to_string())).collect();
-    let reply = looper.call(&mut Inbox::default(), conn, ROOT, "open", said);
-    // Waited for its answer, then a moment for it to be acted on, which
-    // is on the bridge's next turn.
-    let opened = matches!(reply.ok().and_then(|r| r.into_iter().next()), Some(Wire::Bool(true)));
-    std::thread::sleep(Duration::from_millis(200));
-    opened
+    let said = words.map(|part| Wire::Str(part.to_string())).collect();
+    let reply = looper.call(&mut Inbox::default(), conn, ROOT, method, said);
+    matches!(reply.ok().and_then(|r| r.into_iter().next()), Some(Wire::Bool(true)))
 }
 
 /// Something the display server said about a window (by its events key).
@@ -82,17 +96,40 @@ pub enum Said {
     Focus(bool),
     Close,
     Timing(f64, f64),
+    /// How many of the screen's pixels a point is, from now on.
+    Scale(f64),
 }
+
+/// Files the window manager carries, dragged by the pointer: over a window
+/// here (its number, and where on it in points), with what the keys held ask
+/// for; and what became of a drag begun here.
+pub enum Drags {
+    Entered(i64, Vec<String>, f64, f64, String),
+    /// No drag: a window fills the screen, or no longer, by the window
+    /// manager's doing (`WmAppEvents.fullScreen`).
+    Full(i64, bool),
+    Moved(f64, f64, String),
+    Left,
+    Dropped(Vec<String>, f64, f64),
+    Ended,
+}
+
+/// The object the window manager says things to that are of no window.
+const WM_KEY: u64 = u64::MAX - 1;
 
 /// What Settings asked of the service that is the main loop's to do.
 pub struct Service {
     /// Apps, by their entry, each with the link it is to open.
     pub opened: Vec<(String, Option<String>)>,
+    /// Apps to bring to the front, by their entry.
+    pub raised: Vec<String>,
 }
 
 #[derive(Default)]
 struct Inbox {
+    raised: Vec<String>,
     said: Vec<(u64, Said)>,
+    drags: Vec<Drags>,
     windows: usize,
     opened: Vec<(String, Option<String>)>,
     gone: bool,
@@ -133,6 +170,10 @@ impl Handler for Inbox {
         if key == SERVICE_KEY {
             return self.service(method, args);
         }
+        if key == WM_KEY {
+            self.of_the_desktop(method, args);
+            return Ok(Vec::new());
+        }
         let said = match (method, args.as_slice()) {
             ("configure", [w, h]) => Said::Configure(int(w).unwrap_or(0), int(h).unwrap_or(0)),
             ("key", [Wire::Str(name), down, ..]) => Said::Key(name.clone(), boolean(down)),
@@ -154,7 +195,7 @@ impl Handler for Inbox {
             ("timing", [delay, interval, ..]) => {
                 Said::Timing(float(delay).unwrap_or(0.5), float(interval).unwrap_or(0.03))
             }
-            // The scale: frames are drawn at the size asked, whatever it.
+            ("scale", [scale]) => Said::Scale(float(scale).unwrap_or(1.0)),
             _ => return Ok(Vec::new()),
         };
         self.said.push((key, said));
@@ -168,7 +209,31 @@ impl Handler for Inbox {
     }
 }
 
+fn words(list: &[Wire]) -> Vec<String> {
+    let word = |w: &Wire| if let Wire::Str(text) = w { Some(text.clone()) } else { None };
+    list.iter().filter_map(word).collect()
+}
+
 impl Inbox {
+    /// What the window manager says that is of no window (`WmAppEvents`).
+    fn of_the_desktop(&mut self, method: &str, args: Vec<Wire>) {
+        let at = |w: &Wire| float(w).unwrap_or(0.0);
+        self.drags.push(match (method, args.as_slice()) {
+            ("dragEntered", [id, Wire::List(paths), x, y, Wire::Str(wish)]) => {
+                Drags::Entered(int(id).unwrap_or(0), words(paths), at(x), at(y), wish.clone())
+            }
+            ("dragMoved", [x, y, Wire::Str(wish)]) => Drags::Moved(at(x), at(y), wish.clone()),
+            ("dragLeft", _) => Drags::Left,
+            ("fullScreen", [id, on]) => Drags::Full(int(id).unwrap_or(0), boolean(on)),
+            ("dropped", [Wire::List(paths), x, y]) => Drags::Dropped(words(paths), at(x), at(y)),
+            ("dragEnded", _) => Drags::Ended,
+            ("noticeAnswered", [card, Wire::Str(action), ..]) => {
+                return crate::notices::answered(int(card).unwrap_or(0), action);
+            }
+            _ => return,
+        });
+    }
+
     fn service(&mut self, method: &str, args: Vec<Wire>) -> Result<Vec<Wire>, String> {
         match (method, args.as_slice()) {
             ("apps", []) => Ok(vec![Wire::List(
@@ -185,6 +250,11 @@ impl Inbox {
             ("open", [Wire::Str(id), Wire::Str(link)]) => {
                 self.opened.push((id.clone(), Some(link.clone())));
                 Ok(vec![Wire::Bool(crate::apps::opens(id, Some(link)))])
+            }
+            // A notification of the app's was clicked (`notices.rs`).
+            ("raise", [Wire::Str(id)]) => {
+                self.raised.push(id.clone());
+                Ok(vec![Wire::Bool(true)])
             }
             ("windows", []) => Ok(vec![Wire::Int(self.windows as i64)]),
             _ => Err(format!("{SERVICE} has no call `{method}`")),
@@ -205,6 +275,11 @@ pub struct Display {
     inbox: Inbox,
     windows: HashMap<u64, Shown>,
     next_key: u64,
+    /// Whether the window manager says where windows are (`place`), and so
+    /// shows menus in windows of their own; None before it was asked.
+    places: Option<bool>,
+    /// The window manager, listened to for what is of no window.
+    wm: Option<ConnId>,
 }
 
 impl Display {
@@ -244,6 +319,8 @@ impl Display {
             },
             windows: HashMap::new(),
             next_key: 1,
+            places: None,
+            wm: None,
         })
     }
 
@@ -277,6 +354,7 @@ impl Display {
         self.inbox.windows = windows;
         Service {
             opened: std::mem::take(&mut self.inbox.opened),
+            raised: std::mem::take(&mut self.inbox.raised),
         }
     }
 
@@ -406,6 +484,200 @@ impl Display {
         self.looper.call(&mut self.inbox, self.conn, ROOT, "commitShared", args).is_ok()
     }
 
+    /// Window `key`'s number at the display server.
+    pub fn id(&self, key: u64) -> Option<i64> {
+        self.windows.get(&key).map(|shown| shown.id)
+    }
+
+    /// Keep the alpha of window `key`'s frames, `w`×`h`: a menu's round
+    /// corners and shadow. What the display server calls glass, all of it.
+    pub fn see_through(&mut self, key: u64, (w, h): (usize, usize)) {
+        let all = Vec::from([0, 0, w as i64, h as i64].map(Wire::Int));
+        self.tell(key, "setGlass", vec![Wire::List(vec![Wire::List(all)])]);
+    }
+
+    /// Where window `key` is on the screen, from the window manager
+    /// (`saule.wm`): None from one that does not say, whose menus are drawn
+    /// in the window they belong to.
+    pub fn place(&mut self, key: u64) -> Option<Place> {
+        let id = self.id(key).filter(|_| self.places != Some(false))?;
+        let wm = self.looper.connect("saule.wm").ok()?;
+        let reply = self.looper.call(&mut self.inbox, wm, ROOT, "windowPlace", vec![Wire::Int(id)]);
+        self.looper.close(wm);
+        match &reply {
+            Ok(_) => self.places = Some(true),
+            Err(CallError::Remote(_)) => self.places = Some(false),
+            Err(_) => {}
+        }
+        let Some(Wire::List(said)) = reply.ok()?.into_iter().next() else {
+            return None;
+        };
+        let said: Vec<i32> = said.iter().filter_map(int).filter_map(|n| i32::try_from(n).ok()).collect();
+        let [x, y, x0, y0, x1, y1] = said[..] else {
+            return None;
+        };
+        Some(Place { at: (x, y), room: Area { x0, y0, x1, y1 } })
+    }
+
+    /// Whether the window manager shows windows that belong to others:
+    /// menus, an app's own pointer. Asked about window `key` once.
+    pub fn places(&mut self, key: u64) -> bool {
+        if self.places.is_none() {
+            self.place(key);
+        }
+        self.places == Some(true)
+    }
+
+    /// Listen to the window manager for what is of no window, and follow
+    /// the files carried over those here; asked as one is opened.
+    pub fn follow(&mut self) {
+        if self.wm.is_some_and(|wm| self.looper.is_open(wm)) {
+            return;
+        }
+        let Ok(wm) = self.looper.connect("saule.wm") else {
+            return;
+        };
+        self.wm = Some(wm);
+        let events = Wire::Object(ObjRef::Local { key: WM_KEY, interface: "WmAppEvents".into() });
+        for (method, args) in [("listen", vec![events]), ("followDrags", Vec::new())] {
+            let _ = self.looper.call(&mut self.inbox, wm, ROOT, method, args);
+        }
+    }
+
+    pub fn take_drags(&mut self) -> Vec<Drags> {
+        std::mem::take(&mut self.inbox.drags)
+    }
+
+    fn tell_wm(&mut self, method: &str, args: Vec<Wire>) {
+        self.follow();
+        if let Some(wm) = self.wm {
+            let _ = self.looper.send(wm, ROOT, method, args);
+        }
+    }
+
+    /// Files are dragged out of a window here: the window manager carries
+    /// them, called `label`.
+    pub fn start_drag(&mut self, paths: Vec<String>, label: &str) {
+        let paths = paths.into_iter().map(Wire::Str).collect();
+        self.tell_wm("startDrag", vec![Wire::List(paths), Wire::Str(label.into())]);
+    }
+
+    /// What letting go of the files carried would do where they are: the app
+    /// there shows the place itself.
+    pub fn drag_says(&mut self, how: &str) {
+        self.tell_wm("dragSays", vec![Wire::Str(how.into()), Wire::Bool(true)]);
+    }
+
+    /// What became of the files let go over a window here.
+    pub fn drag_done(&mut self, how: &str) {
+        self.tell_wm("dragDone", vec![Wire::Str(how.into())]);
+    }
+
+    /// `text`, being copied, is a password: left out of the window manager's
+    /// clipboard history.
+    pub fn copied_secret(&mut self, text: &str) {
+        self.tell_wm("copiedSecret", vec![Wire::Str(text.into())]);
+    }
+
+    /// Copied in the Linux app `app`: a "picture", a file at `path`, or
+    /// "files", `words` being their paths, a line each.
+    pub fn copied(&mut self, kind: &str, path: &str, words: &str, app: &str) {
+        self.tell_wm("copied", Vec::from([kind, path, words, app].map(|s| Wire::Str(s.into()))));
+    }
+
+    /// The file of the picture chosen in the clipboard history last, while
+    /// nothing was copied since.
+    pub fn copy_chosen(&mut self) -> Option<std::path::PathBuf> {
+        self.follow();
+        let reply = self.looper.call(&mut self.inbox, self.wm?, ROOT, "copyChosen", Vec::new()).ok()?;
+        match reply.into_iter().next() {
+            Some(Wire::Str(path)) if !path.is_empty() => Some(path.into()),
+            _ => None,
+        }
+    }
+
+    /// Whether the window manager shows apps' items in the bar: those that
+    /// place menus do.
+    pub fn has_status(&mut self) -> bool {
+        if self.places.is_none() {
+            let Ok(wm) = self.looper.connect("saule.wm") else {
+                return false;
+            };
+            let reply = self.looper.call(&mut self.inbox, wm, ROOT, "windowPlace", vec![Wire::Int(0)]);
+            self.looper.close(wm);
+            self.places = match reply {
+                Ok(_) => Some(true),
+                Err(CallError::Remote(_)) => Some(false),
+                Err(_) => None,
+            };
+        }
+        self.places == Some(true)
+    }
+
+    /// Open a menu under the item in the bar that is window `key`: a line
+    /// each, its id (none for a rule), its title, and whether it can be
+    /// chosen and is ticked.
+    pub fn status_menu(&mut self, key: u64, title: &str, lines: Vec<(String, String, bool, bool)>) {
+        let Some(id) = self.id(key) else {
+            return;
+        };
+        let record = |class: &str, fields: Vec<(&str, Wire)>| Wire::Record {
+            class: class.into(),
+            fields: fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect(),
+        };
+        let items = lines.into_iter().map(|(id, title, enabled, checked)| {
+            record("BarMenuItem", vec![
+                ("id", Wire::Str(id)),
+                ("title", Wire::Str(title)),
+                ("keys", Wire::Str(String::new())),
+                ("enabled", Wire::Bool(enabled)),
+                ("checked", Wire::Bool(checked)),
+            ])
+        });
+        let menu = record("BarMenu", vec![("title", Wire::Str(title.into())), ("items", Wire::List(items.collect()))]);
+        if let Ok(wm) = self.looper.connect("saule.wm") {
+            let _ = self.looper.call(&mut self.inbox, wm, ROOT, "statusMenu", vec![Wire::Int(id), menu]);
+            self.looper.close(wm);
+        }
+    }
+
+    /// Ask the window manager to bring window `key` to the front.
+    pub fn activate(&mut self, key: u64) {
+        if let Some(id) = self.id(key) {
+            self.ask("activateWindow", Wire::Int(id));
+        }
+    }
+
+    /// Ask the window manager for what `keep` is of, for `seconds` more; 0
+    /// as it ends.
+    pub fn keep_awake(&mut self, keep: &Keep, seconds: i64) {
+        self.follow();
+        let Some(wm) = self.wm else {
+            return;
+        };
+        let what = if keep.what == What::Display { "display" } else { "system" };
+        let args = vec![Wire::Str(keep.who.clone()), Wire::Str(what.into()), Wire::Int(seconds)];
+        let said = self.looper.call(&mut self.inbox, wm, ROOT, "keepAwake", args);
+        // One before it had both in one.
+        if matches!(said, Err(CallError::Remote(_))) && keep.what == What::Display {
+            self.ask("stayAwake", Wire::Int(seconds));
+        }
+    }
+
+    /// `method` asked of the window manager (`saule.wm`): one that has no
+    /// such call does nothing.
+    fn ask(&mut self, method: &str, with: Wire) {
+        if let Ok(wm) = self.looper.connect("saule.wm") {
+            let _ = self.looper.call(&mut self.inbox, wm, ROOT, method, vec![with]);
+            self.looper.close(wm);
+        }
+    }
+
+    /// Say whether a text field in window `key` has the keyboard.
+    pub fn set_text_input(&mut self, key: u64, on: bool) {
+        self.tell(key, "setTextInput", vec![Wire::Bool(on)]);
+    }
+
     pub fn set_title(&mut self, key: u64, title: &str) {
         self.tell(key, "setTitle", vec![Wire::Str(title.to_string())]);
     }
@@ -428,6 +700,18 @@ impl Display {
     /// buttons among it: the window manager then draws none of its own.
     pub fn set_own_frame(&mut self, key: u64, on: bool) {
         self.tell(key, "setOwnFrame", vec![Wire::Bool(on)]);
+    }
+
+    /// Say how high the bar window `key`'s app draws is, in points, which
+    /// the window manager's buttons stand in; 0 for no buttons.
+    pub fn set_title_bar(&mut self, key: u64, height: i32) {
+        self.tell(key, "setTitleBar", vec![Wire::Float(f64::from(height))]);
+    }
+
+    /// Window `key`'s own bar was double-clicked: what Settings says of a
+    /// title bar's.
+    pub fn title_action(&mut self, key: u64) {
+        self.tell(key, "titleAction", Vec::new());
     }
 
     /// Window `key`'s own minimise button was pressed.

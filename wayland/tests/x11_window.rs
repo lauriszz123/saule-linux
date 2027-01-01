@@ -167,3 +167,65 @@ fn an_app_that_changes_the_size_it_fixed_is_shown_at_the_new_one() {
     }
     assert_eq!(app.size(), (1280, 800));
 }
+
+#[test]
+fn xwayland_is_started_by_the_first_x11_app_and_again_once_it_has_gone() {
+    let Some(mut bridge) = Bridge::start("server", (1920, 1080)) else {
+        return;
+    };
+    let (app, id) = App::open(&mut bridge, (300, 200));
+    // It crashes, as far as the bridge can tell: its last app but the
+    // window manager is told to go, and then that.
+    drop(app);
+    bridge.until("the window closed", |bridge| (!bridge.desk.windows.contains_key(&id)).then_some(()));
+    let x11 = bridge.server().unwrap();
+    // SAFETY: the Xwayland this bridge started.
+    unsafe { libc::kill(x11, libc::SIGKILL) };
+    bridge.first = None;
+    // The same display answers the next app.
+    bridge.connect();
+    let (app, id) = App::open(&mut bridge, (300, 200));
+    assert_eq!(app.size(), (300, 200));
+    let x11 = bridge.server().unwrap();
+
+    // It stays for an app that has no window just now, and not for none.
+    app.x.unmap_window(app.window).unwrap();
+    app.x.flush().unwrap();
+    bridge.until("the window closed", |bridge| (!bridge.desk.windows.contains_key(&id)).then_some(()));
+    bridge.first = None;
+    let since = std::time::Instant::now();
+    while since.elapsed() < std::time::Duration::from_secs(3) {
+        bridge.serve();
+    }
+    assert_eq!(bridge.server(), Some(x11));
+    drop(app);
+    bridge.until("Xwayland ended", |bridge| bridge.server().is_none().then_some(()));
+}
+
+#[test]
+fn a_size_fixed_just_after_it_is_shown_is_the_windows() {
+    let Some(mut bridge) = Bridge::start("fixed-late", (1920, 1080)) else {
+        return;
+    };
+    // GTK 4's little windows: shown, given a size, and then fixed at theirs.
+    let (app, one) = App::open(&mut bridge, (300, 223));
+    bridge.say(one, "configure", vec![Wire::Int(1280), Wire::Int(800)]);
+    bridge.until("the size given", |_| (app.size() == (1280, 800)).then_some(()));
+    fixed((300, 223))(&app.x, app.window);
+    app.x.flush().unwrap();
+    let two = bridge.until("the little window", |bridge| {
+        bridge.desk.windows.iter().find(|(_, w)| w.size == (300, 223) && !w.resizable).map(|(id, _)| *id)
+    });
+    bridge.until("the one before closed", |bridge| (!bridge.desk.windows.contains_key(&one)).then_some(()));
+    bridge.until("the size", |_| (app.size() == (300, 223)).then_some(()));
+    assert_eq!(bridge.desk.windows.keys().copied().collect::<Vec<_>>(), [two]);
+
+    // One that fixes the size it was given stays as it is.
+    let (other, three) = App::open(&mut bridge, (400, 300));
+    fixed((400, 300))(&other.x, other.window);
+    other.x.flush().unwrap();
+    for _ in 0..30 {
+        bridge.serve();
+    }
+    assert!(bridge.desk.windows.contains_key(&three) && bridge.desk.windows.len() == 2);
+}

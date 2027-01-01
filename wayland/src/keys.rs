@@ -15,9 +15,19 @@ pub fn is_modifier(code: u32) -> bool {
     matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
 }
 
+/// Q, which quits with Command.
+pub const Q: u32 = 16;
+
 /// The Super keys, left and right.
 pub fn is_super(code: u32) -> bool {
     matches!(code, 125 | 126)
+}
+
+/// Whether `code` pastes, with `command` down or the keys `held`: a V with
+/// Command or Ctrl, Insert with Shift.
+pub fn pastes(code: u32, command: bool, held: &[u32]) -> bool {
+    let with = |keys: [u32; 2]| held.iter().any(|key| keys.contains(key));
+    code == 47 && (command || with([29, 97])) || code == 110 && with([42, 54])
 }
 
 const LEFT_CTRL: u32 = 29;
@@ -63,6 +73,24 @@ pub fn command_as(code: u32, terminal: bool) -> Option<Chord> {
         11 | 12 | 13 | 26 | 27 | 28 | 51 | 53 => plain(CTRL, code),
         _ => None,
     }
+}
+
+/// The Alt keys, left and right: a Mac's Option.
+pub fn is_option(code: u32) -> bool {
+    matches!(code, 56 | ALT_GR)
+}
+
+/// A Mac's Option with an arrow, Backspace or Delete, by a word, as a
+/// Linux app has it: with Ctrl. Alt and an arrow goes back a page there. A
+/// terminal deletes a word with Alt itself. None for any other key, which
+/// has Alt with it as ever.
+pub fn word_as(code: u32, terminal: bool) -> Option<Chord> {
+    match code {
+        105 | 106 => {}
+        14 | 111 if !terminal => {}
+        _ => return None,
+    }
+    Some(Chord { first: None, with: &[LEFT_CTRL], key: code })
 }
 
 /// Whether the app called `app_id` (its Wayland app id) is a terminal.
@@ -250,6 +278,17 @@ mod tests {
         }
         assert_eq!(command_as(code("escape").unwrap(), false), None);
         assert_eq!(command_as(code("up").unwrap(), false), None);
+    }
+
+    #[test]
+    fn option_with_an_arrow_or_backspace_is_a_word() {
+        for name in ["left", "right", "backspace", "delete"] {
+            let key = code(name).unwrap();
+            assert_eq!(word_as(key, false), Some(Chord { first: None, with: &[LEFT_CTRL], key }), "{name}");
+        }
+        assert!(word_as(105, true).is_some());
+        assert_eq!(word_as(14, true), None);
+        assert_eq!(word_as(code("f").unwrap(), false), None);
     }
 
     #[test]

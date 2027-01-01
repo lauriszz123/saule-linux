@@ -1,0 +1,10 @@
+[Desktop Entry]
+# Wine, where it is installed (TryExec): Ubuntu's package has no entry of its
+# own, so nothing opened a Windows program, and the App Store found no app in
+# it.
+Type=Application
+Name=Wine
+Icon=wine-stable
+TryExec=wine
+Exec=sh /usr/share/saule/wine %f
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;application/x-msdos-program;application/x-msi;

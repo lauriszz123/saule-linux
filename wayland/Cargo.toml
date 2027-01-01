@@ -13,6 +13,8 @@ path = "src/main.rs"
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "xwayland"] }
 saule-ipc = { path = "../../saule/crates/saule-ipc" }
 libc = "0.2"
+# As smithay has it: `res` says whether an X11 app is there (x11_server.rs).
+x11rb = { version = "0.13", features = ["res"] }
 # The icons Linux apps ship with, rendered for the window manager (icons.rs);
 # SVG without its text, which app icons do not have.
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
@@ -22,7 +24,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 x11rb = { version = "0.13", features = ["xfixes"] }
 # The Wayland app of the clipboard's.
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 [profile.release]
 opt-level = 2

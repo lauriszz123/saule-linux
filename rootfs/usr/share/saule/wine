@@ -1,0 +1,7 @@
+#!/bin/sh
+# What Wine's entry (applications/wine.desktop) runs: the Windows program it
+# is given, or Wine's own settings where Wine itself is opened.
+if [ -n "$1" ]; then
+    exec wine start /unix "$1"
+fi
+exec wine winecfg

@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 /// Where the players are written, for the window manager to read.
@@ -40,7 +41,7 @@ pub enum Value {
 }
 
 impl Value {
-    fn str(&self) -> Option<&str> {
+    pub fn str(&self) -> Option<&str> {
         match self {
             Value::Str(s) => Some(s),
             _ => None,
@@ -50,11 +51,21 @@ impl Value {
 
 /// A message read off the bus: its kind (1 call, 2 reply, 3 error, 4
 /// signal), the call it answers, and what it carries.
-struct Message {
-    kind: u8,
-    reply_to: u32,
-    body: Vec<Value>,
+pub struct Message {
+    pub kind: u8,
+    /// What a call is of, and which of its interfaces ("" where not said).
+    pub path: String,
+    pub iface: String,
+    pub member: String,
+    pub sender: String,
+    pub body: Vec<Value>,
+    serial: u32,
+    /// Which of the calls made (`Bus::ask`) it answers.
+    pub reply_to: u32,
 }
+
+/// How long a service handed files may take.
+const ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A connection to the session bus.
 pub struct Bus {
@@ -62,11 +73,31 @@ pub struct Bus {
     serial: u32,
     /// Whether a signal came while waiting for an answer.
     pub stirred: bool,
+    /// Calls that came while waiting for one, for `read` to give next.
+    kept: std::collections::VecDeque<Message>,
+}
+
+impl std::os::fd::AsRawFd for Bus {
+    fn as_raw_fd(&self) -> i32 {
+        self.stream.as_raw_fd()
+    }
 }
 
 impl Bus {
     /// The session bus in `DBUS_SESSION_BUS_ADDRESS` (`unix:path=…`).
     pub fn session() -> Result<Bus, String> {
+        Bus::connected(false)
+    }
+
+    /// The same, for calls that hand over open files (`call_with`), none of
+    /// which is waited for longer than `ANSWERS`.
+    pub fn with_files() -> Result<Bus, String> {
+        let bus = Bus::connected(true)?;
+        bus.stream.set_read_timeout(Some(ANSWERS)).map_err(|e| e.to_string())?;
+        Ok(bus)
+    }
+
+    fn connected(files: bool) -> Result<Bus, String> {
         // Where the bridge starts it (`session_bus`), for a program started
         // without being told.
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -91,18 +122,75 @@ impl Bus {
         if !line.starts_with("OK") {
             return Err(format!("the session bus refused: {line}"));
         }
+        if files {
+            stream.write_all(b"NEGOTIATE_UNIX_FD\r\n").map_err(|e| e.to_string())?;
+            let line = read_line(&mut stream)?;
+            if !line.starts_with("AGREE") {
+                return Err(format!("the session bus carries no files: {line}"));
+            }
+        }
         stream.write_all(b"BEGIN\r\n").map_err(|e| e.to_string())?;
-        let mut bus = Bus { stream, serial: 0, stirred: false };
+        let mut bus = Bus { stream, serial: 0, stirred: false, kept: Default::default() };
         bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", &[])?;
         Ok(bus)
+    }
+
+    /// The bus that is started just before: it may take a moment.
+    pub fn soon() -> Result<Bus, String> {
+        let mut bus = Bus::session();
+        for _ in 0..20 {
+            if bus.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            bus = Bus::session();
+        }
+        bus
+    }
+
+    /// Be called by `name`, where nobody is.
+    pub fn own(&mut self, name: &str) -> Result<(), String> {
+        const ALONE: u32 = 4;
+        let mut body = Vec::new();
+        put_str(&mut body, name);
+        pad(&mut body, 4);
+        body.extend_from_slice(&ALONE.to_le_bytes());
+        let bus = "org.freedesktop.DBus";
+        let serial = self.write(1, Some(bus), "/org/freedesktop/DBus", bus, "RequestName", "su", &body)?;
+        match self.answer("RequestName", serial)?.first() {
+            Some(Value::Int(1)) => Ok(()),
+            _ => Err(format!("{name} is another's")),
+        }
+    }
+
+    /// Be called by `name` no longer.
+    pub fn disown(&mut self, name: &str) -> Result<(), String> {
+        let bus = "org.freedesktop.DBus";
+        self.call(bus, "/org/freedesktop/DBus", bus, "ReleaseName", &[name]).map(|_| ())
+    }
+
+    /// Answer the call `to` with `body`, of the types `signature` says.
+    pub fn reply(&mut self, to: &Message, signature: &str, body: &[u8]) -> Result<(), String> {
+        self.put(2, &[(6, b's', &to.sender)], Some(to.serial), signature, body).map(|_| ())
+    }
+
+    /// Answer the call `to` with an error.
+    pub fn refuse(&mut self, to: &Message, error: &str) -> Result<(), String> {
+        self.put(3, &[(4, b's', error), (6, b's', &to.sender)], Some(to.serial), "", &[]).map(|_| ())
     }
 
     /// Call `member` with string arguments, and wait for its answer.
     pub fn call(&mut self, to: &str, path: &str, iface: &str, member: &str, args: &[&str]) -> Result<Vec<Value>, String> {
         let serial = self.send(to, path, iface, member, args)?;
+        self.answer(member, serial)
+    }
+
+    /// The answer to the call `serial`, waited for.
+    fn answer(&mut self, member: &str, serial: u32) -> Result<Vec<Value>, String> {
         loop {
-            let message = self.read()?;
+            let message = self.receive()?;
             match message.kind {
+                1 => self.kept.push_back(message),
                 2 if message.reply_to == serial => return Ok(message.body),
                 3 if message.reply_to == serial => {
                     let why = message.body.first().and_then(Value::str).unwrap_or("").to_string();
@@ -114,6 +202,56 @@ impl Bus {
         }
     }
 
+    /// Call `member` with `with`, whose files (`h`) are `files`, and wait for
+    /// its answer: of a bus `with_files`.
+    pub fn call_with(
+        &mut self,
+        to: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        with: &crate::body::Body,
+        files: &[i32],
+    ) -> Result<Vec<Value>, String> {
+        let about = [(1, b'o', path), (2, b's', iface), (3, b's', member), (6, b's', to)];
+        let serial = self.put_with(1, &about, None, &with.signature, &with.bytes, files)?;
+        self.answer(member, serial)
+    }
+
+    /// Call `member` with bytes (`ay`), and wait until it is done.
+    pub fn call_bytes(&mut self, to: &str, path: &str, iface: &str, member: &str, bytes: &[u8]) -> Result<(), String> {
+        let mut body = (bytes.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(bytes);
+        let serial = self.write(1, Some(to), path, iface, member, "ay", &body)?;
+        self.answer(member, serial).map(|_| ())
+    }
+
+    /// Say that the desktop's colours are `scheme`'s, as KDE's settings
+    /// portal does: Qt 6's apps read them again.
+    pub fn colour_scheme_changed(&mut self, scheme: &str) -> Result<(), String> {
+        let mut body = Vec::new();
+        put_str(&mut body, "org.kde.kdeglobals.General");
+        put_str(&mut body, "ColorScheme");
+        body.extend_from_slice(b"\x01s\0");
+        put_str(&mut body, scheme);
+        let (path, iface) = ("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings");
+        self.write(4, None, path, iface, "SettingChanged", "ssv", &body).map(|_| ())
+    }
+
+    /// Say that KDE's settings of a kind changed (0 the colours, 1 the
+    /// fonts), as its own settings do: its open apps take them in.
+    pub fn kde_changed(&mut self, kind: i32) -> Result<(), String> {
+        let mut body = kind.to_le_bytes().to_vec();
+        body.extend_from_slice(&0i32.to_le_bytes());
+        self.write(4, None, "/KGlobalSettings", "org.kde.KGlobalSettings", "notifyChange", "ii", &body).map(|_| ())
+    }
+
+    /// Tell everybody that asked to hear it that `member` happened, or only
+    /// `to`.
+    pub fn signal(&mut self, to: Option<&str>, path: &str, iface: &str, member: &str, said: &crate::body::Body) -> Result<(), String> {
+        self.write(4, to, path, iface, member, &said.signature, &said.bytes).map(|_| ())
+    }
+
     /// Wait for the next signal.
     pub fn wait(&mut self) -> Result<(), String> {
         loop {
@@ -123,36 +261,109 @@ impl Bus {
         }
     }
 
+    /// Call `member` and go on: the answer is read with the rest, by the
+    /// number this gives.
+    pub fn ask(&mut self, to: &str, path: &str, iface: &str, member: &str, with: &crate::body::Body) -> Result<u32, String> {
+        self.write(1, Some(to), path, iface, member, &with.signature, &with.bytes)
+    }
+
     fn send(&mut self, to: &str, path: &str, iface: &str, member: &str, args: &[&str]) -> Result<u32, String> {
-        self.serial += 1;
         let mut body = Vec::new();
         for arg in args {
             put_str(&mut body, arg);
         }
+        self.write(1, Some(to), path, iface, member, &"s".repeat(args.len()), &body)
+    }
+
+    /// Send a message, a call (1) or a signal (4), whose `body` is of the
+    /// types `signature` says: its number.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        kind: u8,
+        to: Option<&str>,
+        path: &str,
+        iface: &str,
+        member: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<u32, String> {
+        let mut about = vec![(1, b'o', path), (2, b's', iface), (3, b's', member)];
+        about.extend(to.map(|to| (6, b's', to)));
+        self.put(kind, &about, None, signature, body)
+    }
+
+    /// Send a message of `kind`, its header's fields `about`, in answer to
+    /// the call `answers` where it is an answer.
+    fn put(
+        &mut self,
+        kind: u8,
+        about: &[(u8, u8, &str)],
+        answers: Option<u32>,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<u32, String> {
+        self.put_with(kind, about, answers, signature, body, &[])
+    }
+
+    fn put_with(
+        &mut self,
+        kind: u8,
+        about: &[(u8, u8, &str)],
+        answers: Option<u32>,
+        signature: &str,
+        body: &[u8],
+        files: &[i32],
+    ) -> Result<u32, String> {
+        self.serial += 1;
         let mut fields = Vec::new();
-        field(&mut fields, 1, b'o', path);
-        field(&mut fields, 2, b's', iface);
-        field(&mut fields, 3, b's', member);
-        field(&mut fields, 6, b's', to);
-        if !args.is_empty() {
+        for (code, kind, value) in about {
+            field(&mut fields, *code, *kind, value);
+        }
+        if let Some(call) = answers {
+            pad(&mut fields, 8);
+            fields.extend_from_slice(&[5, 1, b'u', 0]);
+            fields.extend_from_slice(&call.to_le_bytes());
+        }
+        if !signature.is_empty() {
             pad(&mut fields, 8);
             fields.extend_from_slice(&[8, 1, b'g', 0]);
-            fields.push(args.len() as u8);
-            fields.extend(std::iter::repeat_n(b's', args.len()));
+            fields.push(signature.len() as u8);
+            fields.extend_from_slice(signature.as_bytes());
             fields.push(0);
         }
-        let mut message = vec![b'l', 1, 0, 1];
+        if !files.is_empty() {
+            pad(&mut fields, 8);
+            fields.extend_from_slice(&[9, 1, b'u', 0]);
+            fields.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        }
+        let mut message = vec![b'l', kind, 0, 1];
         message.extend_from_slice(&(body.len() as u32).to_le_bytes());
         message.extend_from_slice(&self.serial.to_le_bytes());
         message.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         message.extend_from_slice(&fields);
         pad(&mut message, 8);
-        message.extend_from_slice(&body);
-        self.stream.write_all(&message).map_err(|e| e.to_string())?;
+        message.extend_from_slice(body);
+        // The files go with the first of it.
+        let sent = if files.is_empty() { 0 } else { send_files(&self.stream, &message, files)? };
+        self.stream.write_all(&message[sent..]).map_err(|e| e.to_string())?;
         Ok(self.serial)
     }
 
-    fn read(&mut self) -> Result<Message, String> {
+    /// Whether a message is here already, read or not to be waited for by
+    /// what watches the connection.
+    pub fn has_kept(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
+    pub fn read(&mut self) -> Result<Message, String> {
+        match self.kept.pop_front() {
+            Some(message) => Ok(message),
+            None => self.receive(),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Message, String> {
         let mut head = [0u8; 16];
         self.stream.read_exact(&mut head).map_err(|e| format!("the session bus: {e}"))?;
         if head[0] != b'l' {
@@ -172,13 +383,18 @@ impl Bus {
         let mut reader = Reader { data: &data, at: 12 };
         let fields = reader.value(b"a(yv)")?;
         let mut reply_to = 0;
-        let mut signature = String::new();
+        let (mut signature, mut member, mut sender) = (String::new(), String::new(), String::new());
+        let (mut path, mut iface) = (String::new(), String::new());
         if let Value::List(fields) = fields {
             for f in fields {
                 if let Value::List(pair) = f {
                     match pair.as_slice() {
                         [Value::Int(5), Value::Int(n)] => reply_to = *n as u32,
                         [Value::Int(8), Value::Str(s)] => signature = s.clone(),
+                        [Value::Int(1), Value::Str(s)] => path = s.clone(),
+                        [Value::Int(2), Value::Str(s)] => iface = s.clone(),
+                        [Value::Int(3), Value::Str(s)] => member = s.clone(),
+                        [Value::Int(7), Value::Str(s)] => sender = s.clone(),
                         _ => {}
                     }
                 }
@@ -193,7 +409,31 @@ impl Bus {
             body.push(reader.value(&sig[i..end])?);
             i = end;
         }
-        Ok(Message { kind, reply_to, body })
+        let serial = u32::from_le_bytes(head[8..12].try_into().unwrap());
+        Ok(Message { kind, path, iface, member, sender, body, serial, reply_to })
+    }
+}
+
+/// As much of `message` as goes at once, with `files`: how much that was.
+fn send_files(stream: &UnixStream, message: &[u8], files: &[i32]) -> Result<usize, String> {
+    let long = std::mem::size_of_val(files) as u32;
+    // SAFETY: the sizes are of the same few descriptors, the room for them is
+    // aligned as the header is, and everything pointed to outlives the call.
+    unsafe {
+        let mut room = vec![0u64; (libc::CMSG_SPACE(long) as usize).div_ceil(8)];
+        let mut part = libc::iovec { iov_base: message.as_ptr() as *mut _, iov_len: message.len() };
+        let mut head: libc::msghdr = std::mem::zeroed();
+        head.msg_iov = &mut part;
+        head.msg_iovlen = 1;
+        head.msg_control = room.as_mut_ptr().cast();
+        head.msg_controllen = libc::CMSG_SPACE(long) as _;
+        let about = libc::CMSG_FIRSTHDR(&head);
+        (*about).cmsg_level = libc::SOL_SOCKET;
+        (*about).cmsg_type = libc::SCM_RIGHTS;
+        (*about).cmsg_len = libc::CMSG_LEN(long) as _;
+        std::ptr::copy_nonoverlapping(files.as_ptr(), libc::CMSG_DATA(about).cast(), files.len());
+        let sent = libc::sendmsg(stream.as_raw_fd(), &head, libc::MSG_NOSIGNAL);
+        usize::try_from(sent).map_err(|_| std::io::Error::last_os_error().to_string())
     }
 }
 
@@ -210,13 +450,13 @@ fn read_line(stream: &mut UnixStream) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&line).trim().to_string())
 }
 
-fn pad(buf: &mut Vec<u8>, to: usize) {
+pub fn pad(buf: &mut Vec<u8>, to: usize) {
     while buf.len() % to != 0 {
         buf.push(0);
     }
 }
 
-fn put_str(buf: &mut Vec<u8>, s: &str) {
+pub fn put_str(buf: &mut Vec<u8>, s: &str) {
     pad(buf, 4);
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
@@ -463,18 +703,7 @@ pub fn watch() {
     std::thread::Builder::new()
         .name("now-playing".into())
         .spawn(|| {
-            // The bus is started just before; it may take a moment.
-            let mut bus = None;
-            for _ in 0..20 {
-                match Bus::session() {
-                    Ok(b) => {
-                        bus = Some(b);
-                        break;
-                    }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
-                }
-            }
-            let Some(mut bus) = bus else { return };
+            let Ok(mut bus) = Bus::soon() else { return };
             let rules = [
                 "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
                 "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
