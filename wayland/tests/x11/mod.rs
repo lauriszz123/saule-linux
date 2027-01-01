@@ -47,6 +47,8 @@ pub struct Shown {
     pub fullscreen: bool,
     /// What it shows: its pixels in shared memory, and their size.
     memory: Option<(SharedMemory, i64, i64)>,
+    /// The app's own buffer it shows instead, of those it was given.
+    pub shared: Option<i64>,
     /// How many frames it has shown.
     pub frames: u32,
     /// The part its last frame said was drawn anew (x, y, w, h), none for all.
@@ -78,6 +80,8 @@ fn untold(title: &str) -> String {
 pub struct Desk {
     pub screen: (i64, i64),
     pub scale: f64,
+    /// Whether it draws on a chip that takes in apps' buffers.
+    pub chip: bool,
     pub windows: HashMap<i64, Shown>,
     /// The window the pointer is held for (`holdPointer`).
     pub holding: Option<i64>,
@@ -257,7 +261,14 @@ impl Handler for Desk {
                 }
                 Ok(Vec::new())
             }
+            (DISPLAY, "gpu", _) if self.chip => Ok(vec![Wire::Bool(true), Wire::Int(3), Wire::Int(2), Wire::Bool(true)]),
             (DISPLAY, "gpu", _) => Ok(vec![Wire::Bool(false), Wire::Int(2), Wire::Int(0), Wire::Bool(true)]),
+            (DISPLAY, "commitShared", [Wire::Int(id), Wire::Int(index), ..]) => {
+                let shown = self.windows.get_mut(id).ok_or("a frame of no window")?;
+                shown.frames += 1;
+                shown.shared = Some(*index);
+                Ok(Vec::new())
+            }
             (DISPLAY, "getClipboard", _) => Ok(vec![Wire::Str(self.clipboard.clone())]),
             (DISPLAY, "setClipboard", [Wire::Str(text)]) => {
                 self.clipboard = text.clone();
@@ -279,6 +290,7 @@ impl Handler for Desk {
                     typed: 0,
                     fullscreen: false,
                     memory: None,
+                    shared: None,
                     frames: 0,
                     part: Vec::new(),
                 });
@@ -431,6 +443,11 @@ impl Bridge {
     /// The bridge on a screen of `screen`, or None where there is no
     /// Xwayland to run.
     pub fn start(test: &str, screen: (i64, i64)) -> Option<Bridge> {
+        Bridge::start_on(test, screen, false)
+    }
+
+    /// The same, drawing on a graphics chip or not.
+    pub fn start_on(test: &str, screen: (i64, i64), chip: bool) -> Option<Bridge> {
         if !on_path("Xwayland") || !on_path("xkbcomp") {
             assert!(std::env::var_os("SAULE_NEED_XWAYLAND").is_none(), "Xwayland or xkbcomp is not installed");
             eprintln!("skipped: Xwayland or xkbcomp is not installed");
@@ -458,6 +475,7 @@ impl Bridge {
             desk: Desk {
                 screen,
                 scale: 1.0,
+                chip,
                 windows: HashMap::new(),
                 holding: None,
                 place: None,

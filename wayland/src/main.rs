@@ -50,6 +50,7 @@ mod status;
 mod touch;
 mod tray;
 mod typing;
+mod unfinished;
 mod wake;
 mod x11;
 mod x11_drag;
@@ -276,6 +277,9 @@ fn run() -> Result<(), String> {
         for fd in state.reading_fds() {
             watch(fd);
         }
+        for fd in state.unfinished.fds() {
+            watch(fd);
+        }
         if let Some(fd) = state.x11.fd() {
             watch(fd);
         }
@@ -319,6 +323,7 @@ fn run() -> Result<(), String> {
             eprintln!("saule-wayland: {e}");
         }
 
+        state.unfinished_due(&dh);
         state.display.pump();
         for (key, said) in state.display.take() {
             state.said(key, said);

@@ -370,6 +370,8 @@ impl ClientData for ClientState {
 pub struct State {
     pub dh: DisplayHandle,
     pub compositor: CompositorState,
+    /// Pictures the chip is still drawing (`unfinished.rs`).
+    pub unfinished: crate::unfinished::Unfinished,
     pub xdg: XdgShellState,
     pub shm: ShmState,
     pub seat_state: SeatState<State>,
@@ -526,6 +528,7 @@ impl State {
         State {
             dh: dh.clone(),
             compositor,
+            unfinished: Default::default(),
             xdg,
             shm,
             seat_state,
@@ -1887,6 +1890,7 @@ fn take_buffer(surface: &WlSurface) {
 impl CompositorHandler for State {
     fn new_surface(&mut self, surface: &WlSurface) {
         self.scale_surface(surface);
+        crate::unfinished::hold_back(surface);
     }
 
     fn compositor_state(&mut self) -> &mut CompositorState {
