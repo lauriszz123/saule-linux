@@ -272,6 +272,7 @@ impl Apps {
         let result = self.follow(&[if update { "upgrade" } else { "install" }, "-y", given], Some(job));
         if update && result.is_ok() {
             let package = given.to_string();
+            updates::note(&[format!("deb:{package}")]);
             std::thread::spawn(move || crate::packages::relist(Some(&package)));
         }
         if result.is_ok() {

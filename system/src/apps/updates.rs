@@ -80,27 +80,37 @@ impl Apps {
                 .status();
         }
         let after = versions(&ids);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let changed: Vec<String> = ids
             .iter()
             .zip(before.iter().zip(&after))
             .filter(|(_, (b, a))| !a.is_empty() && b != a)
-            .map(|(id, _)| format!("{id} {now}"))
+            .map(|(id, _)| id.clone())
             .collect();
         if !changed.is_empty() {
             crate::packages::relist(None);
-            let old = fs::read_to_string(UPDATED).unwrap_or_default();
-            let mut lines: Vec<String> = changed;
-            lines.extend(old.lines().map(str::to_string));
-            lines.truncate(KEPT);
-            if let Some(folder) = Path::new(UPDATED).parent() {
-                let _ = fs::create_dir_all(folder);
-            }
-            let _ = fs::write(UPDATED, lines.join("\n") + "\n");
+            note(&changed);
         }
     }
+}
+
+/// Put the apps `ids`, just updated, in the list of those that were: by
+/// themselves, or asked for in the App Store.
+pub fn note(ids: &[String]) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let old = fs::read_to_string(UPDATED).unwrap_or_default();
+    if let Some(folder) = Path::new(UPDATED).parent() {
+        let _ = fs::create_dir_all(folder);
+    }
+    let _ = fs::write(UPDATED, noted(ids, now, &old));
+}
+
+fn noted(ids: &[String], now: u64, old: &str) -> String {
+    let mut lines: Vec<String> = ids.iter().map(|id| format!("{id} {now}")).collect();
+    lines.extend(old.lines().map(str::to_string));
+    lines.truncate(KEPT);
+    lines.join("\n") + "\n"
 }
 
 /// Each app's version as installed now: its package's, or its Flatpak
@@ -147,6 +157,14 @@ fn version_in(installed: &str, package: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_just_updated_is_listed_first() {
+        let old = "flatpak:org.x.Y 50\n";
+        assert_eq!(noted(&["deb:galculator".into()], 90, old), "deb:galculator 90\nflatpak:org.x.Y 50\n");
+        let long: String = (0..KEPT).map(|i| format!("deb:a{i} 1\n")).collect();
+        assert_eq!(noted(&["deb:b".into()], 2, &long).lines().count(), KEPT);
+    }
 
     #[test]
     fn a_packages_version_is_read_from_pkgs_list() {
