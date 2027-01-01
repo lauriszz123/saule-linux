@@ -39,6 +39,26 @@ pub fn get(url: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The first `bytes` of `url`, or all of it where it is shorter.
+pub fn start_of(url: &str, bytes: u64) -> io::Result<Vec<u8>> {
+    let mut tries = 1;
+    loop {
+        let got = agent().get(url).set("Range", &format!("bytes=0-{}", bytes - 1)).call();
+        let refused = matches!(&got, Err(ureq::Error::Status(code, _)) if *code < 500 && *code != 429);
+        let read = got.map_err(|e| io::Error::other(format!("{url}: {e}"))).and_then(|response| {
+            let mut out = Vec::new();
+            // A server that knows no ranges sends the whole.
+            response.into_reader().take(bytes).read_to_end(&mut out)?;
+            Ok(out)
+        });
+        if read.is_ok() || refused || tries == TRIES {
+            return read;
+        }
+        std::thread::sleep(Duration::from_secs(u64::from(tries)));
+        tries += 1;
+    }
+}
+
 /// `url` written to the file `to` as it comes, never held whole (a game's
 /// data is more than a tablet's memory): its SHA-256, worked out on the
 /// way. Written beside it first, and put in its place only when whole.
@@ -177,6 +197,13 @@ mod tests {
         assert_eq!(fs::read(&to).unwrap(), b"hello");
         assert_eq!(count.load(Ordering::SeqCst), 3);
         let _ = fs::remove_file(to);
+    }
+
+    #[test]
+    fn a_file_s_start_is_had_from_a_server_that_sends_all_of_it() {
+        let whole = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let (url, _) = server(vec!["", whole]);
+        assert_eq!(start_of(&url, 2).unwrap(), b"he");
     }
 
     #[test]

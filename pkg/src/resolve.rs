@@ -31,17 +31,44 @@ pub const NEVER: [&str; 7] = [
 ///   "Could not find the Qt platform plugin wayland" and ends. With the
 ///   library rather than after an app is installed, so that it is there
 ///   before the app is first opened, however it was installed.
-pub const COMPANIONS: [(&str, &str); 4] = [
+/// - What lists the apps that open a kind of file, with the kinds
+///   themselves: without it a GTK app's "Open With" is empty, and a file
+///   opened from one finds no app.
+/// - What apps keep passwords and sign-ins through (libsecret, to the
+///   bridge's `secrets.rs`), with NSS, which every Chromium and Electron app
+///   needs: they look for it as they run, and most do not say so (Visual
+///   Studio Code). Without it passwords are kept in the clear, or a sign-in
+///   is forgotten (Claude).
+/// - EGL, with what finds OpenGL for Xwayland and GTK: it opens it by name
+///   and ends the program where it is not there.
+/// - The table of accents typed with a dead key (an umlaut on its own),
+///   which every toolkit reads through libxkbcommon from X11's folder.
+pub const COMPANIONS: [(&str, &str); 8] = [
+    ("libxkbcommon0", "libx11-data"),
+    ("libnss3", "libsecret-1-0"),
+    ("libepoxy0", "libegl1"),
     ("libva2", "i965-va-driver"),
     ("libqt5gui5t64", "qtwayland5"),
     ("libqt5gui5-gles", "qtwayland5"),
     ("libqt6gui6", "qt6-wayland"),
+    ("shared-mime-info", "desktop-file-utils"),
 ];
+
+/// Whether a package of this version is only Ubuntu's stand-in for a snap
+/// (Firefox, Thunderbird, Chromium), whose program says that the snap is
+/// to be installed: there are no snaps here.
+pub fn snap_only(version: &str) -> bool {
+    version.split_once(':').map_or(version, |(_, rest)| rest).starts_with("1snap1")
+}
 
 pub struct Plan {
     pub order: Vec<String>,
     /// Asked for, and not there to be had.
     pub missing: Vec<String>,
+    /// Packages, each with what it needs that is not to be had: Steam's
+    /// from Ubuntu and its 32-bit libraries, a downloaded package made for
+    /// another release.
+    pub unmet: Vec<(String, String)>,
 }
 
 /// The packages `wanted` and what they need, given what is installed.
@@ -51,6 +78,7 @@ pub fn plan(index: &Index, installed: &HashSet<String>, wanted: &[String]) -> Pl
         installed,
         seen: HashSet::new(),
         order: Vec::new(),
+        unmet: Vec::new(),
     };
     let mut missing = Vec::new();
     for name in wanted {
@@ -68,6 +96,7 @@ pub fn plan(index: &Index, installed: &HashSet<String>, wanted: &[String]) -> Pl
     Plan {
         order: state.order,
         missing,
+        unmet: state.unmet,
     }
 }
 
@@ -81,6 +110,7 @@ pub fn needed_by(index: &Index, installed: &HashSet<String>, of: &[String]) -> V
         installed,
         seen: HashSet::new(),
         order: Vec::new(),
+        unmet: Vec::new(),
     };
     for name in of {
         let Some(package) = index.get(name) else {
@@ -96,6 +126,37 @@ pub fn needed_by(index: &Index, installed: &HashSet<String>, of: &[String]) -> V
         }
     }
     state.order
+}
+
+/// Of the packages `installed`, those `asked` for and all they need: of a
+/// choice, the one asked for, which stays whatever goes, or else each that
+/// is there, as it may be the one an app came to use. And those of them the index does not know, whose
+/// needs can't be told.
+pub fn in_use(index: &Index, installed: &HashSet<String>, asked: &[String]) -> (HashSet<String>, Vec<String>) {
+    let mut kept: HashSet<String> = HashSet::new();
+    let mut unknown = Vec::new();
+    let mut todo: Vec<String> = asked.to_vec();
+    while let Some(name) = todo.pop() {
+        if !installed.contains(&name) || !kept.insert(name.clone()) {
+            continue;
+        }
+        let Some(package) = index.get(&name) else {
+            unknown.push(name);
+            continue;
+        };
+        for group in &package.depends {
+            if group.len() > 1 && group.iter().any(|need| asked.contains(&need.name) && installed.contains(&need.name)) {
+                continue;
+            }
+            for need in group {
+                todo.push(need.name.clone());
+                todo.extend(index.providers.get(&need.name).into_iter().flatten().cloned());
+            }
+        }
+        todo.extend(COMPANIONS.iter().filter(|(with, _)| *with == name).map(|(_, companion)| companion.to_string()));
+    }
+    unknown.sort();
+    (kept, unknown)
 }
 
 /// `chosen`, and every package of `outdated` that one of them needs, and
@@ -129,6 +190,7 @@ struct State<'a> {
     installed: &'a HashSet<String>,
     seen: HashSet<String>,
     order: Vec<String>,
+    unmet: Vec<(String, String)>,
 }
 
 impl State<'_> {
@@ -167,6 +229,8 @@ impl State<'_> {
             }
             if let Some(real) = group.iter().find_map(|need| self.real(&need.name)) {
                 self.visit(&real);
+            } else if let Some(first) = group.first() {
+                self.unmet.push((name.to_string(), first.name.clone()));
             }
         }
         self.order.push(name.to_string());
@@ -209,6 +273,53 @@ mod tests {
     }
 
     #[test]
+    fn what_ubuntu_leaves_unsaid_comes_along() {
+        for (with, companion) in [("libnss3", "libsecret-1-0"), ("libepoxy0", "libegl1"), ("libxkbcommon0", "libx11-data")] {
+            let index = Index::from([p(with, "", &[]), p(companion, "", &[])]);
+            assert_eq!(plan(&index, &HashSet::new(), &[with.to_string()]).order.len(), 2, "{with}");
+        }
+    }
+
+    /// Which app opens a kind of file is found with a program that
+    /// Ubuntu's desktop always has, so no package asks for it.
+    #[test]
+    fn an_app_that_opens_files_can_be_found_by_their_kind() {
+        let index = Index::from([p("kate", "shared-mime-info", &[]), p("shared-mime-info", "", &[]), p("desktop-file-utils", "", &[])]);
+        let order = plan(&index, &HashSet::new(), &["kate".to_string()]).order;
+        assert!(order.contains(&"desktop-file-utils".to_string()), "{order:?}");
+    }
+
+    #[test]
+    fn what_an_app_from_a_file_needs_is_in_use() {
+        let mut index = Index::from([
+            p("libnss3", "libc6", &[]),
+            p("libc6", "", &[]),
+            p("gvfs", "", &[]),
+            p("kde-cli-tools", "", &[]),
+            p("mawk", "", &["awk"]),
+            p("libva2", "", &[]),
+            p("i965-va-driver", "", &[]),
+            p("left", "", &[]),
+        ]);
+        let installed: HashSet<String> = ["discord", "libnss3", "libc6", "gvfs", "mawk", "libva2", "i965-va-driver", "left"].iter().map(|s| s.to_string()).collect();
+        let asked = ["discord".to_string()];
+        assert_eq!(in_use(&index, &installed, &asked).1, ["discord"]);
+        // Known by what its file said: a choice is met by the one that is
+        // there, not by the first.
+        index.add_missing([p("discord", "libnss3, kde-cli-tools | gvfs, awk, libva2", &[])]);
+        let (kept, unknown) = in_use(&index, &installed, &asked);
+        assert!(unknown.is_empty());
+        let mut kept: Vec<String> = kept.into_iter().collect();
+        kept.sort();
+        assert_eq!(kept, ["discord", "gvfs", "i965-va-driver", "libc6", "libnss3", "libva2", "mawk"]);
+        // One of a choice asked for by itself is enough of it.
+        let installed: HashSet<String> = installed.into_iter().chain(["kde-cli-tools".to_string()]).collect();
+        assert!(in_use(&index, &installed, &asked).0.contains("kde-cli-tools"));
+        let kept = in_use(&index, &installed, &["discord".into(), "gvfs".into()]).0;
+        assert!(kept.contains("gvfs") && !kept.contains("kde-cli-tools"));
+    }
+
+    #[test]
     fn a_chosen_upgrade_brings_the_upgrades_it_needs() {
         let index = Index::from([
             p("mesa-libgallium", "libc6, libdrm2", &[]),
@@ -220,6 +331,27 @@ mod tests {
         let outdated: HashSet<String> = ["mesa-libgallium", "libgbm1", "libdrm2", "git"].iter().map(|s| s.to_string()).collect();
         assert_eq!(with_needs(&index, &outdated, &["libgbm1".into()]), ["libdrm2", "libgbm1", "mesa-libgallium"]);
         assert_eq!(with_needs(&index, &outdated, &["git".into()]), ["git"]);
+    }
+
+    #[test]
+    fn what_is_needed_and_not_to_be_had_is_told() {
+        let mut index = Index::default();
+        for package in [p("steam-installer", "steam-libs, steam-libs-i386", &[]), p("steam-libs", "", &[])] {
+            index.packages.insert(package.name.clone(), package);
+        }
+        let plan = plan(&index, &HashSet::new(), &["steam-installer".into()]);
+        assert_eq!(plan.order, ["steam-libs", "steam-installer"]);
+        assert_eq!(plan.unmet, [("steam-installer".to_string(), "steam-libs-i386".to_string())]);
+    }
+
+    #[test]
+    fn a_stand_in_for_a_snap_is_known_by_its_version() {
+        for version in ["2:1snap1-0ubuntu3", "1:1snap1-0ubuntu8"] {
+            assert!(snap_only(version), "{version}");
+        }
+        for version in ["2.72+ubuntu26.04", "1.0-1", "2:140.5+snapshot1"] {
+            assert!(!snap_only(version), "{version}");
+        }
     }
 
     #[test]
@@ -237,6 +369,7 @@ mod tests {
         let plan = plan(&index, &none, &["git".into(), "x".into(), "nope".into()]);
         assert_eq!(plan.order, ["libc6", "perl", "git-man", "git", "mawk", "x"]);
         assert_eq!(plan.missing, ["nope"]);
+        assert!(plan.unmet.is_empty());
         let has: HashSet<String> = ["libc6".to_string(), "perl-base".to_string()].into();
         let plan = super::plan(&index, &has, &["git".into()]);
         assert_eq!(plan.order, ["git-man", "git"]);

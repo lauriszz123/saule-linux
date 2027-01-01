@@ -164,6 +164,19 @@ impl Index {
     pub fn get(&self, name: &str) -> Option<&Package> {
         self.packages.get(name)
     }
+
+    /// `more`, where there is no package of the name.
+    pub fn add_missing(&mut self, more: impl IntoIterator<Item = Package>) {
+        for p in more {
+            if self.packages.contains_key(&p.name) {
+                continue;
+            }
+            for v in &p.provides {
+                self.providers.entry(v.clone()).or_default().push(p.name.clone());
+            }
+            self.packages.insert(p.name.clone(), p);
+        }
+    }
 }
 
 #[cfg(test)]

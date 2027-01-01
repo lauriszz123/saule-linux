@@ -176,6 +176,11 @@ pub fn forget(layout: &Layout, name: &str) {
     let _ = fs::remove_file(layout.state().join("sources").join(name));
 }
 
+/// Whether the package `name` brings its maker's archive.
+pub fn has(layout: &Layout, name: &str) -> bool {
+    layout.state().join("sources").join(name).exists() || KNOWN.iter().any(|(n, _)| *n == name)
+}
+
 /// Every maker's archive there is to read, each once.
 pub fn all(layout: &Layout, db: &Db) -> Vec<Source> {
     let mut out: Vec<Source> = Vec::new();

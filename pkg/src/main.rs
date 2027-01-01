@@ -21,6 +21,8 @@
 //!                               packages a fetch before left there)
 //!   pkg install --from DIR …    install from such a DIR, without the network
 //!                               (`--all` for all of it)
+//!   pkg mend                    do what an older pkg left undone of what is
+//!                               installed (`mend.rs`; the service does)
 //!   --root ROOT                 work in ROOT (its usr, etc and var), not the
 //!                               running system
 //!   -y                          don't ask before going on
@@ -33,15 +35,22 @@
 //! What is checked: the archive's lists against the hashes in its Release
 //! file, fetched over HTTPS from archive.ubuntu.com; each package against
 //! the SHA-256 its list gives. The packages' own install scripts are not
-//! run — they are written for Ubuntu's whole system — but the links they
-//! make with `update-alternatives` are (`cc`, `editor`, …).
+//! run — they are written for Ubuntu's whole system — but what they put in
+//! place is read from them (`script.rs`: `cc`, `editor`, `wine`), and the
+//! caches they make are made (`after.rs`).
 
+mod after;
+mod certificates;
 mod db;
 mod deb;
+mod face;
 mod index;
 mod layout;
+mod mend;
 mod net;
 mod resolve;
+mod script;
+mod signed;
 mod sources;
 
 use std::collections::HashSet;
@@ -51,6 +60,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+use after::{Owners, Settings, Touched};
 use db::{Db, Installed};
 use index::{Index, Package};
 use layout::Layout;
@@ -107,11 +117,14 @@ fn main() {
         "files" => files_of(&layout, &options.words),
         "name" => name_of(&options.words),
         "about" => about(&options.words),
+        "face" => face_of(&options.words),
+        "still" => still(&layout, &options.words),
         "install" => install(&layout, &options),
         "remove" => remove(&layout, &options.words, options.yes),
         "autoremove" => autoremove(&layout, options.yes),
         "upgrade" => upgrade(&layout, &options.words, options.yes, options.progress),
         "outdated" => outdated(&layout),
+        "mend" => mend::mend(&layout, &options),
         "fetch" => fetch(&layout, &options.words),
         "get" => get(&options.words),
         "download" => download(&options.words),
@@ -148,6 +161,29 @@ fn need_root(layout: &Layout) -> io::Result<()> {
     Ok(())
 }
 
+/// Held while what is installed is being changed: two at once (the
+/// Terminal's and the App Store's) would each write down only its own.
+/// Let go of with what it gives; nothing where the disk is another system's.
+fn hold(layout: &Layout) -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    if !layout.live {
+        return None;
+    }
+    fs::create_dir_all(layout.state()).ok()?;
+    let file = fs::File::create(layout.state().join("lock")).ok()?;
+    // SAFETY: a file that is open.
+    let taken = |how: i32| unsafe { libc::flock(file.as_raw_fd(), how) } == 0;
+    if !taken(libc::LOCK_EX | libc::LOCK_NB) {
+        eprintln!("pkg: waiting for another installation to end.");
+        while !taken(libc::LOCK_EX) {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+    }
+    Some(file)
+}
+
 fn ask(question: &str, yes: bool) -> bool {
     if yes {
         return true;
@@ -155,7 +191,8 @@ fn ask(question: &str, yes: bool) -> bool {
     print!("{question} [Y/n] ");
     let _ = io::stdout().flush();
     let mut answer = String::new();
-    if io::stdin().lock().read_line(&mut answer).is_err() {
+    // Nobody there to answer (the input ended) is no.
+    if !matches!(io::stdin().lock().read_line(&mut answer), Ok(1..)) {
         return false;
     }
     let answer = answer.trim().to_lowercase();
@@ -237,6 +274,7 @@ fn waiting_said(count: usize) -> String {
 /// universe list alone is tens of megabytes to read through.
 fn read_suite(lists: &Path, suite: &str) -> io::Result<String> {
     let release = String::from_utf8_lossy(&net::get(&format!("{}/dists/{suite}/InRelease", net::ARCHIVE))?).into_owned();
+    let release = released(&release, suite)?;
     let mut out = String::new();
     for component in COMPONENTS {
         let wanted = format!("{component}/binary-amd64/Packages.gz");
@@ -279,6 +317,14 @@ fn read_suite(lists: &Path, suite: &str) -> io::Result<String> {
     Ok(out)
 }
 
+/// What Ubuntu signed as `suite`'s Release: not another's, an older
+/// Ubuntu's say, which is Ubuntu's as well.
+fn released(message: &str, suite: &str) -> io::Result<String> {
+    signed::by_ubuntu(message)
+        .filter(|release| release.lines().any(|line| line.strip_prefix("Suite: ") == Some(suite)))
+        .ok_or_else(|| io::Error::other(format!("{suite}'s list is not signed by Ubuntu")))
+}
+
 /// The SHA-256 a Release file gives for `path`.
 fn release_hash(release: &str, path: &str) -> Option<String> {
     let mut in_sha = false;
@@ -307,7 +353,11 @@ fn archive(layout: &Layout) -> io::Result<Index> {
     if !file.exists() {
         update(layout, true)?;
     }
-    load(&file)
+    let mut index = load(&file)?;
+    // And the packages installed from their files (Discord, Obsidian),
+    // which no list has: what they need is needed all the same.
+    index.add_missing(Db::open(&layout.state()).kept());
+    Ok(index)
 }
 
 fn search(layout: &Layout, words: &[String]) -> io::Result<()> {
@@ -412,6 +462,16 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     for name in &plan.missing {
         eprintln!("pkg: there is no package “{name}”: try “pkg search {name}”.");
     }
+    for name in &wanted {
+        if index.get(name).is_some_and(|p| resolve::snap_only(&p.version)) && plan.order.contains(name) {
+            return Err(io::Error::other(format!(
+                "Ubuntu has {name} only as a snap, which Saule Linux does not run. Look for it in the App Store."
+            )));
+        }
+    }
+    for (name, need) in &plan.unmet {
+        eprintln!("pkg: {name} needs {need}, which is not to be had here: it may not start.");
+    }
     if plan.order.is_empty() {
         println!("Nothing to install.");
         mark_asked(&mut db, &wanted)?;
@@ -431,8 +491,11 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
     if !ask("Go on?", options.yes) {
         return Ok(());
     }
+    let _held = hold(layout);
+    db = Db::open(&layout.state());
     let asked: HashSet<&String> = wanted.iter().collect();
-    let mut libraries = false;
+    let mut touched = Touched::default();
+    let mut settings = Settings::open(layout);
     // With `--progress`, each package's download and its unpacking said
     // as `Progress` lines (the App Store's ring), the whole by bytes.
     let mut told = Progress::new(options.progress);
@@ -452,12 +515,15 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
         };
         before += p.size;
         told.say("installing", i + 1, count, &p.name, 0, percent(before as f64, download as f64));
-        let made = put(layout, &file)?;
+        let made = put(layout, &file, &p.name, &mut settings)?;
         if !files.contains_key(name) {
             source.forget(layout, p);
         }
-        libraries |= made.iter().any(|f| f.to_string_lossy().contains(".so"));
+        touched.add(&made);
         db.set_files(&p.name, &made)?;
+        if files.contains_key(name) {
+            db.keep(p)?;
+        }
         db.installed.insert(
             p.name.clone(),
             Installed {
@@ -468,7 +534,7 @@ fn install(layout: &Layout, options: &Options) -> io::Result<()> {
         db.save()?;
     }
     mark_asked(&mut db, &wanted)?;
-    finish(layout, libraries);
+    finish(layout, &db, touched)?;
     println!("Done.");
     Ok(())
 }
@@ -491,6 +557,28 @@ impl Source {
     /// The package's file, fetched (or found in the cache) and checked.
     fn file(&self, layout: &Layout, p: &Package) -> io::Result<PathBuf> {
         self.file_counting(layout, p, &mut |_| {})
+    }
+
+    /// The package's control tar, from no more than the start of its file:
+    /// not checked, as only the whole has a hash.
+    fn head(&self, layout: &Layout, p: &Package) -> io::Result<Vec<u8>> {
+        let mut bytes = 24 * 1024;
+        loop {
+            let head = match self {
+                Source::Folder(_) => {
+                    let mut head = Vec::new();
+                    io::Read::read_to_end(&mut io::Read::take(fs::File::open(self.file(layout, p)?)?, bytes), &mut head)?;
+                    head
+                }
+                Source::Archive => net::start_of(&address(p), bytes)?,
+            };
+            let whole = (head.len() as u64) < bytes;
+            match deb::control_in(&head)? {
+                Ok(control) => return Ok(control),
+                Err(needed) if needed > bytes && !whole => bytes = needed,
+                Err(_) => return Err(io::Error::other(format!("{}: its package is cut short.", p.name))),
+            }
+        }
     }
 
     /// The package's downloaded file let go of, once it is installed: a
@@ -573,6 +661,40 @@ fn about(words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// `pkg face FILE.deb OUT.png`: the name of the package's app, and its
+/// picture into OUT.png where it has one.
+fn face_of(words: &[String]) -> io::Result<()> {
+    let [file, out] = words else {
+        usage();
+    };
+    let Some(face) = face::of(Path::new(file))? else {
+        return Ok(());
+    };
+    println!("{}", face.name.replace('\n', " "));
+    let Some((picture, svg)) = face.picture else {
+        return Ok(());
+    };
+    let part = PathBuf::from(format!("{out}.part{}", if svg { ".svg" } else { "" }));
+    fs::write(&part, picture)?;
+    if svg {
+        // Drawn by the bridge, which draws the installed apps'.
+        let drawn = Command::new("saule-wayland").arg("--icon").arg(&part).arg(out).status();
+        fs::remove_file(&part)?;
+        return drawn.map(|_| ());
+    }
+    fs::rename(part, out)
+}
+
+/// Those of the packages `words` that no archive has: installed from a
+/// file, and never updated.
+fn still(layout: &Layout, words: &[String]) -> io::Result<()> {
+    let index = load(&layout.state().join("lists/index"))?;
+    for name in words.iter().filter(|name| index.get(name).is_none() && !sources::has(layout, name)) {
+        println!("{name}");
+    }
+    Ok(())
+}
+
 fn about_text(path: &Path) -> Option<String> {
     let control = deb::control_of(path).ok()?;
     let text = deb::control_file(&control, "control")?;
@@ -590,20 +712,21 @@ fn package_in(path: &Path) -> Option<Package> {
     Some(p)
 }
 
-/// A package's files in their places, and the links its scripts make,
-/// read from its file as they are unpacked.
-fn put(layout: &Layout, file: &Path) -> io::Result<Vec<PathBuf>> {
+/// The files of package `name` in their places, and what its script copies
+/// into /etc, read from its file as they are unpacked. The links the script
+/// makes are kept for `finish`.
+fn put(layout: &Layout, file: &Path, name: &str, settings: &mut Settings) -> io::Result<Vec<PathBuf>> {
     let control = deb::control_of(file)?;
-    let mut made = deb::unpack_file(file, layout)?;
-    if let Some(script) = deb::control_file(&control, "postinst") {
-        for (link, path) in deb::alternatives(&script) {
-            if let Some(at) = deb::alternative(layout, &link, &path) {
-                made.push(at);
-            }
-        }
-        if let Some(p) = package_in(file) {
-            sources::keep(layout, &p.name, &script)?;
-        }
+    let mut made = deb::unpack_file(file, layout, settings)?;
+    let script = deb::control_file(&control, "postinst").unwrap_or_default();
+    let said = script::read(&script);
+    made.extend(after::copy_settings(layout, settings, &said.settings));
+    settings.save()?;
+    made.extend(after::put_icons(layout, &said.icons));
+    made.extend(after::put_copies(layout, &said.copies));
+    after::keep_links(layout, name, &said.links)?;
+    if !script.is_empty() {
+        sources::keep(layout, name, &script)?;
     }
     if layout.live {
         for file in &made {
@@ -628,11 +751,29 @@ fn link_command(file: &Path) {
     }
 }
 
-/// After installing on the running system: /etc and /opt given what was
-/// put on the disk for them, and the libraries' cache made again.
-fn finish(layout: &Layout, libraries: bool) {
+/// After installing or taking away: the links between packages made, and
+/// on the running system /etc, /opt and /var given what was put on the disk
+/// for them, and the caches made of what is there now.
+fn finish(layout: &Layout, db: &Db, mut touched: Touched) -> io::Result<()> {
+    after::uncover_live(layout, &touched.gone);
+    let made = after::make_links(layout, db)?;
+    touched.add(&made);
+    let zlib = after::wine_zlib(layout);
+    if !zlib.is_empty() {
+        let mut files = db.files("libwine");
+        files.extend(zlib.into_iter().filter(|made| !files.contains(made)).collect::<Vec<_>>());
+        db.set_files("libwine", &files)?;
+    }
+    // Before /etc is linked: a first `ssl` in it is linked with the rest.
+    if let Err(error) = certificates::gather(layout, &touched) {
+        eprintln!("pkg: the certificates could not be gathered: {error}");
+    }
     if !layout.live {
-        return;
+        return Ok(());
+    }
+    after::unlink_commands(Path::new("/"), &touched.gone);
+    for file in &made {
+        link_command(file);
     }
     for (from, into) in [(&layout.etc, "/etc"), (&layout.opt, "/opt")] {
         if let Ok(entries) = fs::read_dir(from) {
@@ -642,7 +783,17 @@ fn finish(layout: &Layout, libraries: bool) {
             }
         }
     }
-    if libraries {
+    // As init links them at each start: a package's folder in /var/lib is
+    // where the package looks for it from now, not from the next start.
+    for kept in ["lib", "cache"] {
+        for entry in fs::read_dir(layout.var.join(kept)).into_iter().flatten().flatten() {
+            let at = Path::new("/var").join(kept).join(entry.file_name());
+            if fs::symlink_metadata(&at).is_err() {
+                let _ = symlink(entry.path(), &at);
+            }
+        }
+    }
+    if touched.libraries {
         let cache = layout.etc.join("ld.so.cache");
         for tool in ["/usr/sbin/ldconfig.real", "/usr/sbin/ldconfig"] {
             if Path::new(tool).exists() {
@@ -661,7 +812,19 @@ fn finish(layout: &Layout, libraries: bool) {
             let _ = symlink(&cache, "/etc/ld.so.cache");
         }
     }
-    caches();
+    after::caches(&touched);
+    // The list of apps is made again when their folder changes (the
+    // bridge's `apps.rs`): once more now, with every icon in its place.
+    let share = layout.usr.join("share");
+    if ["applications", "icons", "pixmaps"].iter().any(|folder| touched.under(&share.join(folder))) {
+        if let Ok(folder) = fs::File::open(share.join("applications")) {
+            let _ = folder.set_modified(std::time::SystemTime::now());
+        }
+        // And the App Store's own list (the system service's `apps.rs`):
+        // an app taken away in the Terminal is no longer in it.
+        let _ = fs::write("/run/saule/system/requests/pkg-apps", "apps look\n");
+    }
+    Ok(())
 }
 
 /// What was installed at `source` (on the data disk), at `at` (in /etc,
@@ -710,51 +873,6 @@ fn bind(from: &Path, at: &Path) -> bool {
     }
 }
 
-/// What Ubuntu's install scripts build from what packages put down
-/// (their "triggers"), which pkg does not run: without the compiled
-/// settings schemas a GTK app stops at once; without the others pictures,
-/// icons, fonts and file types are not found. Each only where its tool and
-/// its folder are, and quietly.
-fn caches() {
-    let lib = "/usr/lib/x86_64-linux-gnu";
-    let pixbuf_query = format!("{lib}/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders");
-    let gio_modules = format!("{lib}/gio/modules");
-    // GLib's own tools are where its library package puts them for its
-    // triggers, and in /usr/bin where libglib2.0-bin is installed too.
-    let glib = |tool: &str| {
-        let own = format!("{lib}/glib-2.0/{tool}");
-        if Path::new(&own).exists() { own } else { format!("/usr/bin/{tool}") }
-    };
-    let mut runs: Vec<(String, Vec<String>, &str)> = vec![
-        (
-            glib("glib-compile-schemas"),
-            vec!["/usr/share/glib-2.0/schemas".into()],
-            "/usr/share/glib-2.0/schemas",
-        ),
-        (pixbuf_query, vec!["--update-cache".into()], "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0"),
-        (glib("gio-querymodules"), vec![gio_modules], "/usr/lib/x86_64-linux-gnu/gio/modules"),
-        ("/usr/bin/update-mime-database".into(), vec!["/usr/share/mime".into()], "/usr/share/mime"),
-        ("/usr/bin/fc-cache".into(), Vec::new(), "/usr/share/fonts"),
-    ];
-    for theme in ["hicolor", "Adwaita"] {
-        let folder = format!("/usr/share/icons/{theme}");
-        runs.push((
-            "/usr/bin/gtk-update-icon-cache".into(),
-            vec!["-q".into(), "-f".into(), "-t".into(), folder.clone()],
-            if theme == "hicolor" { "/usr/share/icons/hicolor" } else { "/usr/share/icons/Adwaita" },
-        ));
-    }
-    for (tool, args, needs) in runs {
-        if Path::new(&tool).exists() && Path::new(needs).exists() {
-            let _ = Command::new(&tool)
-                .args(&args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-}
-
 // ---- taking away -------------------------------------------------------
 
 fn remove(layout: &Layout, names: &[String], yes: bool) -> io::Result<()> {
@@ -770,20 +888,25 @@ fn remove(layout: &Layout, names: &[String], yes: bool) -> io::Result<()> {
     if !ask(&format!("Remove {}?", gone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")), yes) {
         return Ok(());
     }
+    let _held = hold(layout);
+    db = Db::open(&layout.state());
+    let (mut owners, mut touched) = (Owners::of(&db), Touched::default());
     for name in gone {
-        take_away(layout, &mut db, name)?;
+        take_away(layout, &mut db, name, &mut owners, &mut touched)?;
         println!("Removed {name}.");
     }
-    Ok(())
+    finish(layout, &db, touched)
 }
 
-fn take_away(layout: &Layout, db: &mut Db, name: &str) -> io::Result<()> {
-    for file in db.files(name) {
+fn take_away(layout: &Layout, db: &mut Db, name: &str, owners: &mut Owners, touched: &mut Touched) -> io::Result<()> {
+    let files = db.files(name);
+    for file in &files {
         // The person's own settings in /etc stay.
-        if file.starts_with(&layout.etc) {
+        if file.starts_with(&layout.etc) || !owners.less(file) {
             continue;
         }
-        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(file);
+        touched.gone.push(file.clone());
         if layout.live {
             for into in ["/bin", "/sbin"] {
                 if let Some(base) = file.file_name() {
@@ -795,9 +918,37 @@ fn take_away(layout: &Layout, db: &mut Db, name: &str) -> io::Result<()> {
             }
         }
     }
+    after::prune(layout, &files);
+    if layout.live {
+        let_go_of_opt(layout, &files);
+    }
+    touched.add(&files);
+    after::forget_links(layout, name);
     sources::forget(layout, name);
     db.forget(name);
     db.save()
+}
+
+/// An app's folder in /opt, taken away on the disk, let go of where it is
+/// mounted (`place`): what was open in it closes with its app.
+fn let_go_of_opt(layout: &Layout, files: &[PathBuf]) {
+    use std::os::unix::ffi::OsStrExt;
+    let folders: HashSet<&std::ffi::OsStr> = files
+        .iter()
+        .filter_map(|file| file.strip_prefix(&layout.opt).ok()?.components().next())
+        .map(|first| first.as_os_str())
+        .collect();
+    for name in folders {
+        let at = Path::new("/opt").join(name);
+        if layout.opt.join(name).exists() {
+            continue;
+        }
+        if let Ok(target) = std::ffi::CString::new(at.as_os_str().as_bytes()) {
+            // SAFETY: a NUL-terminated path that outlives the call.
+            unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        }
+        let _ = fs::remove_dir(&at);
+    }
 }
 
 /// What only what was taken away needed.
@@ -805,14 +956,19 @@ fn autoremove(layout: &Layout, yes: bool) -> io::Result<()> {
     need_root(layout)?;
     let mut db = Db::open(&layout.state());
     let index = archive(layout)?;
+    let installed: HashSet<String> = db.installed.keys().cloned().collect();
     let asked: Vec<String> = db.installed.iter().filter(|(_, i)| i.asked).map(|(n, _)| n.clone()).collect();
-    let kept: HashSet<String> = resolve::plan(&index, &HashSet::new(), &asked).order.into_iter().collect();
-    let unneeded: Vec<String> = db
-        .installed
-        .iter()
-        .filter(|(n, i)| !i.asked && !kept.contains(*n))
-        .map(|(n, _)| n.clone())
-        .collect();
+    let (kept, mut unknown) = resolve::in_use(&index, &installed, &asked);
+    // The system's own (`saule-webkit`) are in no list either; what they
+    // need is asked for by name (config/packages.list).
+    unknown.retain(|name| !name.starts_with("saule-"));
+    // One installed from a file before pkg kept what those need: taking
+    // away what nothing seems to need would break it.
+    if !unknown.is_empty() {
+        println!("Nothing to remove: what {} needs is not known. Install it again to change that.", unknown.join(", "));
+        return Ok(());
+    }
+    let unneeded: Vec<String> = installed.into_iter().filter(|n| !kept.contains(n)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     if unneeded.is_empty() {
         println!("Nothing to remove.");
         return Ok(());
@@ -820,11 +976,14 @@ fn autoremove(layout: &Layout, yes: bool) -> io::Result<()> {
     if !ask(&format!("Remove {} packages no longer needed?", unneeded.len()), yes) {
         return Ok(());
     }
+    let _held = hold(layout);
+    db = Db::open(&layout.state());
+    let (mut owners, mut touched) = (Owners::of(&db), Touched::default());
     for name in unneeded {
-        take_away(layout, &mut db, &name)?;
+        take_away(layout, &mut db, &name, &mut owners, &mut touched)?;
         println!("Removed {name}.");
     }
-    Ok(())
+    finish(layout, &db, touched)
 }
 
 /// The packages installed that the archive has another version of, as
@@ -911,6 +1070,8 @@ fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::R
     if !ask(&question, yes) {
         return Ok(());
     }
+    let _held = hold(layout);
+    db = Db::open(&layout.state());
     let newer: Vec<String> = fresh.iter().cloned().chain(newer).collect();
     // How far along, by bytes: each package's download, and a quarter as
     // much again for putting it in place.
@@ -918,7 +1079,8 @@ fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::R
     let all: f64 = newer.iter().filter_map(|n| index.get(n)).map(weight).sum::<f64>().max(1.0);
     let mut before_this = 0.0;
     let count = newer.len();
-    let mut libraries = false;
+    let (mut owners, mut touched) = (Owners::of(&db), Touched::default());
+    let mut settings = Settings::open(layout);
     for (i, name) in newer.into_iter().enumerate() {
         let Some(p) = index.get(&name) else {
             continue;
@@ -928,19 +1090,26 @@ fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::R
         }
         let size = p.size.max(1) as f64;
         told.say("downloading", i + 1, count, &name, 0, percent(before_this, all));
-        let before: HashSet<PathBuf> = db.files(&name).into_iter().collect();
+        let before = db.files(&name);
         let file = Source::Archive.file_counting(layout, p, &mut |done| {
             let done = (done as f64).min(size);
             told.say("downloading", i + 1, count, &name, percent(done, size), percent(before_this + done, all));
         })?;
         told.say("installing", i + 1, count, &name, 100, percent(before_this + size, all));
-        let made = put(layout, &file)?;
+        let made = put(layout, &file, &name, &mut settings)?;
         Source::Archive.forget(layout, p);
-        libraries |= made.iter().any(|f| f.to_string_lossy().contains(".so"));
-        let now: HashSet<&PathBuf> = made.iter().collect();
-        for old in before.iter().filter(|f| !now.contains(f) && !f.starts_with(&layout.etc)) {
-            let _ = fs::remove_file(old);
+        // What the new version does not have goes, unless another package
+        // has it now.
+        owners.add(&made);
+        for old in &before {
+            if owners.less(old) && !old.starts_with(&layout.etc) {
+                let _ = fs::remove_file(old);
+                touched.gone.push(old.clone());
+            }
         }
+        touched.add(&made);
+        touched.add(&before);
+        after::prune(layout, &before);
         db.set_files(&name, &made)?;
         let asked = db.installed.get(&name).is_some_and(|i| i.asked);
         db.installed.insert(name, Installed { version: p.version.clone(), asked });
@@ -948,7 +1117,7 @@ fn upgrade(layout: &Layout, only: &[String], yes: bool, progress: bool) -> io::R
         before_this += weight(p);
     }
     told.say("finishing", count, count, "-", 100, 99);
-    finish(layout, libraries);
+    finish(layout, &db, touched)?;
     if !progress {
         println!("Done.");
     }
@@ -1107,7 +1276,10 @@ mod tests {
                 ar.push(b'\n');
             }
         }
-        let path = std::env::temp_dir().join(format!("pkg-about-{}.deb", std::process::id()));
+        // A file of its own for each: tests run several at once.
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pkg-about-{}-{count}.deb", std::process::id()));
         fs::write(&path, ar).unwrap();
         path
     }
@@ -1121,6 +1293,34 @@ mod tests {
         fs::write(&path, b"not a package").unwrap();
         assert_eq!(about_text(&path), None);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_changes_of_what_is_installed_take_turns() {
+        let root = std::env::temp_dir().join(format!("pkg-lock-{}", std::process::id()));
+        let layout = Layout { live: true, ..Layout::into(&root) };
+        let held = hold(&layout);
+        assert!(held.is_some());
+        let (said, heard) = std::sync::mpsc::channel();
+        let other = layout.clone();
+        std::thread::spawn(move || said.send(hold(&other).is_some()));
+        assert!(heard.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "waits");
+        drop(held);
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_package_s_script_is_read_from_the_start_of_its_file() {
+        let path = package_file("Package: wine\nVersion: 1\n");
+        let whole = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(deb::control_in(&whole[..70]).unwrap(), Err(132), "the next member's line");
+        let needed = deb::control_in(&whole[..200]).unwrap().unwrap_err() as usize;
+        assert!(needed < whole.len());
+        let control = deb::control_in(&whole[..needed]).unwrap().unwrap();
+        assert!(deb::control_file(&control, "control").unwrap().contains("wine"));
+        assert!(deb::control_in(b"<html>").is_err());
     }
 
     #[test]

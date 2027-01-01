@@ -6,8 +6,8 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
 
+use crate::after::Settings;
 use crate::layout::Layout;
 
 /// The members of the `ar` archive `file` holds: the name of each, where
@@ -43,42 +43,26 @@ pub fn members<R: Read + Seek>(file: &mut R) -> io::Result<Vec<(String, u64, u64
 }
 
 /// What unpacks a member as it is read, by the compression its name says.
-/// xz's is a thread of its own, writing into a pipe this reads (lzma-rs
-/// writes what it unpacks rather than being read from); what it found
-/// wrong is had from `finished` with the thread.
-type Unpacking = (Box<dyn Read>, Option<JoinHandle<io::Result<()>>>);
-
-fn reading(name: &str, packed: impl Read + Send + 'static) -> io::Result<Unpacking> {
+/// Of an xz it holds what the package's maker had it look back on (256 MB
+/// for Chrome's, 8 MB for most), never the whole of it unpacked.
+fn reading(name: &str, packed: impl Read + 'static) -> io::Result<Box<dyn Read>> {
     if name.ends_with(".zst") {
         let reader = ruzstd::StreamingDecoder::new(packed).map_err(|e| bad(&e.to_string()))?;
-        Ok((Box::new(reader), None))
+        Ok(Box::new(reader))
     } else if name.ends_with(".xz") {
-        let (reader, mut writer) = io::pipe()?;
-        let thread = std::thread::spawn(move || {
-            let mut input = io::BufReader::new(packed);
-            lzma_rs::xz_decompress(&mut input, &mut writer).map_err(|e| bad(&format!("{e:?}")))
-        });
-        Ok((Box::new(reader), Some(thread)))
+        Ok(Box::new(lzma_rust2::XzReader::new(io::BufReader::new(packed), true)))
     } else if name.ends_with(".gz") {
-        Ok((Box::new(flate2::read::GzDecoder::new(packed)), None))
+        Ok(Box::new(flate2::read::GzDecoder::new(packed)))
     } else if name.ends_with(".tar") {
-        Ok((Box::new(packed), None))
+        Ok(Box::new(packed))
     } else {
         Err(bad("a package packed in a way not known"))
     }
 }
 
-/// The member's unpacking thread ended, and what it said.
-fn finished(thread: Option<JoinHandle<io::Result<()>>>) -> io::Result<()> {
-    match thread {
-        None => Ok(()),
-        Some(thread) => thread.join().unwrap_or_else(|_| Err(bad("a package that could not be unpacked"))),
-    }
-}
-
 /// The member of the package file at `path` whose name starts `wanted`,
 /// unpacked as it is read, given to `with`; the rest of it read through
-/// after, so that its unpacking ends as it should.
+/// after, so that it is known to have come whole.
 fn with_member<T>(path: &Path, wanted: &str, with: impl FnOnce(&mut dyn Read) -> io::Result<T>) -> io::Result<T> {
     let mut file = fs::File::open(path)?;
     let (name, start, size) = members(&mut file)?
@@ -86,16 +70,9 @@ fn with_member<T>(path: &Path, wanted: &str, with: impl FnOnce(&mut dyn Read) ->
         .find(|(name, _, _)| name.starts_with(wanted))
         .ok_or_else(|| bad("a package without its files"))?;
     file.seek(SeekFrom::Start(start))?;
-    let (mut reader, thread) = reading(&name, file.take(size))?;
-    let got = with(&mut reader);
-    let drained = got.is_ok().then(|| io::copy(&mut reader, &mut io::sink()));
-    drop(reader);
-    let unpacked = finished(thread);
-    let got = got?;
-    if let Some(drained) = drained {
-        drained?;
-    }
-    unpacked?;
+    let mut reader = reading(&name, file.take(size))?;
+    let got = with(&mut reader)?;
+    io::copy(&mut reader, &mut io::sink())?;
     Ok(got)
 }
 
@@ -109,10 +86,67 @@ pub fn control_of(path: &Path) -> io::Result<Vec<u8>> {
     })
 }
 
+/// The control tar in the start of a package's file, unpacked; or how many
+/// bytes of the file it takes, where `head` is not enough.
+pub fn control_in(head: &[u8]) -> io::Result<Result<Vec<u8>, u64>> {
+    let mut at = 8;
+    if !head.starts_with(b"!<arch>\n") {
+        return Err(bad("not a package"));
+    }
+    // The first member, or the second, after `debian-binary`.
+    for _ in 0..3 {
+        let Some(line) = head.get(at..at + 60) else {
+            return Ok(Err(at as u64 + 60));
+        };
+        let name = String::from_utf8_lossy(&line[..16]).trim().trim_end_matches('/').to_string();
+        let size: usize = String::from_utf8_lossy(&line[48..58]).trim().parse().map_err(|_| bad("a damaged package"))?;
+        if size > MOST_CONTROL {
+            break;
+        }
+        let end = at + 60 + size;
+        if name.starts_with("control.tar") {
+            return match head.get(at + 60..end) {
+                Some(packed) => unpacked(&name, packed).map(Ok),
+                None => Ok(Err(end as u64)),
+            };
+        }
+        at = end + size % 2;
+    }
+    Err(bad("a package that does not say what it is"))
+}
+
+/// No package's control tar is near as large.
+const MOST_CONTROL: usize = 16 << 20;
+
 /// The files of the package file at `path` put in their places, read
 /// from it as they are unpacked.
-pub fn unpack_file(path: &Path, layout: &Layout) -> io::Result<Vec<PathBuf>> {
-    with_member(path, "data.tar", |reader| unpack(reader, layout))
+pub fn unpack_file(path: &Path, layout: &Layout, settings: &mut Settings) -> io::Result<Vec<PathBuf>> {
+    with_member(path, "data.tar", |reader| unpack(reader, layout, settings))
+}
+
+/// What `look` tells of each file: its place (`/usr/…`), where it points if
+/// it is a link, its size, and its bytes to be read.
+pub type Each<'a> = dyn FnMut(&Path, Option<PathBuf>, u64, &mut dyn Read) -> io::Result<()> + 'a;
+
+/// The files of the package file at `path`, told one after another as they
+/// are unpacked, and put nowhere.
+pub fn look(path: &Path, each: &mut Each) -> io::Result<()> {
+    with_member(path, "data.tar", |reader| {
+        for entry in tar::Archive::new(reader).entries()? {
+            let mut entry = entry?;
+            let inside = entry.path()?.into_owned();
+            let at = Path::new("/").join(inside.strip_prefix(".").unwrap_or(&inside));
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() {
+                let to = entry.link_name()?.map(|to| to.into_owned());
+                each(&at, Some(to.unwrap_or_default()), 0, &mut io::empty())?;
+            } else if kind.is_file() {
+                let size = entry.size();
+                each(&at, None, size, &mut entry)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn bad(what: &str) -> io::Error {
@@ -126,8 +160,7 @@ pub fn unpacked(name: &str, packed: &[u8]) -> io::Result<Vec<u8>> {
         let mut reader = ruzstd::StreamingDecoder::new(packed).map_err(|e| bad(&e.to_string()))?;
         reader.read_to_end(&mut out)?;
     } else if name.ends_with(".xz") {
-        let mut input = io::BufReader::new(packed);
-        lzma_rs::xz_decompress(&mut input, &mut out).map_err(|e| bad(&format!("{e:?}")))?;
+        lzma_rust2::XzReader::new(packed, true).read_to_end(&mut out)?;
     } else if name.ends_with(".gz") {
         flate2::read::GzDecoder::new(packed).read_to_end(&mut out)?;
     } else if name.ends_with(".tar") {
@@ -154,9 +187,9 @@ pub fn control_file(control: &[u8], wanted: &str) -> Option<String> {
 }
 
 /// The files of a data tar, put in their places: what was made, files
-/// and links (not folders), to be taken away again. A file already at a
-/// place in /etc is the person's and is left; elsewhere it is replaced.
-pub fn unpack(data: &mut dyn Read, layout: &Layout) -> io::Result<Vec<PathBuf>> {
+/// and links (not folders), to be taken away again. A file in /etc the
+/// person changed is left (`Settings`); elsewhere it is replaced.
+pub fn unpack(data: &mut dyn Read, layout: &Layout, settings: &mut Settings) -> io::Result<Vec<PathBuf>> {
     let mut made = Vec::new();
     let mut archive = tar::Archive::new(data);
     for entry in archive.entries()? {
@@ -176,7 +209,7 @@ pub fn unpack(data: &mut dyn Read, layout: &Layout) -> io::Result<Vec<PathBuf>> 
             fs::create_dir_all(parent)?;
         }
         let in_etc = at.starts_with(&layout.etc);
-        if in_etc && fs::symlink_metadata(&at).is_ok() {
+        if in_etc && !settings.may_put(&at) {
             continue;
         }
         // A folder is not replaced by a file or a link (`/bin -> usr/bin`,
@@ -201,6 +234,9 @@ pub fn unpack(data: &mut dyn Read, layout: &Layout) -> io::Result<Vec<PathBuf>> 
             io::copy(&mut entry, &mut out)?;
             drop(out);
             fs::set_permissions(&at, fs::Permissions::from_mode(mode & 0o7777))?;
+            if in_etc {
+                settings.put(&at);
+            }
         } else {
             continue;
         }
@@ -209,67 +245,9 @@ pub fn unpack(data: &mut dyn Read, layout: &Layout) -> io::Result<Vec<PathBuf>> 
     Ok(made)
 }
 
-/// The links an install script makes with `update-alternatives --install
-/// LINK NAME PATH PRIORITY [--slave LINK NAME PATH]…`: (link, path) each,
-/// the first a script names for a link being the one kept.
-pub fn alternatives(script: &str) -> Vec<(String, String)> {
-    let joined = script.replace("\\\n", " ");
-    let mut out = Vec::new();
-    for line in joined.lines() {
-        let words: Vec<String> = line
-            .split_whitespace()
-            .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string())
-            .collect();
-        let Some(start) = words.iter().position(|w| w == "--install") else {
-            continue;
-        };
-        if !words.iter().any(|w| w.ends_with("update-alternatives")) {
-            continue;
-        }
-        let mut i = start;
-        while i + 3 < words.len() {
-            let flag = &words[i];
-            if flag == "--install" || flag == "--slave" {
-                let (link, path) = (&words[i + 1], &words[i + 3]);
-                if link.starts_with('/') && path.starts_with('/') && !link.contains('$') && !path.contains('$') {
-                    out.push((link.clone(), path.clone()));
-                }
-                i += if flag == "--install" { 5 } else { 4 };
-            } else {
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-/// A link at `link` (a path as the running system sees it) to `path`,
-/// where nothing is yet.
-pub fn alternative(layout: &Layout, link: &str, path: &str) -> Option<PathBuf> {
-    let at = layout.place(Path::new(link))?;
-    if fs::symlink_metadata(&at).is_ok() {
-        return None;
-    }
-    let _ = fs::create_dir_all(at.parent()?);
-    symlink(path, &at).ok()?;
-    Some(at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn alternatives_are_read_from_a_script() {
-        let script = "#!/bin/sh\nset -e\nupdate-alternatives --install /usr/bin/cc cc /usr/bin/gcc 20 \\\n  --slave /usr/share/man/man1/cc.1.gz cc.1.gz /usr/share/man/man1/gcc.1.gz\nupdate-alternatives --install \"$X\" y z 1\n";
-        assert_eq!(
-            alternatives(script),
-            [
-                ("/usr/bin/cc".to_string(), "/usr/bin/gcc".to_string()),
-                ("/usr/share/man/man1/cc.1.gz".to_string(), "/usr/share/man/man1/gcc.1.gz".to_string())
-            ]
-        );
-    }
 
     #[test]
     fn an_archive_s_members_are_found() {
@@ -286,5 +264,23 @@ mod tests {
         assert_eq!(found[1].0, "x.tar");
         let (start, size) = (found[1].1 as usize, found[1].2 as usize);
         assert_eq!(&ar[start..start + size], b"abc");
+    }
+
+    #[test]
+    fn an_xz_is_unpacked_and_one_cut_short_or_damaged_is_not() {
+        let packed: Vec<u8> = vec![
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x04, 0xc0,
+            0x1b, 0x17, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xef, 0x92, 0xa2, 0x34, 0x01, 0x00, 0x16, 0x74, 0x68, 0x65, 0x20, 0x66, 0x69, 0x6c,
+            0x65, 0x73, 0x20, 0x6f, 0x66, 0x20, 0x61, 0x20, 0x70, 0x61, 0x63, 0x6b, 0x61, 0x67,
+            0x65, 0x0a, 0x00, 0x00, 0x22, 0xd5, 0xab, 0x4f, 0x82, 0x94, 0xc6, 0xbe, 0x00, 0x01,
+            0x37, 0x17, 0xd8, 0x90, 0x52, 0x33, 0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x59, 0x5a
+        ];
+        assert_eq!(unpacked("control.tar.xz", &packed).unwrap(), b"the files of a package\n");
+        assert!(unpacked("control.tar.xz", &packed[..packed.len() - 30]).is_err());
+        let mut damaged = packed.clone();
+        damaged[30] ^= 1;
+        assert!(unpacked("control.tar.xz", &damaged).is_err());
     }
 }
