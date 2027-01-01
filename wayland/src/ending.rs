@@ -54,7 +54,7 @@ pub(crate) struct Process {
     pub(crate) pid: i32,
     parent: i32,
     /// It is a sandbox's (Flatpak's), round what runs in it.
-    round: bool,
+    pub(crate) round: bool,
     /// When it started, in seconds since the computer did.
     started: f64,
 }
@@ -126,7 +126,7 @@ impl Ending {
             }
             let running = running.get_or_insert_with(processes);
             let tree = tree_from(pid, running);
-            let item = |of: &i32| tree.contains(of) || tree_from(whole(*of, running), running).contains(&pid);
+            let item = |of: &i32| tree.contains(of) || beside(*of, pid, running);
             if tree.iter().any(|each| showing.contains(each)) || items.iter().any(item) {
                 app.empty = None;
                 return true;
@@ -224,7 +224,7 @@ fn started_since(tree: &[i32], running: &[Process], within: Duration, now: f64) 
 
 /// The sandbox `pid` is in, else itself: what speaks for a Flatpak app on
 /// the bus is another process than the app, beside it in there.
-fn whole(pid: i32, running: &[Process]) -> i32 {
+pub(crate) fn whole(pid: i32, running: &[Process]) -> i32 {
     let mut top = pid;
     let mut at = pid;
     while let Some(parent) = running.iter().find(|p| p.pid == at).and_then(|p| running.iter().find(|q| q.pid == p.parent)) {
@@ -236,9 +236,33 @@ fn whole(pid: i32, running: &[Process]) -> i32 {
     top
 }
 
-/// Whether `item` speaks on the bus for `pid`, beside it in a sandbox.
+/// Whether `item` speaks on the bus for `pid`, beside it in a sandbox: under
+/// the same one, or, started apart from it as Flatpak does, marked with the
+/// same number of it.
 pub(crate) fn beside(item: i32, pid: i32, running: &[Process]) -> bool {
     tree_from(whole(item, running), running).contains(&pid)
+        || sandbox(item, running, &info_of).is_some_and(|number| sandbox(pid, running, &info_of) == Some(number))
+}
+
+/// What a sandbox says of itself to what runs in it, as `pid` sees it.
+fn info_of(pid: i32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()
+}
+
+/// The number of the sandbox `pid` is in, by what it or what is over it
+/// sees there: one in the sandbox of another (Steam's helper's) may not see
+/// it itself.
+fn sandbox(pid: i32, running: &[Process], info: &dyn Fn(i32) -> Option<String>) -> Option<String> {
+    let mut at = pid;
+    // No deeper than any is: two lists read apart could go round.
+    for _ in 0..64 {
+        let said = info(at);
+        if let Some(number) = said.as_deref().and_then(|text| text.lines().find_map(|line| line.strip_prefix("instance-id="))) {
+            return Some(number.trim().to_string());
+        }
+        at = running.iter().find(|each| each.pid == at).map(|each| each.parent).filter(|&parent| parent > 1)?;
+    }
+    None
 }
 
 /// `pid` and every process under it.
@@ -375,5 +399,33 @@ mod tests {
         assert_eq!(whole(30, &running), 30);
         let said = "12 (bwrap) S 11 1 1 0 -1 4194560 1 0 0 0 5 2 0 0 20 0 9 0 12345 1000 200";
         assert!(process_in(12, said, 100.0).unwrap().round);
+    }
+
+    /// Steam's: its window is of process 15, in a sandbox within Flatpak's,
+    /// and 21, started apart from both, speaks for it on the bus.
+    #[test]
+    fn what_speaks_for_a_sandbox_from_outside_it_is_known_by_its_number() {
+        let process = |pid, parent, round| Process { pid, parent, round, started: 0.0 };
+        let running = [
+            process(10, 2, true),
+            process(11, 10, true),
+            process(12, 11, false),
+            process(14, 12, true),
+            process(15, 14, false),
+            process(20, 1, true),
+            process(21, 20, false),
+            process(30, 1, true),
+            process(31, 30, false),
+        ];
+        assert!(!tree_from(whole(21, &running), &running).contains(&15));
+        let info = |pid| match pid {
+            11 | 12 | 21 => Some("[Instance]\ninstance-id=1717438609\nbranch=stable\n".to_string()),
+            31 => Some("[Instance]\ninstance-id=42\n".to_string()),
+            _ => None,
+        };
+        assert_eq!(sandbox(15, &running, &info).as_deref(), Some("1717438609"));
+        assert_eq!(sandbox(21, &running, &info), sandbox(15, &running, &info));
+        assert_ne!(sandbox(31, &running, &info), sandbox(15, &running, &info));
+        assert_eq!(sandbox(2, &running, &info), None);
     }
 }

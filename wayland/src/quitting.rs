@@ -138,7 +138,7 @@ impl State {
             }
             self.quits.push(Quit {
                 pid,
-                first: self.status.pids().into_iter().find(|&of| tree_from(of, &running).contains(&pid)).unwrap_or(pid),
+                first: self.first_of(pid, &running),
                 since: Instant::now(),
                 step: if own { Step::Keyed } else { Step::Asked },
                 stepped: Instant::now(),
@@ -152,6 +152,17 @@ impl State {
             });
         }
         keyed
+    }
+
+    /// The process all of `pid`'s app is under, where it has an item in the
+    /// bar: its window may be a helper's, started again when only that ends.
+    fn first_of(&self, pid: i32, running: &[Process]) -> i32 {
+        let items = self.status.pids();
+        if let Some(of) = items.iter().find(|&&of| tree_from(of, running).contains(&pid)) {
+            return *of;
+        }
+        // In a sandbox another process speaks for it: the sandbox, then.
+        if items.iter().any(|&of| crate::ending::beside(of, pid, running)) { crate::ending::whole(pid, running) } else { pid }
     }
 
     fn of_process(&self, pid: i32) -> Vec<usize> {
@@ -318,8 +329,13 @@ impl State {
 
     fn tell_to_end(&self, quit: &mut Quit, running: &[Process]) {
         quit.started = self.started_by(quit, running);
-        // SAFETY: a plain system call.
-        unsafe { libc::kill(quit.first, libc::SIGTERM) };
+        // A sandbox passes nothing on to what is in it.
+        let round = running.iter().any(|each| each.pid == quit.first && each.round);
+        let told = if round { quit.started.clone() } else { vec![quit.first] };
+        for pid in told {
+            // SAFETY: a plain system call.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
         quit.answered = false;
         quit.step(Step::Told(Instant::now()));
     }
