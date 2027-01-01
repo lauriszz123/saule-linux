@@ -8,3 +8,10 @@ export from Done import *
 export from Failed import *
 export from ChooseKeyboard import *
 export from Account import *
+export from ChooseRegion import *
+export from ChooseZone import *
+export from ChooseWifi import *
+export from ChooseSize import *
+export from Share import *
+export from Repair import *
+export from NewPassword import *

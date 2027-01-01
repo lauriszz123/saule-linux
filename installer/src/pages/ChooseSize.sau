@@ -1,0 +1,75 @@
+-- How much of the disk Saule Linux gets, and how much the other system
+-- keeps: a slider between the two, no further than either can go.
+
+from uikit import *
+from model import Installation, Room
+from theme import Look
+from views import Choice, Step
+
+export class ChooseSize extends View
+  installation: Installation
+  refresh: Action
+
+  fn init(installation: Installation, refresh: Action, key: string? = nil)
+    self.super(key)
+    self.installation = installation
+    self.refresh = refresh
+  end
+
+  static gigabyte: float = 1000000000.0
+
+  -- A system's name and its share, one over the other.
+  static fn share(name: string, bytes: integer, side: StackAlignment) -> View
+    local size = Text(Room.said(bytes)).font(Look.titleSize * 0.9).foregroundStyle(Look.text)
+    local whose = Text(name).font(Look.bodySize).foregroundStyle(Look.dimText)
+    return VStack(alignment: side, sizing: StackSize.Fit, spacing: 2.0) do
+      show(whose.lineLimit(1))
+      show(size)
+    end
+  end
+
+  fn body(context: BuildContext) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    local room = installation.room!
+    local other = installation.disk()!.neighbours()
+    local gb = ChooseSize.gigabyte
+
+    local slider = Slider(
+      value: (installation.bytes as float) / gb,
+      min: (room.least as float) / gb,
+      max: (room.most as float) / gb,
+      step: 1.0,
+      onChanged: fn(value: float)
+        installation.bytes = Math.clamp(Math.floor(value * gb), room.least, room.most)
+        refresh()
+      end,
+      format: fn(value: float) -> string
+        return String.format("%.0f GB", value)
+      end,
+      width: Look.width(420.0)
+    )
+    local content = VStack(alignment: StackAlignment.Fill, sizing: StackSize.Fit, spacing: 14.0) do
+      HStack(alignment: StackAlignment.Center) do
+        ChooseSize.share("Saule Linux", installation.bytes, StackAlignment.Leading)
+        Spacer()
+        ChooseSize.share(other, room.shared - installation.bytes, StackAlignment.Trailing)
+      end
+      show(slider)
+    end
+
+    return Step(
+      title: "Choose the Size",
+      said: "Divide the disk between Saule Linux and " .. other .. ". Existing files are kept.",
+      content: content.frame(width: Look.width(420.0)),
+      aside: {Choice.quiet("Back", fn()
+        installation.back()
+        refresh()
+      end)},
+      forward: {Choice.main("Continue", fn()
+        installation.onward()
+        refresh()
+      end)}
+    )
+  end
+end

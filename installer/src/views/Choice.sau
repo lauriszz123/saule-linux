@@ -36,7 +36,7 @@ export class Choice
 
   -- What can't be undone. Never where the keyboard starts: Enter must not
   -- erase a disk.
-  static fn danger(label: string, onPressed: Action) -> View
+  static fn danger(label: string, onPressed: Action, enabled: boolean = true) -> View
     return Button(
       label: label,
       onPressed: onPressed,
@@ -44,7 +44,8 @@ export class Choice
       textColor: Look.text,
       textSize: Look.bodySize,
       padding: Look.buttonPadding,
-      radius: Look.buttonRadius
+      radius: Look.buttonRadius,
+      enabled: enabled
     )
   end
 end

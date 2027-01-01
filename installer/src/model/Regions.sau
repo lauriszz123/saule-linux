@@ -1,0 +1,279 @@
+-- Countries and regions, and what follows from one: the keyboard's layout
+-- most used there, and its time zones. Read from the time zone database's
+-- own lists, which the system carries:
+--
+--   LT	Lithuania                              iso3166.tab
+--   LT	+5441+02519	Europe/Vilnius           zone1970.tab
+
+export class Region
+  -- Its two letters: "LT".
+  code: string
+  name: string
+
+  fn init(code: string, name: string)
+    self.code = code
+    self.name = name
+  end
+end
+
+-- A time zone, by its largest city.
+export class Place
+  id: string
+  city: string
+
+  fn init(id: string)
+    self.id = id
+    local parts = String.split(id, "/")
+    self.city = String.replace(parts[#parts], "_", " ")
+  end
+end
+
+export class Regions
+  static folder: string = "/usr/share/zoneinfo"
+
+  static local known: table<Region>? = nil
+
+  -- Names said otherwise than the list has them.
+  static local names: table<string, string> = {
+    GB: "United Kingdom",
+    KR: "South Korea",
+    KP: "North Korea",
+    MM: "Myanmar",
+    CD: "Congo (Kinshasa)",
+    CG: "Congo (Brazzaville)",
+    TR: "Türkiye",
+  }
+
+  -- Where most people of a region with several zones live, when its list
+  -- begins elsewhere.
+  static local main: table<string, string> = {
+    RU: "Europe/Moscow",
+    CA: "America/Toronto",
+    AU: "Australia/Sydney",
+    BR: "America/Sao_Paulo",
+    MX: "America/Mexico_City",
+    AR: "America/Argentina/Buenos_Aires",
+    KZ: "Asia/Almaty",
+    MN: "Asia/Ulaanbaatar",
+    ID: "Asia/Jakarta",
+    CL: "America/Santiago",
+    NZ: "Pacific/Auckland",
+    GL: "America/Nuuk",
+    PF: "Pacific/Tahiti",
+    FM: "Pacific/Pohnpei",
+    KI: "Pacific/Tarawa",
+    EC: "America/Guayaquil",
+  }
+
+  -- Regions whose zones all have the same time, or where nearly everyone
+  -- lives in one: not asked about.
+  static local one: table<string, boolean> = {
+    AR: true,
+    CN: true,
+    CY: true,
+    KZ: true,
+    PS: true,
+    UZ: true,
+  }
+
+  -- Layouts that are not called by the region's letters. (The keyboards'
+  -- names are XKB's.)
+  static local layouts: table<string, string> = {
+    US: "us",
+    CA: "us",
+    AU: "us",
+    NZ: "us",
+    ZA: "us",
+    IN: "us",
+    SG: "us",
+    PH: "us",
+    MY: "us",
+    ID: "us",
+    CN: "us",
+    HK: "us",
+    TW: "us",
+    NL: "us",
+    KR: "kr",
+    NG: "us",
+    KE: "us",
+    GH: "us",
+    ZW: "us",
+    IE: "ie",
+    GB: "gb",
+    IM: "gb",
+    JE: "gb",
+    GG: "gb",
+    GI: "gb",
+    AT: "at",
+    LI: "ch",
+    LU: "fr",
+    MC: "fr",
+    CY: "gr",
+    SM: "it",
+    VA: "it",
+    AD: "es",
+    GL: "dk",
+    AX: "fi",
+    SJ: "no",
+    AR: "latam",
+    BO: "latam",
+    CL: "latam",
+    CO: "latam",
+    CR: "latam",
+    CU: "latam",
+    DO: "latam",
+    EC: "latam",
+    GT: "latam",
+    HN: "latam",
+    MX: "latam",
+    NI: "latam",
+    PA: "latam",
+    PE: "latam",
+    PR: "latam",
+    PY: "latam",
+    SV: "latam",
+    UY: "latam",
+    VE: "latam",
+    AE: "ara",
+    BH: "ara",
+    DZ: "ara",
+    EG: "ara",
+    IQ: "ara",
+    JO: "ara",
+    KW: "ara",
+    LB: "ara",
+    LY: "ara",
+    MA: "ara",
+    OM: "ara",
+    PS: "ara",
+    QA: "ara",
+    SA: "ara",
+    SD: "ara",
+    SY: "ara",
+    TN: "ara",
+    YE: "ara",
+  }
+
+  -- Every region, by name. None where the system carries no list.
+  static fn all() -> table<Region>
+    if Regions.known != nil then
+      return Regions.known!
+    end
+    local found: table<Region> = {}
+    for line in Regions.lines("iso3166.tab") do
+      local fields = String.split(line, "\t")
+      if #fields >= 2 then
+        local code = fields[1]
+        Table.insert(found, Region(code, Regions.names[code] ?? fields[2]))
+      end
+    end
+    Table.sort(found, fn(a: Region, b: Region) -> boolean
+      return a.name < b.name
+    end)
+    Regions.known = found
+    return found
+  end
+
+  static fn find(code: string) -> Region?
+    for region in Regions.all() do
+      if region.code == code then
+        return region
+      end
+    end
+    return nil
+  end
+
+  -- Those whose name has `query` in it, the ones that begin with it
+  -- first; all of them for "".
+  static fn matching(query: string) -> table<Region>
+    local wanted = String.lower(String.trim(query))
+    if wanted == "" then
+      return Regions.all()
+    end
+    local first: table<Region> = {}
+    local rest: table<Region> = {}
+    for region in Regions.all() do
+      local name = String.lower(region.name)
+      if String.starts(name, wanted) then
+        Table.insert(first, region)
+      elseif String.contains(name, wanted) then
+        Table.insert(rest, region)
+      end
+    end
+    for region in rest do
+      Table.insert(first, region)
+    end
+    return first
+  end
+
+  -- The time zones of the region `code`, the one most live in first: its
+  -- own, or where it has none of its own (Denmark's clocks go by
+  -- Berlin's) the one it shares.
+  static fn zones(code: string) -> table<Place>
+    local own: table<Place> = {}
+    local shared: table<Place> = {}
+    for line in Regions.lines("zone1970.tab") do
+      local fields = String.split(line, "\t")
+      if #fields >= 3 then
+        local codes = String.split(fields[1], ",")
+        for i = 1, #codes do
+          if codes[i] == code and i == 1 then
+            Table.insert(own, Place(fields[3]))
+          elseif codes[i] == code then
+            Table.insert(shared, Place(fields[3]))
+          end
+        end
+      end
+    end
+    if #own == 0 then
+      if #shared == 0 then
+        return {}
+      end
+      return {shared[1]}
+    end
+    local main = Regions.main[code] ?? ""
+    local ordered: table<Place> = {}
+    for place in own do
+      if place.id == main then
+        Table.insert(ordered, place)
+      end
+    end
+    for place in own do
+      if place.id != main then
+        Table.insert(ordered, place)
+      end
+    end
+    if Regions.one[code] ?? false then
+      return {ordered[1]}
+    end
+    return ordered
+  end
+
+  -- The keyboard's layout to suggest in the region `code`, of those there
+  -- are (`layouts`, {code, name} each): "us" where none is its own.
+  static fn keyboard(code: string, layouts: table<table<string>>) -> string
+    local wanted = Regions.layouts[code] ?? String.lower(code)
+    for layout in layouts do
+      if layout[1] == wanted then
+        return wanted
+      end
+    end
+    return "us"
+  end
+
+  static local fn lines(name: string) -> table<string>
+    local file = Io.open(Regions.folder .. "/" .. name, IoMode.Read)
+    if file == nil then
+      return {}
+    end
+    local text = file!.read("a") ?? ""
+    file!.close()
+    local out: table<string> = {}
+    for line in String.split(text, "\n") do
+      if line != "" and not String.starts(line, "#") then
+        Table.insert(out, line)
+      end
+    end
+    return out
+  end
+end

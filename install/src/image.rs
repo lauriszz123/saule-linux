@@ -60,7 +60,7 @@ pub fn make(out: &Path, root: &Path, efi: &Path, megabytes: Option<u64>) -> io::
 fn megabytes_for(bytes: u64) -> u64 {
     let megabytes = bytes.div_ceil(1 << 20);
     // … and the partition for UEFI after it.
-    let needed = 1 + megabytes + megabytes / 10 + 4 + u64::from(EFI_SECTORS) / 2048;
+    let needed = 1 + megabytes + megabytes / 10 + 4 + EFI_SECTORS / 2048;
     needed.div_ceil(8) * 8
 }
 

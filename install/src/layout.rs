@@ -25,16 +25,16 @@
 pub const SECTOR: u64 = 512;
 
 /// Where the first partition starts, in sectors: at the first megabyte.
-pub const FIRST_PARTITION: u32 = 2048;
+pub const FIRST_PARTITION: u64 = 2048;
 
 /// The system partition on a hard disk: room for the kernel and initramfs
 /// several times over, so that a later, larger system still fits.
-pub const SYSTEM_SECTORS: u32 = 512 * 2048;
+pub const SYSTEM_SECTORS: u64 = 512 * 2048;
 
 /// The partition UEFI firmware starts from: as small as FAT32 comes, which
 /// is what the firmware is promised. `scripts/mkgrub.sh` makes the file
 /// system that fills it, and has the same number.
-pub const EFI_SECTORS: u32 = 34 * 2048;
+pub const EFI_SECTORS: u64 = 34 * 2048;
 
 /// What an ext file system holding the system is called on a hard disk,
 pub const SYSTEM_LABEL: &str = "SAULE-BOOT";
@@ -46,17 +46,17 @@ pub const DATA_LABEL: &str = "SAULE";
 /// A partition: where it starts and how long it is, in sectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
-    pub start: u32,
-    pub sectors: u32,
+    pub start: u64,
+    pub sectors: u64,
 }
 
 impl Partition {
     pub fn offset(&self) -> u64 {
-        u64::from(self.start) * SECTOR
+        self.start * SECTOR
     }
 
     pub fn bytes(&self) -> u64 {
-        u64::from(self.sectors) * SECTOR
+        self.sectors * SECTOR
     }
 }
 
@@ -72,21 +72,28 @@ pub struct Layout {
 
 /// The smallest disk the system and a little data fit on, in sectors:
 /// the system partition and as much again, and the one for UEFI.
-pub const SMALLEST_DISK: u64 =
-    FIRST_PARTITION as u64 + 2 * SYSTEM_SECTORS as u64 + EFI_SECTORS as u64;
+pub const SMALLEST_DISK: u64 = FIRST_PARTITION + 2 * SYSTEM_SECTORS + EFI_SECTORS;
+
+/// Where an MBR stops counting: it has 32 bits for a sector.
+pub const MBR_END: u64 = u32::MAX as u64;
 
 /// What an MBR calls a Linux partition, and an EFI system partition.
 const LINUX: u8 = 0x83;
 pub const EFI_SYSTEM: u8 = 0xEF;
 
 impl Layout {
-    /// A hard disk: the system, then data to the end. An MBR counts
-    /// sectors in 32 bits, so the data stops at 2 TiB on a larger disk.
+    /// A hard disk with an MBR: the system, then data to the end. An MBR
+    /// counts sectors in 32 bits, so the data stops at 2 TiB on a larger
+    /// disk.
     pub fn disk(sectors: u64) -> Option<Layout> {
-        if sectors < SMALLEST_DISK {
+        Layout::up_to(sectors.min(MBR_END))
+    }
+
+    /// The same, up to the sector `end`, whatever table lists it.
+    pub fn up_to(end: u64) -> Option<Layout> {
+        if end < SMALLEST_DISK {
             return None;
         }
-        let end = sectors.min(u64::from(u32::MAX)) as u32;
         let data_start = FIRST_PARTITION + SYSTEM_SECTORS;
         let efi_start = end - EFI_SECTORS;
         Some(Layout {
@@ -108,7 +115,7 @@ impl Layout {
     /// A stick, or its image: the system from the first megabyte on, then
     /// GRUB for UEFI at the end.
     pub fn stick(sectors: u64) -> Option<Layout> {
-        let end = sectors.min(u64::from(u32::MAX)) as u32;
+        let end = sectors.min(MBR_END);
         if end <= FIRST_PARTITION + EFI_SECTORS {
             return None;
         }
@@ -155,7 +162,7 @@ impl Layout {
 /// Where the table starts in the first sector.
 pub const TABLE_AT: usize = 440;
 
-fn entry(partition: Partition, kind: u8, active: bool) -> [u8; 16] {
+pub fn entry(partition: Partition, kind: u8, active: bool) -> [u8; 16] {
     // Past what cylinders, heads and sectors can say: every tool then
     // goes by the sector numbers after them.
     const CHS_LIMIT: [u8; 3] = [0xFE, 0xFF, 0xFF];
@@ -165,14 +172,24 @@ fn entry(partition: Partition, kind: u8, active: bool) -> [u8; 16] {
     entry[1..4].copy_from_slice(&CHS_LIMIT);
     entry[4] = kind;
     entry[5..8].copy_from_slice(&CHS_LIMIT);
-    entry[8..12].copy_from_slice(&partition.start.to_le_bytes());
-    entry[12..16].copy_from_slice(&partition.sectors.to_le_bytes());
+    // An MBR counts in 32 bits, which its layouts keep to (`MBR_END`).
+    entry[8..12].copy_from_slice(&(partition.start as u32).to_le_bytes());
+    entry[12..16].copy_from_slice(&(partition.sectors as u32).to_le_bytes());
     entry
 }
 
 /// The partitions an MBR's table lists, in its order; empty entries left
 /// out. `sector` is the disk's first.
 pub fn partitions_in(sector: &[u8; 512]) -> Vec<(u8, Partition)> {
+    slots_in(sector)
+        .into_iter()
+        .map(|(_, kind, partition)| (kind, partition))
+        .collect()
+}
+
+/// The same, each with the number of the entry it is in (from 1), which
+/// is what the kernel calls it by: an empty entry before it counts.
+pub fn slots_in(sector: &[u8; 512]) -> Vec<(u32, u8, Partition)> {
     if sector[510] != 0x55 || sector[511] != 0xAA {
         return Vec::new();
     }
@@ -182,7 +199,11 @@ pub fn partitions_in(sector: &[u8; 512]) -> Vec<(u8, Partition)> {
             let kind = entry[4];
             let start = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
             let sectors = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
-            (kind != 0 && sectors != 0).then_some((kind, Partition { start, sectors }))
+            let partition = Partition {
+                start: u64::from(start),
+                sectors: u64::from(sectors),
+            };
+            (kind != 0 && sectors != 0).then_some((i as u32 + 1, kind, partition))
         })
         .collect()
 }
@@ -214,10 +235,7 @@ mod tests {
         // then GRUB for UEFI, which ends where the disk does.
         assert_eq!(data.start + data.sectors, layout.efi.start);
         assert_eq!(layout.efi.bytes(), 34 << 20);
-        assert_eq!(
-            u64::from(layout.efi.start) + u64::from(layout.efi.sectors),
-            NETBOOK
-        );
+        assert_eq!(layout.efi.start + layout.efi.sectors, NETBOOK);
     }
 
     #[test]
@@ -230,10 +248,10 @@ mod tests {
     fn a_disk_past_two_tebibytes_stops_where_the_table_can_count() {
         let layout = Layout::disk(8 << 32).unwrap();
         let efi = layout.efi;
-        assert_eq!(
-            u64::from(efi.start) + u64::from(efi.sectors),
-            u64::from(u32::MAX)
-        );
+        assert_eq!(efi.start + efi.sectors, MBR_END);
+        // A GPT has no such end.
+        let efi = Layout::up_to(8 << 32).unwrap().efi;
+        assert_eq!(efi.start + efi.sectors, 8 << 32);
     }
 
     #[test]

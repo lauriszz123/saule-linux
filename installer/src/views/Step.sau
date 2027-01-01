@@ -24,6 +24,8 @@ export class Step extends View
   done: boolean
   -- Said in the warning colour: what is about to be lost.
   grave: boolean
+  -- The content takes all the height there is: a list.
+  fills: boolean
 
   fn init(
     title: string,
@@ -33,6 +35,7 @@ export class Step extends View
     forward: table<View> = {},
     done: boolean = false,
     grave: boolean = false,
+    fills: boolean = false,
     key: string? = nil
   )
     self.super(key)
@@ -43,6 +46,7 @@ export class Step extends View
     self.forward = claimedAll(forward)
     self.done = done
     self.grave = grave
+    self.fills = fills
   end
 
   fn body(context: BuildContext) -> View
@@ -50,17 +54,30 @@ export class Step extends View
     if self.grave then
       ink = Look.warning
     end
-    local title = Text(self.title, style: Look.titleStyle())
+    local style = Look.titleStyle()
+    if Look.short() then
+      style = TextStyle(Look.text, 20.0, Look.strong)
+    end
+    local title = Text(self.title, style: style)
     local said = Text(self.said).font(Look.bodySize).foregroundStyle(ink)
-    local centred = said.lineLimit(4).multilineTextAlignment(TextAlign.Center)
+    local centred = said.lineLimit(12).multilineTextAlignment(TextAlign.Center)
 
     local foot: table<View> = {}
     local buttons: View = Spacer()
-    if Look.tablet then
+    if Look.short() then
+      -- Beside each other over the keys of a phone.
+      for button in self.aside do
+        Table.insert(foot, button.expanded())
+      end
+      for button in self.forward do
+        Table.insert(foot, button.expanded())
+      end
+      buttons = HStack(alignment: StackAlignment.Center, spacing: 10.0, children: foot)
+    elseif Look.tablet then
       -- On a tablet, one above another across the page, the way forward
       -- on top, as an iPad's setup has them.
-      for button in self.forward do
-        Table.insert(foot, button)
+      for i = #self.forward, 1, -1 do
+        Table.insert(foot, self.forward[i])
       end
       for button in self.aside do
         Table.insert(foot, button)
@@ -93,17 +110,32 @@ export class Step extends View
       if content == nil then
         Spacer()
       end
-      SunMark(self.done).frame(width: mark, height: mark)
-      Spacer().frame(height: 14.0)
-      show(title.lineLimit(2).multilineTextAlignment(TextAlign.Center).frame(width: Look.width(500.0)))
-      Spacer().frame(height: 8.0)
-      centred.frame(width: Look.textWidth())
-      Spacer().frame(height: 18.0)
-      if content != nil then
-        show(content!)
+      if not Look.short() then
+        SunMark(self.done).frame(width: mark, height: mark)
+        Spacer().frame(height: 14.0)
       end
-      Spacer()
-      show(buttons)
+      show(title.lineLimit(3).multilineTextAlignment(TextAlign.Center).frame(width: Look.width(500.0)))
+      -- With a phone's keys up there is only room for what is asked, and
+      -- for what is wrong.
+      if not Look.short() then
+        Spacer().frame(height: 8.0)
+        centred.frame(width: Look.textWidth())
+      end
+      Spacer().frame(height: 18.0)
+      if content == nil then
+        Spacer()
+      elseif self.fills then
+        content!.expanded()
+        Spacer().frame(height: 16.0)
+      elseif Look.tablet then
+        -- Taller than what the keys leave, it scrolls.
+        ScrollView(child: content!).frame(width: Look.width(0.0)).expanded()
+        Spacer().frame(height: 12.0)
+      else
+        show(content!)
+        Spacer()
+      end
+      buttons.frame(width: Look.width(504.0))
     end
   end
 end

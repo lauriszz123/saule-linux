@@ -9,7 +9,7 @@
 //!       every disk, one per line, tab-separated:
 //!       name, bytes, `internal` or `usb`, what is on it, model
 //!
-//!   saule-install install DISK [--keep-data] [--answers FILE] [--from FOLDER]
+//!   saule-install install DISK [--keep-data] [--newest] [--answers FILE] [--from FOLDER]
 //!       erase DISK (`sda`) and install onto it; see `target.rs` for what
 //!       it prints. Needs root.
 //!
@@ -46,15 +46,24 @@
 //!       the list given on standard input.
 
 mod answers;
+mod beside;
+mod checked;
 mod cpio;
 mod disks;
 mod drivers;
 mod efi;
+mod fuse;
 mod gpt;
 mod grub;
+mod held;
 mod image;
 mod layout;
+mod menu;
+mod newest;
+mod repair;
+mod shrink;
 mod sys;
+mod table;
 mod target;
 mod graphics;
 mod update;
@@ -75,9 +84,18 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["install", disk, options @ ..] => install(disk, options),
+        ["room", disk] => room(disk),
+        ["about", disk] => repair::about(disk),
+        ["repair", disk] => repair::repair(disk, None),
+        ["repair", disk, "--from", folder] => repair::repair(disk, Some(Path::new(folder))),
+        ["password", disk, "--answers", file] => {
+            answers::Answers::take(Path::new(file)).and_then(|answers| repair::password(disk, &answers))
+        }
+        ["remove", disk] => target::remove(disk),
         ["image", out, root, options @ ..] => image(out, root, options),
-        ["update", file] => update::apply(Path::new(file)),
-        ["tidy"] => update::tidy(),
+        ["update", file] => sys::alone().and_then(|_alone| update::apply(Path::new(file))),
+        ["tidy"] => sys::alone().and_then(|_alone| update::tidy()),
+        ["menu"] => sys::alone().and_then(|_alone| menu::run()),
         ["update-version", file] => update::version_of(Path::new(file)).map(|v| println!("{v}")),
         ["bundle", out, root, "--key", key, "--version", version] => {
             update::bundle(Path::new(out), Path::new(root), Path::new(key), version, None)
@@ -114,11 +132,17 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("usage: saule-install disks");
             eprintln!(
-                "       saule-install install DISK [--keep-data] [--answers FILE] [--from FOLDER]"
+                "       saule-install install DISK [--keep-data | --beside BYTES] [--newest] [--answers FILE] [--from FOLDER]"
             );
+            eprintln!("       saule-install room DISK");
+            eprintln!("       saule-install about DISK");
+            eprintln!("       saule-install repair DISK [--from FOLDER]");
+            eprintln!("       saule-install password DISK --answers FILE");
+            eprintln!("       saule-install remove DISK");
             eprintln!("       saule-install image OUT ROOT --efi IMAGE [--megabytes N]");
             eprintln!("       saule-install update FILE");
             eprintln!("       saule-install tidy");
+            eprintln!("       saule-install menu");
             eprintln!("       saule-install bundle OUT ROOT --key KEY --version VERSION");
             eprintln!("       saule-install graphics FILE");
             eprintln!("       saule-install graphics-wanted VERSION");
@@ -140,17 +164,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// How much of a disk Saule Linux can have beside what is on it.
+fn room(name: &str) -> std::io::Result<()> {
+    let disk = target::chosen(name)?;
+    let mut whole = std::fs::File::options().read(true).write(true).open(&disk.device)?;
+    let room = beside::room(&mut whole, disk.sectors, efi::uefi())?;
+    println!("{}", room.line());
+    Ok(())
+}
+
 fn install(disk: &str, options: &[&str]) -> std::io::Result<()> {
     let mut request = target::Request {
         disk,
-        keep_data: false,
+        way: target::Way::Erase,
         from: None,
         answers: answers::Answers::default(),
+        newest: false,
     };
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         match *option {
-            "--keep-data" => request.keep_data = true,
+            "--keep-data" => request.way = target::Way::Keep,
+            "--beside" => match rest.next().and_then(|bytes| bytes.parse().ok()) {
+                Some(bytes) => request.way = target::Way::Beside(bytes),
+                None => return Err(std::io::Error::other("--beside needs a number of bytes")),
+            },
+            "--newest" => request.newest = true,
             "--answers" => match rest.next() {
                 Some(file) => request.answers = answers::Answers::take(Path::new(file))?,
                 None => return Err(std::io::Error::other("--answers needs a file")),

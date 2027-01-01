@@ -63,6 +63,7 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 
+use crate::checked::{Sums, PIECE};
 use crate::cpio;
 use crate::disks;
 use crate::layout::{self, SYSTEM_LABEL};
@@ -72,7 +73,7 @@ pub(crate) const MAGIC: &str = "SAULE-UPDATE 1";
 const SIGNATURE: u64 = 64;
 pub(crate) const TARGET_AT: &str = "/run/saule/update";
 /// Where init keeps the system partition mounted, read only.
-const MOUNTED: &str = "/run/saule/disk";
+pub(crate) const MOUNTED: &str = "/run/saule/disk";
 /// The file the apps travel in front of, and where they are kept.
 const INITRAMFS: &str = "initramfs.cpio.gz";
 const DISK: &str = "disk";
@@ -93,6 +94,9 @@ pub struct Header {
     pub files: Vec<(String, u64)>,
     /// Where the first file's bytes start.
     pub(crate) body_at: u64,
+    /// What the file was as it was checked: it is read by these alone from
+    /// then on (`checked.rs`).
+    pub(crate) sums: Sums,
 }
 
 fn refuse<T>(why: impl Into<String>) -> io::Result<T> {
@@ -125,9 +129,8 @@ fn allowed(name: &str) -> bool {
         })
 }
 
-fn read_header(file: &mut File) -> io::Result<Header> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(&mut *file);
+fn read_header(file: &mut File, sums: Sums) -> io::Result<Header> {
+    let mut reader = BufReader::new(sums.over(file));
     let mut at = 0u64;
     let mut line = String::new();
     let mut next = |line: &mut String, at: &mut u64| -> io::Result<String> {
@@ -169,12 +172,13 @@ fn read_header(file: &mut File) -> io::Result<Header> {
         version,
         files,
         body_at: at,
+        sums,
     })
 }
 
-/// The SHA-512 of all of `file` but the signature at its end, and the
-/// signature.
-fn digest_and_signature(file: &mut File) -> io::Result<(Sha512, [u8; 64])> {
+/// The SHA-512 of all of `file` but the signature at its end, the
+/// signature, and the sums of the file's pieces as they were then.
+fn digest_and_signature(file: &mut File) -> io::Result<(Sha512, [u8; 64], Sums)> {
     let length = file.metadata()?.len();
     if length < SIGNATURE {
         return refuse("The update file is damaged.");
@@ -182,16 +186,18 @@ fn digest_and_signature(file: &mut File) -> io::Result<(Sha512, [u8; 64])> {
     file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha512::new();
     let mut left = length - SIGNATURE;
-    let mut buffer = vec![0u8; 1 << 20];
+    let mut sums = Sums::default();
+    let mut buffer = vec![0u8; PIECE];
     while left > 0 {
         let want = left.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..want])?;
         hash.update(&buffer[..want]);
+        sums.add(&buffer[..want]);
         left -= want as u64;
     }
     let mut signature = [0u8; 64];
     file.read_exact(&mut signature)?;
-    Ok((hash, signature))
+    Ok((hash, signature, sums))
 }
 
 pub(crate) fn key_from_hex(hex: &str) -> Option<[u8; 32]> {
@@ -216,13 +222,13 @@ pub fn check(file: &mut File, public: &str) -> io::Result<Header> {
     let Some(key) = key_from_hex(public).and_then(|key| VerifyingKey::from_bytes(&key).ok()) else {
         return refuse("This system has no key to check updates with.");
     };
-    let (hash, signature) = digest_and_signature(file)?;
+    let (hash, signature, sums) = digest_and_signature(file)?;
     let signature = Signature::from_bytes(&signature);
     if key.verify_prehashed(hash, None, &signature).is_err() {
         return refuse("The update is not signed by this system's maker, and was not installed.");
     }
-    let header = read_header(file)?;
-    let length = file.metadata()?.len();
+    let length = sums.length() + SIGNATURE;
+    let header = read_header(file, sums)?;
     let files: u64 = header.files.iter().map(|(_, length)| length).sum();
     if header.body_at + files + SIGNATURE != length {
         return refuse("The update file is damaged.");
@@ -383,14 +389,23 @@ pub fn apply(path: &Path) -> io::Result<()> {
     // Init keeps this partition mounted, read only, for the apps on it.
     let target = Mounted::writable(&device, Path::new(TARGET_AT))?;
     let pack = pack_for_update(&mut file, &header)?;
-    let written = write_into(
-        &mut file,
-        &header,
-        target.path(),
-        &running,
-        Path::new(INCOMING),
-        pack.as_deref(),
-    );
+    let mut write = || {
+        write_into(
+            &mut file,
+            &header,
+            target.path(),
+            &running,
+            Path::new(INCOMING),
+            pack.as_deref(),
+        )
+    };
+    let mut written = write();
+    // Full: an update is worth more than the way back from the one before.
+    let previous = target.path().join(PREVIOUS);
+    if written.as_ref().is_err_and(full) && previous.is_dir() {
+        fs::remove_dir_all(&previous)?;
+        written = write();
+    }
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
     target.unmount()?;
@@ -402,6 +417,20 @@ pub fn apply(path: &Path) -> io::Result<()> {
     );
     println!("done {}", header.version);
     Ok(())
+}
+
+/// The update in `path`, checked and put on the system partition of a
+/// system just installed (`newest.rs`), mounted at `target`, which has
+/// `there`; its packages into `incoming`. The version it is.
+pub(crate) fn apply_to(path: &Path, target: &Path, there: &str, incoming: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let header = check(&mut file, PUBLIC)?;
+    if older(&header.version, there) {
+        return refuse("The update is older than the version installed.");
+    }
+    let pack = pack_for_update(&mut file, &header)?;
+    write_into(&mut file, &header, target, there, incoming, pack.as_deref()).map_err(said)?;
+    Ok(header.version)
 }
 
 /// The version of the system running, as its release file says.
@@ -472,6 +501,10 @@ pub(crate) fn leftovers(target: &Path, running: &str) -> Vec<PathBuf> {
             }
         }
     }
+    // The new version runs: the one before it is not gone back to.
+    if known && running == next && target.join(PREVIOUS).is_dir() {
+        out.push(target.join(PREVIOUS));
+    }
     for folder in [target.to_path_buf(), target.join("drivers")] {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if half_written(&entry) {
@@ -502,6 +535,10 @@ pub fn tidy() -> io::Result<()> {
     if gone.is_empty() {
         return Ok(());
     }
+    // The version before this one, until this one has shown a screen.
+    if mounted.join(PREVIOUS).is_dir() && !shown() {
+        return Ok(());
+    }
     let Some(device) = system_device() else {
         return Ok(());
     };
@@ -514,6 +551,21 @@ pub fn tidy() -> io::Result<()> {
         println!("removed {}", path.strip_prefix(mounted).unwrap_or(&path).display());
     }
     Ok(())
+}
+
+/// Whether the desktop has come up, waited for for a while: init has a
+/// file made as the first screen is drawn (`../init/src/start_screen.rs`),
+/// where it shows a start screen until then.
+pub(crate) fn shown() -> bool {
+    let folder = Path::new("/run/saule/start");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while folder.is_dir() && !folder.join("up").exists() {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    true
 }
 
 /// The installed system's partition.
@@ -581,6 +633,8 @@ fn write_into(
     make_room(target, running);
 
     let mut made: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // As it was checked, or not at all.
+    let mut file = header.sums.over(file);
     let mut at = header.body_at;
     let mut buffer = vec![0u8; 1 << 20];
     // Each file beside its old self. One cut short (the disk full, the
@@ -612,7 +666,7 @@ fn write_into(
                     file.seek(SeekFrom::Start(at))?;
                     if cpio::begins(&start[..peeked]) {
                         let _ = fs::remove_dir_all(&apps_part);
-                        let mut reader = BufReader::new(&mut *file);
+                        let mut reader = BufReader::new(&mut file);
                         let read = cpio::unpack(&mut reader, left, &apps_part).or_else(|error| {
                             if full(&error) {
                                 Err(error)
@@ -660,6 +714,7 @@ fn write_into(
         }
         File::open(target.join(DISK))?.sync_all()?;
     }
+    keep_previous(target, running);
     for (part, place) in &made {
         if place == &incoming.join("index") {
             join_index(part, place)?;
@@ -684,6 +739,38 @@ fn write_into(
         }
     }
     Ok(())
+}
+
+/// Where the kernel and the initramfs an update replaced are, until the new
+/// version has started.
+pub(crate) const PREVIOUS: &str = "previous";
+/// What is kept there: what a version is started from. Its apps stay in
+/// its own folder of `disk`.
+pub(crate) const STARTED_FROM: [&str; 2] = ["vmlinuz", INITRAMFS];
+
+/// Keep what the running version started from, for a new version that
+/// doesn't start (`repair.rs`): under a second name, which takes no room
+/// until the first is given to the new one's. Where the files there are
+/// not the running version's (an update after an update, with no start in
+/// between), what is kept stays.
+fn keep_previous(target: &Path, running: &str) {
+    // None said: installed before that was, and not updated since.
+    let there = fs::read_to_string(target.join("version")).unwrap_or_else(|_| running.to_string());
+    if running.is_empty() || there.trim() != running {
+        return;
+    }
+    let folder = target.join(PREVIOUS);
+    let _ = fs::remove_dir_all(&folder);
+    let kept = fs::create_dir_all(&folder).and_then(|()| {
+        for name in STARTED_FROM {
+            fs::hard_link(target.join(name), folder.join(name))?;
+        }
+        // Last: without it the folder says nothing.
+        fs::write(folder.join("version"), format!("{running}\n"))
+    });
+    if kept.is_err() {
+        let _ = fs::remove_dir_all(&folder);
+    }
 }
 
 /// Start the machine with `pack`, if it started with another: GRUB's
@@ -736,13 +823,14 @@ fn switch_pack(target: &Path, pack: &str) -> io::Result<()> {
 /// The pack this machine's chips take, of those the update in `file`
 /// carries, by its `drivers.list`; `None` where it says none.
 fn pack_for_update(file: &mut File, header: &Header) -> io::Result<Option<String>> {
+    let mut file = header.sums.over(file);
     let mut at = header.body_at;
     let mut list = None;
     for (name, length) in &header.files {
         if name == "drivers.list" && *length < 1 << 20 {
             file.seek(SeekFrom::Start(at))?;
             let mut text = String::new();
-            Read::take(&mut *file, *length).read_to_string(&mut text)?;
+            Read::take(&mut file, *length).read_to_string(&mut text)?;
             list = Some(text);
         }
         at += length;
@@ -811,6 +899,29 @@ mod tests {
         let out = work.join("saule.update");
         bundle(&out, &root, &private, version, None).unwrap();
         (out, fs::read_to_string(public).unwrap())
+    }
+
+    /// An app may write in the folder an update was downloaded to: what it
+    /// changes once the signature was found right must not be installed.
+    #[test]
+    fn an_update_changed_after_it_was_checked_is_not_installed() {
+        let work = folder("swapped");
+        let (update, public) = made(&work, "2026.12.16");
+        let target = work.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("vmlinuz"), b"old kernel").unwrap();
+        let mut file = File::open(&update).unwrap();
+        let header = check(&mut file, &public).unwrap();
+        // The same file, written to by an app that has it in its home.
+        let mut bytes = fs::read(&update).unwrap();
+        let at = bytes.windows(10).position(|w| w == b"new kernel").unwrap();
+        bytes[at..at + 10].copy_from_slice(b"bad kernel");
+        fs::write(&update, &bytes).unwrap();
+        let written =
+            write_into(&mut file, &header, &target, "2026.12.15", &target.join("incoming"), None);
+        assert!(written.is_err());
+        assert_eq!(fs::read(target.join("vmlinuz")).unwrap(), b"old kernel");
+        assert!(!target.join("vmlinuz.new").exists());
     }
 
     /// A laptop that started on Intel's pack, its NVIDIA chip with none,
@@ -955,12 +1066,12 @@ mod tests {
     #[test]
     fn the_report_key_on_a_stick_is_never_in_an_update() {
         let work = folder("report-key");
-        let (out, _) = made(&work, "2026.12.15");
+        let (out, public) = made(&work, "2026.12.15");
         let bytes = fs::read(&out).unwrap();
         let found = bytes.windows(REPORT_KEY.len()).any(|w| w == REPORT_KEY);
         assert!(!found, "the update carries the stick's report key");
         let mut file = File::open(&out).unwrap();
-        let header = read_header(&mut file).unwrap();
+        let header = check(&mut file, &public).unwrap();
         assert!(header.files.iter().all(|(name, _)| !name.contains("report")));
         let _ = fs::remove_dir_all(&work);
     }
@@ -1057,6 +1168,16 @@ mod tests {
             fs::read_to_string(target.join("version")).unwrap(),
             "2026.11.25\n"
         );
+        // What the new version replaced is there to go back to, until that
+        // version runs.
+        let previous = target.join(PREVIOUS);
+        assert_eq!(fs::read(previous.join("vmlinuz")).unwrap(), b"old kernel");
+        assert_eq!(fs::read_to_string(previous.join("version")).unwrap(), "2026.11.01\n");
+        assert!(!leftovers(&target, "2026.11.01").contains(&previous));
+        assert!(leftovers(&target, "2026.11.25").contains(&previous));
+        // Updated again before that, the version that ran is still the one.
+        write_into(&mut file, &header, &target, "2026.11.01", &target.join("incoming"), None).unwrap();
+        assert_eq!(fs::read(previous.join("vmlinuz")).unwrap(), b"old kernel");
         // Nothing half-written is left.
         assert!(!target.join("vmlinuz.new").exists());
         fs::remove_dir_all(work).unwrap();

@@ -13,9 +13,10 @@ import shine
 from uikit import *
 from model import Form, Installation, Page
 from theme import Look
-from views import Sky, TouchKeys
-from pages import Account, ChooseDisk, ChooseKeyboard, Confirm, Done, Failed
-from pages import Installing, Welcome
+from views import Sky, StartCover, TouchKeys
+from pages import Account, ChooseDisk, ChooseKeyboard, ChooseRegion, ChooseSize
+from pages import ChooseWifi, ChooseZone, Confirm, Done, Failed, Installing
+from pages import NewPassword, Repair, Share, Welcome
 
 export class InstallerView extends View
   installation: Installation
@@ -52,18 +53,16 @@ export class InstallerView extends View
     end
   end
 
-  -- Where a page is in the installation's order, for which side the next
-  -- comes from.
-  static fn place(page: Page) -> integer
+  -- Whether `page` asks for typing: on a tablet with no keyboard it has
+  -- keys under it.
+  fn types(page: Page) -> boolean
     return match page
-      case Page.Welcome then 1
-      case Page.Keyboard then 2
-      case Page.Account then 3
-      case Page.Disks then 4
-      case Page.Confirm then 5
-      case Page.Installing then 6
-      case Page.Done then 7
-      case Page.Failed then 7
+      case Page.Region then true
+      case Page.Keyboard then true
+      case Page.Account then true
+      case Page.Password then true
+      case Page.Wifi then true
+      case _ then false
     end
   end
 
@@ -73,16 +72,20 @@ export class InstallerView extends View
       revision.set(revision.int(0) + 1)
     end
 
+    local scratch = context.data().scratch
+    -- Laid out for a tablet from the first page, where it is one. Not
+    -- before: how large the screen is, only an open window knows.
+    if scratch.laid == nil then
+      scratch.laid = true
+      Look.setTablet(Form.tablet)
+    end
+
     -- A new page: it comes in (`tick`), from the right going on and from
     -- the left going back.
-    local scratch = context.data().scratch
-    local at = InstallerView.place(self.installation.page)
-    local was = (scratch.page as integer?) ?? at
+    local at = self.installation.page
+    local was = (scratch.page as Page?) ?? at
     if at != was then
-      scratch.way = 1.0
-      if at < was then
-        scratch.way = -1.0
-      end
+      scratch.way = self.installation.turned as float
       scratch.turn = 0.0
     end
     scratch.page = at
@@ -91,9 +94,7 @@ export class InstallerView extends View
     local eased = 1.0 - (1.0 - turn) * (1.0 - turn) * (1.0 - turn)
     local shift = ((scratch.way as float?) ?? 1.0) * InstallerView.slide * (1.0 - eased)
 
-    local typing = Look.tablet and (
-      self.installation.page == Page.Keyboard or self.installation.page == Page.Account
-    )
+    local typing = Look.tablet and not Form.keyboard and self.types(at)
     Look.typing = typing
     local page = self.page(refresh)
     local padded = page.padding(Look.cardPadding)
@@ -110,7 +111,7 @@ export class InstallerView extends View
           TouchKeys(key: "keys").frame(height: TouchKeys.height())
         end
       end
-      return Theme(data: Look.theme(), child: screen)
+      return Theme(data: Look.theme(), child: ZStack(children: {screen, StartCover()}))
     end
 
     local sized = moving.frame(width: Look.cardWidth, height: Look.cardHeight)
@@ -125,7 +126,7 @@ export class InstallerView extends View
       Sky()
       show(card)
     end
-    return Theme(data: Look.theme(), child: screen)
+    return Theme(data: Look.theme(), child: ZStack(children: {screen, StartCover()}))
   end
 
   -- The view of the page the installation is on.
@@ -134,20 +135,20 @@ export class InstallerView extends View
     local page: View = Welcome(installation, refresh)
     match installation.page
       case Page.Welcome then nil
-      case Page.Keyboard then
-        page = ChooseKeyboard(installation, refresh)
-      case Page.Account then
-        page = Account(installation, refresh)
-      case Page.Disks then
-        page = ChooseDisk(installation, refresh)
-      case Page.Confirm then
-        page = Confirm(installation, refresh)
-      case Page.Installing then
-        page = Installing(installation)
-      case Page.Done then
-        page = Done(installation)
-      case Page.Failed then
-        page = Failed(installation, refresh)
+      case Page.Region then page = ChooseRegion(installation, refresh)
+      case Page.Zone then page = ChooseZone(installation, refresh)
+      case Page.Keyboard then page = ChooseKeyboard(installation, refresh)
+      case Page.Wifi then page = ChooseWifi(installation, refresh)
+      case Page.Account then page = Account(installation, refresh)
+      case Page.Disks then page = ChooseDisk(installation, refresh)
+      case Page.Share then page = Share(installation, refresh)
+      case Page.Size then page = ChooseSize(installation, refresh)
+      case Page.Confirm then page = Confirm(installation, refresh)
+      case Page.Repair then page = Repair(installation, refresh)
+      case Page.Password then page = NewPassword(installation, refresh)
+      case Page.Installing then page = Installing(installation)
+      case Page.Done then page = Done(installation)
+      case Page.Failed then page = Failed(installation, refresh)
     end
     return page
   end

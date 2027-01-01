@@ -1,0 +1,95 @@
+-- A disk with another system on it: beside that, or in place of it. Beside
+-- is chosen, once the disk has been looked at and there is room; where it
+-- can't be done, the row says why and what to do about it. With a Saule
+-- Linux there as well, that one can be installed again with its files kept.
+
+from uikit import *
+from model import Contents, Installation, Way
+from theme import Look
+from views import Choice, PickRow, Step
+
+export class Share extends View
+  installation: Installation
+  refresh: Action
+
+  fn init(installation: Installation, refresh: Action, key: string? = nil)
+    self.super(key)
+    self.installation = installation
+    self.refresh = refresh
+  end
+
+  fn row(title: string, detail: string, way: Way, enabled: boolean = true) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    return PickRow(title, installation.way == way and enabled, fn()
+      installation.way = way
+      refresh()
+    end, detail, enabled)
+  end
+
+  fn body(context: BuildContext) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    local disk = installation.disk()!
+    local other = disk.neighbours()
+    local there = disk.contents == Contents.Saule
+    local able = installation.room != nil
+
+    local rows: table<View> = {}
+    if there then
+      Table.insert(rows, self.row(
+        "Reinstall and keep files",
+        "Saule Linux is installed again, with its files and settings kept and without changes to " .. other .. ".",
+        Way.Keep
+      ))
+    end
+    local beside = "The files in " .. other .. " are kept. Which system to use is chosen when the computer starts."
+    local title = "Install beside " .. other
+    if there then
+      title = "Erase Saule Linux and install again"
+      beside = "The files in Saule Linux are erased, without changes to " .. other .. "."
+    end
+    if installation.measuring() then
+      beside = "Checking the disk…"
+    elseif not able then
+      beside = installation.refusal
+    end
+    Table.insert(rows, self.row(title, beside, Way.Beside, able or installation.measuring()))
+    local lost = Share.first(other) .. " and all files on the disk are erased."
+    if there then
+      lost = "Saule Linux, " .. other .. " and all files on the disk are erased."
+    end
+    Table.insert(rows, self.row("Erase the entire disk", lost, Way.Erase))
+
+    local list = VStack(
+      alignment: StackAlignment.Fill,
+      sizing: StackSize.Fit,
+      spacing: 8.0,
+      children: rows
+    )
+    local heading = "This Disk Contains " .. Share.first(other)
+    if #disk.others > 1 then
+      heading = "This Disk Contains Other Systems"
+    end
+    local ready = installation.way != Way.Beside or able
+    return Step(
+      title: heading,
+      said: disk.title() .. " (" .. disk.size() .. ")",
+      content: ScrollView(child: list).frame(width: Look.width(460.0)),
+      aside: {Choice.quiet("Back", fn()
+        installation.back()
+        refresh()
+      end)},
+      forward: {Choice.main("Continue", fn()
+        installation.onward()
+        refresh()
+      end, ready)},
+      fills: true
+    )
+  end
+
+  -- With its first letter large: "another Linux system" begins a sentence.
+  static fn first(text: string) -> string
+    return String.upper(String.sub(text, 1, 1)) .. String.sub(text, 2)
+  end
+end

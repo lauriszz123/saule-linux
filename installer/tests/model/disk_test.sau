@@ -1,0 +1,43 @@
+from model import Contents, Disk, Network, Room
+
+describe "A disk's line" do
+  test "says what is on it, Saule Linux's neighbours too" do
+    local disk = Disk.parse("sda\t250059350016\tinternal\tsaule\tHitachi\tWindows; Ubuntu 24.04.2 LTS\t")!
+    expect(disk.holds()).toBe("Contains Saule Linux and Windows and Ubuntu 24.04.2 LTS")
+    expect(disk.shared()).toBe(true)
+    expect(Disk.parse("sda\t250059350016\tinternal\twindows\tHitachi")!.neighbours()).toBe("Windows")
+    expect(Disk.parse("sda\t250059350016\tinternal\tblank\tHitachi\t\t")!.shared()).toBe(false)
+  end
+
+  test "one too small says so, and the stick is not listed" do
+    local disk = Disk.parse("sdb\t2004511744\tusb\tother\tOld\t\tsmall")!
+    expect(disk.small).toBe(true)
+    expect(disk.detail()).toBe("2.0 GB, on USB · Too small for Saule Linux")
+    expect(Disk.parse("sdd\t4004511744\tusb\tmedium\tStick") == nil).toBe(true)
+  end
+
+  test "the room beside another system is read" do
+    local room = Room.parse("room\t8000000000\t180000000000\t110000000000\t245000000000")!
+    expect(Room.said(room.usual)).toBe("110 GB")
+    expect(Room.parse("roam\t1\t2\t3\t4") == nil).toBe(true)
+  end
+end
+
+describe "The network's file" do
+  test "a cable counts once it has an address" do
+    Network.take("wired eth0")
+    Network.take("wired\teth0\t1\t-\nwifi\tnone\tidle\t0\t-\t")
+    expect(Network.online() or Network.radio).toBe(false)
+    Network.take("wired\teth0\t1\t10.0.2.15\n")
+    expect(Network.online()).toBe(true)
+  end
+
+  test "networks with odd names are whole" do
+    Network.take("wifi\ton\tjoined\t80\t10.0.0.2\tHome of Ada\nseen\t80\t1\t1\tHome of Ada\nseen\t40\t0\t0\tCafé 5 GHz\n")
+    expect(Network.name).toBe("Home of Ada")
+    expect(Network.seen[2].name).toBe("Café 5 GHz")
+    expect(Network.seen[1].known and Network.seen[1].secured).toBe(true)
+    expect(Network.online() and not Network.wired).toBe(true)
+    Network.take("")
+  end
+end

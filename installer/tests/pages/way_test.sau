@@ -1,0 +1,218 @@
+import shine
+from uikit import *
+from model import Battery, Form, Installation, Network, Page, Way
+from InstallerView import InstallerView
+from theme import Look
+from views import StartCover
+
+-- The installer walked through with dev/fake-install in the real tool's
+-- place: which pages are asked, and which are passed over.
+fn started(disks: string) -> Installation
+  Os.setenv("SAULE_INSTALL", Os.cwd() .. "/dev/fake-install")
+  Os.setenv("FAKE_DISKS", disks)
+  Os.setenv("FAKE_FAST", "1")
+  Os.setenv("SAULE_FORM", "laptop")
+  Network.take("wired\teth0\t1\t10.0.2.15\n")
+  Battery.folder = "/nowhere"
+  Form.check(10.0)
+  Look.setTablet(false)
+  local installation = Installation()
+  installation.findDisks()
+  return installation
+end
+
+-- Until `done` says so, or five seconds have gone.
+fn waited(installation: Installation, done: fn() -> boolean) -> nil
+  for i = 1, 500 do
+    installation.advance(0.1)
+    if done() then
+      return
+    end
+    Os.sleep(0.01)
+  end
+end
+
+fn ready(installation: Installation) -> nil
+  waited(installation, fn() -> boolean
+    return not installation.finding() and not installation.measuring()
+  end)
+end
+
+describe "The plain way" do
+  test "is a region, a keyboard, a name and Install" do
+    local it = started("one")
+    ready(it)
+    it.begin()
+    expect(it.page == Page.Region).toBe(true)
+    it.settleIn("LT")
+    expect(it.zone).toBe("Europe/Vilnius")
+    it.onward()
+    if it.page == Page.Keyboard then
+      expect(it.layout).toBe("lt")
+      it.onward()
+    end
+    expect(it.page == Page.Account).toBe(true)
+    it.person.named("Ada Lovelace")
+    it.onward()
+    -- The one disk is not asked about.
+    expect(it.page == Page.Confirm).toBe(true)
+    expect(it.disk()!.name).toBe("sda")
+    it.back()
+    expect(it.page == Page.Account).toBe(true)
+  end
+
+  test "a search for a region finds it, and a search for none chooses none" do
+    local it = started("one")
+    it.begin()
+    local t = Tester(InstallerView(it), device: Device("laptop", 1280, 800))
+    t.settle()
+    t.typeText("l")
+    t.settle()
+    expect(it.region).toBe("LA")
+    -- Laos is settled in; its keyboard waits for Continue.
+    t.typeText("ith")
+    t.settle()
+    expect(it.region).toBe("LT")
+    t.typeText("x")
+    t.settle()
+    expect(it.region).toBe("")
+    t.press("backspace")
+    t.settle()
+    it.onward()
+    expect(it.layout).toBe("lt")
+    t.close()
+  end
+
+  test "a country with several time zones is asked which" do
+    local it = started("one")
+    it.begin()
+    it.settleIn("US")
+    it.onward()
+    expect(it.page == Page.Zone).toBe(true)
+  end
+
+  test "Wi-Fi is asked about only without a cable" do
+    local it = started("one")
+    it.page = Page.Keyboard
+    Network.take("wifi\ton\tidle\t0\t-\t\n")
+    it.onward()
+    expect(it.page == Page.Wifi).toBe(true)
+    Network.take("wired\teth0\t1\t10.0.2.15\nwifi\ton\tidle\t0\t-\t\n")
+    it.page = Page.Keyboard
+    it.onward()
+    expect(it.page == Page.Account).toBe(true)
+  end
+end
+
+describe "A disk with another system" do
+  test "is asked about: beside it, and how much each gets" do
+    local it = started("windows")
+    ready(it)
+    it.page = Page.Account
+    it.onward()
+    expect(it.page == Page.Share).toBe(true)
+    expect(it.way == Way.Beside).toBe(true)
+    ready(it)
+    expect(it.bytes).toBe(110000000000)
+    it.onward()
+    expect(it.page == Page.Size).toBe(true)
+    it.onward()
+    expect(it.page == Page.Confirm).toBe(true)
+  end
+
+  test "with no room beside it, erasing is never what Continue does by itself" do
+    Os.setenv("FAKE_REFUSE", "1")
+    local it = started("windows")
+    ready(it)
+    it.page = Page.Account
+    it.onward()
+    ready(it)
+    Os.setenv("FAKE_REFUSE", "")
+    expect(String.starts(it.refusal, "Windows is not fully shut down.")).toBe(true)
+    expect(it.way == Way.Erase).toBe(false)
+  end
+end
+
+describe "The work" do
+  test "goes to its end, the bar never back" do
+    local it = started("one")
+    ready(it)
+    it.person.named("Ada")
+    it.page = Page.Confirm
+    it.start(it.work)
+    local last = 0.0
+    local back = false
+    waited(it, fn() -> boolean
+      back = back or it.bar.shown < last
+      last = it.bar.shown
+      return it.page == Page.Done
+    end)
+    expect(it.page == Page.Done).toBe(true)
+    expect(back).toBe(false)
+  end
+
+  test "stopped, it says why, and what was answered is still there" do
+    Os.setenv("FAKE_FAIL", "1")
+    local it = started("one")
+    ready(it)
+    it.person.named("Ada")
+    it.person.password = "secret"
+    it.person.verify = "secret"
+    it.trail = {Page.Welcome, Page.Region, Page.Account}
+    it.page = Page.Confirm
+    it.start(it.work)
+    waited(it, fn() -> boolean
+      return it.page == Page.Failed
+    end)
+    Os.setenv("FAKE_FAIL", "")
+    expect(it.failure).toBe("The USB drive was removed. Connect it again, then choose Try Again.")
+    -- An installation tried again has the password too.
+    expect(it.person.password).toBe("secret")
+    it.again()
+    ready(it)
+    expect(it.page == Page.Confirm).toBe(true)
+    it.back()
+    expect(it.page == Page.Account).toBe(true)
+  end
+end
+
+test "the country chosen is told with the time zone, and resetting a password says what it means" do
+  local it = started("one")
+  it.begin()
+  it.settleIn("LT")
+  expect(it.answers()).toContain("region LT")
+  it.page = Page.Password
+  local t = Tester(InstallerView(it), device: Device("laptop", 1280, 800))
+  t.settle()
+  expect(t.has("The disk is not encrypted. Anyone with this computer and a Saule Linux USB drive can reset the password.")).toBe(true)
+  expect(t.layoutProblems()).toEqual({})
+  t.close()
+end
+
+test "the network is known before its page: with no cable, Wi-Fi is asked about" do
+  local folder = Os.tmpname()
+  Os.remove(folder)
+  Os.mkdir(folder, true)
+  Network.at = folder
+  local say = fn(text: string)
+    local file = Io.open(folder .. "/network", IoMode.Write)!
+    file.write(text)
+    file.close()
+  end
+  say("wifi\ton\tidle\t0\t-\t\nseen\t80\t1\t0\tHome\n")
+  local it = started("one")
+  Network.take("")
+  it.page = Page.Keyboard
+  it.advance(1.0)
+  it.onward()
+  expect(it.page == Page.Wifi).toBe(true)
+  say("wired\teth0\t1\t10.0.2.15\nwifi\ton\tidle\t0\t-\t\n")
+  it.page = Page.Keyboard
+  it.advance(1.0)
+  it.onward()
+  expect(it.page == Page.Account).toBe(true)
+  expect(Network.online()).toBe(true)
+  Network.at = nil
+  Os.remove(folder .. "/network")
+  Os.remove(folder)
+end

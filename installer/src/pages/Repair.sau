@@ -1,0 +1,88 @@
+-- What to do with a Saule Linux that is on the disk: have it start again,
+-- give it a new password, install it again. Files are kept by all of
+-- them.
+
+from uikit import *
+from model import Battery, Installation, Page, Way, Work
+from theme import Look
+from views import Choice, PickRow, Step
+
+export class Repair extends View
+  installation: Installation
+  refresh: Action
+
+  fn init(installation: Installation, refresh: Action, key: string? = nil)
+    self.super(key)
+    self.installation = installation
+    self.refresh = refresh
+  end
+
+  fn body(context: BuildContext) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    local choice = context.state("choice", 1)
+    local disk = installation.disk()!
+
+    local names: table<table<string>> = {
+      {
+        "Repair startup",
+        "The disk is checked and damaged system files are replaced.",
+      },
+      {"Reset the password", "Files and settings are kept."},
+      {"Reinstall Saule Linux", "Files and settings are kept."},
+    }
+    if disk.shared() then
+      Table.insert(names, {
+        "Remove Saule Linux",
+        "Saule Linux and its files are erased, without changes to " .. disk.neighbours() .. ".",
+      })
+    end
+    local rows: table<View> = {}
+    for i = 1, #names do
+      Table.insert(rows, PickRow(names[i][1], choice.int(1) == i, fn()
+        choice.set(i)
+      end, names[i][2]))
+    end
+    local list = VStack(
+      alignment: StackAlignment.Fill,
+      sizing: StackSize.Fit,
+      spacing: 8.0,
+      children: rows
+    )
+
+    local onward = fn()
+      match choice.int(1)
+        case 1 then installation.start(Work.Repair)
+        case 2 then installation.open(Page.Password)
+        case 3 then
+          installation.way = Way.Keep
+          installation.start(Work.Install)
+        case _ then
+          installation.work = Work.Remove
+          installation.open(Page.Confirm)
+      end
+      refresh()
+    end
+
+    local said = disk.title() .. " (" .. disk.size() .. ")"
+    if installation.version != "" then
+      said = "Saule Linux " .. installation.version .. " on " .. said
+    end
+    local note = Battery.note()
+    if note != "" then
+      said = note
+    end
+    return Step(
+      title: "Repair Saule Linux",
+      said: said,
+      content: ScrollView(child: list).frame(width: Look.width(460.0)),
+      aside: {Choice.quiet("Back", fn()
+        installation.back()
+        refresh()
+      end)},
+      forward: {Choice.main("Continue", onward, not Battery.empty())},
+      grave: note != "",
+      fills: true
+    )
+  end
+end

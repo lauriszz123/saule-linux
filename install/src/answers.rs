@@ -9,6 +9,8 @@
 //!   account ada
 //!   password what was typed
 //!   keyboard lt
+//!   timezone Europe/Vilnius
+//!   region LT
 //! ```
 //!
 //! not as arguments, which any program can read of any other. The file is
@@ -22,7 +24,15 @@
 //!   account/password    what `saule-password` keeps of the password, for
 //!                       root alone to read; `saule-system` checks against
 //!                       it (../system/src/login.rs)
+//!   account/start       the same for the start menu, whose GRUB checks it
+//!                       another way (`menu.rs`)
 //!   system/keyboard     the layout, which the window manager types with
+//!   system/timezone     the time zone
+//!   system/region       the country it is used in: how Linux apps write
+//!                       dates and numbers (../system/src/region.rs)
+//!
+//! What the session chose since (`system/session`, which counts before
+//! these: `../init/src/system.rs`) goes where there is a new answer.
 //!
 //! An answer not given changes nothing: installing again with the files
 //! kept, and no name typed, leaves whose machine it was.
@@ -38,6 +48,8 @@ pub struct Answers {
     pub account: Option<String>,
     pub password: Option<String>,
     pub keyboard: Option<String>,
+    pub timezone: Option<String>,
+    pub region: Option<String>,
 }
 
 impl Answers {
@@ -79,6 +91,19 @@ impl Answers {
                 {
                     answers.keyboard = Some(value.to_string());
                 }
+                // `Europe/Vilnius`, `America/Argentina/Buenos_Aires`.
+                "timezone"
+                    if value.split('/').all(|part| {
+                        !part.is_empty()
+                            && part.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+                    }) =>
+                {
+                    answers.timezone = Some(value.to_string());
+                }
+                // A country's two letters.
+                "region" if value.len() == 2 && value.chars().all(|c| c.is_ascii_uppercase()) => {
+                    answers.region = Some(value.to_string());
+                }
                 _ => {}
             }
         }
@@ -102,17 +127,29 @@ impl Answers {
                 write(&account.join("user"), user, 0o644)?;
             }
             if let Some(password) = &self.password {
-                write(
-                    &account.join("password"),
-                    &saule_password::keep(password)?,
-                    0o600,
-                )?;
+                let kept = saule_password::keep(password)?;
+                write(&account.join("password"), &kept, 0o600)?;
+                // The start menu's (`menu.rs`).
+                write(&account.join("start"), &saule_password::for_menu(&kept, password)?, 0o600)?;
+                // How many digits, of a code (`../system/src/login.rs`).
+                match saule_password::for_code(&kept, password) {
+                    Some(line) => write(&account.join("digits"), &line, 0o600)?,
+                    None => drop(fs::remove_file(account.join("digits"))),
+                }
             }
         }
-        if let Some(keyboard) = &self.keyboard {
-            let system = data.join("system");
-            fs::create_dir_all(&system)?;
-            write(&system.join("keyboard"), keyboard, 0o644)?;
+        let system = data.join("system");
+        let settings = [
+            ("keyboard", &self.keyboard),
+            ("timezone", &self.timezone),
+            ("region", &self.region),
+        ];
+        for (name, value) in settings {
+            if let Some(value) = value {
+                fs::create_dir_all(&system)?;
+                write(&system.join(name), value, 0o644)?;
+                let _ = fs::remove_file(system.join("session").join(name));
+            }
         }
         Ok(())
     }
@@ -164,11 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn a_zone_is_a_name_and_not_a_way_to_another_file() {
+        let zone = |text: &str| Answers::parse(&format!("timezone {text}\n")).timezone;
+        assert!(zone("America/Argentina/Buenos_Aires").is_some());
+        assert!(zone("../../etc/passwd").is_none() && zone("/etc").is_none());
+    }
+
+    #[test]
     fn an_answer_not_given_is_not_one() {
         let answers = Answers::parse(
             "person \npassword\nkeyboard ../../etc\naccount Ada L\naccount ../x\nother thing\n",
         );
         assert!(answers.is_empty());
+        assert!(Answers::parse("region ../\nregion lt\n").is_empty());
         assert_eq!(
             Answers::parse("keyboard de(nodeadkeys)\n")
                 .keyboard
@@ -185,7 +230,12 @@ mod tests {
             account: Some("ada".into()),
             password: Some("two words".into()),
             keyboard: Some("lt".into()),
+            timezone: Some("Europe/Vilnius".into()),
+            region: Some("LT".into()),
         };
+        // Chosen in the system that was there before.
+        fs::create_dir_all(data.join("system/session")).unwrap();
+        fs::write(data.join("system/session/timezone"), "UTC\n").unwrap();
         answers.keep(&data).unwrap();
 
         assert_eq!(
@@ -204,6 +254,8 @@ mod tests {
             fs::read_to_string(data.join("system/keyboard")).unwrap(),
             "lt\n"
         );
+        assert_eq!(fs::read_to_string(data.join("system/region")).unwrap(), "LT\n");
+        assert!(!data.join("account/digits").exists());
         assert_eq!(
             fs::read_to_string(data.join("account/user")).unwrap(),
             "ada\n"
@@ -224,6 +276,19 @@ mod tests {
             &fs::read_to_string(data.join("account/password")).unwrap(),
             "two words"
         ));
+
+        // A code of digits: how many, for the lock screen. Another password,
+        // and it is forgotten.
+        let code = |password: &str| {
+            Answers { password: Some(password.into()), ..Answers::default() }.keep(&data).unwrap();
+            let kept = fs::read_to_string(data.join("account/password")).unwrap();
+            fs::read_to_string(data.join("account/digits"))
+                .ok()
+                .and_then(|line| saule_password::code(&kept, &line))
+        };
+        assert_eq!(code("204618"), Some(6));
+        assert_eq!(code("two words"), None);
+        assert!(!data.join("account/digits").exists());
         fs::remove_dir_all(data).unwrap();
     }
 }

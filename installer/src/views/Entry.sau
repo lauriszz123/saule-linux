@@ -1,4 +1,5 @@
--- A field something is typed in, in the installer's colours.
+-- A field something is typed in, in the installer's colours; and one with
+-- its name beside it (`Labelled`), which stays while something is in it.
 
 from uikit import *
 from theme import Look
@@ -45,5 +46,38 @@ export class Entry extends View
       onChanged: self.onChanged,
       onSubmitted: self.onSubmitted
     )
+  end
+end
+
+-- `child` with `label` at its left, or over it where there is no width for
+-- both.
+export class Labelled extends View
+  label: string
+  child: View
+
+  static column: float = 116.0
+
+  fn init(label: string, child: View, key: string? = nil)
+    self.super(key ?? label)
+    self.label = label
+    self.child = claimed(child) ?? child
+  end
+
+  fn body(context: BuildContext) -> View
+    local name = Text(self.label).font(Look.bodySize).foregroundStyle(Look.dimText)
+    if Look.tablet and Look.narrow() then
+      return VStack(alignment: StackAlignment.Fill, sizing: StackSize.Fit, spacing: 4.0) do
+        show(name)
+        show(self.child)
+      end
+    end
+    local width = Labelled.column
+    if Look.tablet then
+      width = 150.0
+    end
+    return HStack(alignment: StackAlignment.Center, spacing: 10.0) do
+      name.lineLimit(1).frame(width: width)
+      self.child.expanded()
+    end
   end
 end

@@ -17,6 +17,8 @@
 # 64-bit processor (Bay Trail tablets). It is written
 # whole to a partition of its own (the "EFI system partition").
 #
+# OUT_DIR has BOOTX64.EFI and BOOTIA32.EFI by themselves as well.
+#
 # `saule-install` puts all three on a disk: install/src/grub.rs says how.
 #
 # Both GRUBs hold only what booting Saule Linux takes: reading an MBR and an
@@ -24,6 +26,17 @@
 # with no driver for the graphics chip. Both look for their configuration at
 # /grub/grub.cfg on the first partition of the disk they were started from,
 # so the same files boot a stick and the disk installed from it.
+#
+# Beside another system (install/src/beside.rs) the first partition of the
+# disk isn't Saule Linux's, and the gap before it may be that system's. For
+# such a disk OUT_DIR has one more of each:
+#
+#   beside.img                     GRUB for a BIOS, which looks for the
+#                                  partition named SAULE-BOOT, on its own
+#                                  disk before the others
+#   besidex64.efi, besideia32.efi  GRUB for UEFI, which reads the grub.cfg
+#                                  beside itself (EFI/saule), which says
+#                                  which partition
 #
 # UEFI firmware with Secure Boot on refuses this GRUB, which nobody has
 # signed: Secure Boot has to be turned off in the firmware's settings.
@@ -80,7 +93,11 @@ export LD_LIBRARY_PATH="$tools/usr/lib/x86_64-linux-gnu:$tools/lib/x86_64-linux-
 
 # `(,msdos1)`: the first partition of whichever disk GRUB was loaded from.
 prefix='(,msdos1)/grub'
-modules="part_msdos ext2 normal configfile linux all_video"
+# The last three: the password asked for before the menu's entries can be
+# changed (install/src/menu.rs), and `[` for looking whether there is one.
+# A disk says which GRUB it has by a number, MADE there: raise it with
+# anything here that installed computers are to get.
+modules="part_msdos ext2 normal configfile linux all_video password_pbkdf2 gcry_sha512 test"
 # GRUB for UEFI also starts a disk with a GPT (what saule-install lays out
 # when UEFI started the installer: a tablet's firmware finds nothing in an
 # MBR). Its first partition is named by its number alone, `(,1)`: the
@@ -96,10 +113,29 @@ cp "$bios/boot.img" "$out/boot.img"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# `disk` stays the whole disk GRUB was loaded from: what started the other
+# system is started on it (`others.cfg`).
+cat > "$work/beside.cfg" <<'END'
+set disk=$root
+search.fs_label SAULE-BOOT root $root,
+set prefix=($root)/grub
+END
+beside_modules="search search_label search_fs_uuid chain"
+"$mkimage" --format=i386-pc --directory="$bios" --output="$out/beside.img" \
+    --prefix=/grub --config="$work/beside.cfg" biosdisk $modules $beside_modules
+"$mkimage" --format=x86_64-efi --directory="$efi" --output="$out/besidex64.efi" \
+    --prefix=/EFI/saule $efi_modules $beside_modules fat
+"$mkimage" --format=i386-efi --directory="$efi32" --output="$out/besideia32.efi" \
+    --prefix=/EFI/saule $efi_modules $beside_modules fat
+
 "$mkimage" --format=x86_64-efi --directory="$efi" --output="$work/BOOTX64.EFI" \
     --prefix="$efi_prefix" $efi_modules
 "$mkimage" --format=i386-efi --directory="$efi32" --output="$work/BOOTIA32.EFI" \
     --prefix="$efi_prefix" $efi_modules
+
+# Beside the others too: an installed computer's are replaced one by one.
+cp "$work/BOOTX64.EFI" "$work/BOOTIA32.EFI" "$out/"
 
 rm -f "$efi_image"
 truncate -s "${efi_megabytes}M" "$efi_image"

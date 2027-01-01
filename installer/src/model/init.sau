@@ -3,6 +3,14 @@
 
 export from Numbers import *
 export from Disk import *
+export from Run import *
 export from Tool import *
-export from Installation import *
+export from Room import *
+export from Bar import *
+export from Regions import *
+export from Network import *
+export from Battery import *
+export from Person import *
+export from Installation import Installation
+export from Steps import Page, Steps, Way, Work
 export from Form import *

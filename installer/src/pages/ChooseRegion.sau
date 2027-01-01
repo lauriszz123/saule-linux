@@ -1,0 +1,87 @@
+-- The country or region the computer is used in: the time zone and the
+-- keyboard's layout follow from it, so that neither is a question of its
+-- own where the answer is plain. A search narrows the list, and Enter
+-- takes the first found.
+
+from uikit import *
+from model import Installation, Region, Regions
+from theme import Look
+from views import Choice, Entry, PickList, Step
+
+export class ChooseRegion extends View
+  installation: Installation
+  refresh: Action
+
+  fn init(installation: Installation, refresh: Action, key: string? = nil)
+    self.super(key)
+    self.installation = installation
+    self.refresh = refresh
+  end
+
+  fn body(context: BuildContext) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    local query = context.state("query", "")
+    local wanted = query.text("")
+    local listed = Regions.matching(wanted)
+
+    local names: table<string> = {}
+    local at = 0
+    for i = 1, #listed do
+      Table.insert(names, listed[i].name)
+      if listed[i].code == installation.region then
+        at = i
+      end
+    end
+
+    local onward = fn()
+      if installation.region != "" then
+        installation.onward()
+        refresh()
+      end
+    end
+    local choose = fn(i: integer)
+      installation.settleIn(listed[i].code)
+      refresh()
+    end
+    local search = Entry(wanted, "Search", fn(text: string)
+      query.set(text)
+      -- What is typed picks the first that fits, so that a few letters
+      -- and Enter are enough.
+      local found = Regions.matching(text)
+      if String.trim(text) != "" then
+        local first = ""
+        if #found > 0 then
+          first = found[1].code
+        end
+        installation.settleIn(first)
+      end
+      refresh()
+    end, fn(text: string)
+      onward()
+    end, first: true)
+
+    local content = VStack(alignment: StackAlignment.Fill, spacing: 8.0) do
+      show(search)
+      PickList(names, at, choose, "No matching country or region.").expanded()
+    end
+
+    return Step(
+      title: "Select Your Country or Region",
+      said: "The time zone and the keyboard layout are set to match.",
+      content: Focus(
+        child: content,
+        tabStop: false,
+        onKeyDown: fn(event: KeyEvent) -> boolean
+          return PickList.arrows(event, #listed, at, choose)
+        end
+      ).frame(width: Look.width(400.0)),
+      aside: {Choice.quiet("Back", fn()
+        installation.back()
+        refresh()
+      end)},
+      forward: {Choice.main("Continue", onward, installation.region != "")},
+      fills: true
+    )
+  end
+end

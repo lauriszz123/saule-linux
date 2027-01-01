@@ -1,8 +1,9 @@
 -- Which disk: every disk of the computer but the stick it started from,
--- each with its size and what is on it. Nothing is written here.
+-- each with its size and what is on it. Nothing is written here. With only
+-- one disk to install on, this page is passed over.
 
 from uikit import *
-from model import Installation, Page
+from model import Installation
 from theme import Look
 from views import Choice, DiskRow, Step
 
@@ -20,46 +21,70 @@ export class ChooseDisk extends View
     local installation = self.installation
     local refresh = self.refresh
 
-    local back = fn()
-      installation.page = Page.Account
+    local back = Choice.quiet("Back", fn()
+      installation.back()
       refresh()
+    end)
+    if installation.finding() then
+      return Step(
+        title: "Looking for Disks",
+        said: "This can take a moment.",
+        content: ProgressView().frame(width: Look.width(240.0)),
+        aside: {back}
+      )
     end
-    local onward = fn()
-      installation.page = Page.Confirm
-      refresh()
-    end
-    local again = fn()
-      installation.findDisks()
-      refresh()
-    end
-
-    if #installation.disks == 0 then
+    if installation.choices() == 0 then
+      local said = "No disk suitable for installation was detected. Connect a disk, then choose Refresh."
+      if #installation.disks > 0 then
+        said = "The disks of this computer are too small. Saule Linux needs a disk of 4 GB or more. Connect another disk, then choose Refresh."
+      end
       return Step(
         title: "No Disk Found",
-        said: "No disk suitable for installation was detected. Connect a disk, then choose Refresh.",
-        aside: {Choice.quiet("Back", back)},
-        forward: {Choice.main("Refresh", again)}
+        said: said,
+        aside: {back},
+        forward: {Choice.main("Refresh", fn()
+          installation.findDisks()
+          refresh()
+        end)}
       )
     end
 
     local rows: table<View> = {}
     for i = 1, #installation.disks do
-      local choose = fn()
-        installation.chosen = i
-        refresh()
-      end
       local disk = installation.disks[i]
-      Table.insert(rows, DiskRow(disk, i == installation.chosen, choose))
+      if not installation.mending or installation.offers(disk) then
+        Table.insert(rows, DiskRow(disk, i == installation.chosen, fn()
+          installation.pick(i)
+          refresh()
+        end, installation.offers(disk)))
+      end
     end
-    local fill = StackAlignment.Fill
-    local list = VStack(alignment: fill, spacing: 8.0, children: rows)
+    local list = VStack(
+      alignment: StackAlignment.Fill,
+      sizing: StackSize.Fit,
+      spacing: 8.0,
+      children: rows
+    )
 
+    local title = "Select a Disk"
+    local said = "Choose the disk to install Saule Linux on."
+    if installation.mending then
+      said = "Choose the disk with the Saule Linux to repair."
+    end
     return Step(
-      title: "Select a Disk",
-      said: "Saule Linux is installed on an entire disk.",
-      content: ScrollView(child: list).frame(width: Look.width(460.0), height: Look.listHeight(176.0)),
-      aside: {Choice.quiet("Back", back)},
-      forward: {Choice.main("Continue", onward, installation.chosen > 0)}
+      title: title,
+      said: said,
+      content: ScrollView(child: list).frame(width: Look.width(460.0)),
+      aside: {back},
+      forward: {Choice.main("Continue", fn()
+        if installation.mending then
+          installation.look()
+        else
+          installation.onward()
+        end
+        refresh()
+      end, installation.chosen > 0)},
+      fills: true
     )
   end
 end

@@ -1,0 +1,73 @@
+-- `saule-install` at work: what it writes, taken a line at a time as it
+-- comes, and how it ended. Nothing here waits: the window asks each frame
+-- (`listen`).
+
+import shine
+
+type Line = fn(string) -> nil
+
+export class Run
+  local process: Process?
+  local heard: Line
+  -- What it wrote that hasn't ended in a new line yet.
+  local pending: string
+
+  ended: boolean
+  -- Why it stopped, when it failed: as the tool said it. "" when it
+  -- went well.
+  failure: string
+
+  fn init(process: Process?, heard: Line)
+    self.process = process
+    self.heard = heard
+    self.pending = ""
+    self.ended = false
+    self.failure = ""
+    if process == nil then
+      self.ended = true
+      self.failure = "The installer is missing from this USB drive."
+    end
+  end
+
+  -- Take what was written since last time, and notice the end. True when
+  -- there was something new.
+  fn listen() -> boolean
+    if self.ended then
+      return false
+    end
+    local process = self.process!
+    local said = Bytes.toString(process.read()) ?? ""
+    if said != "" then
+      local lines = String.split(self.pending .. said, "\n")
+      self.pending = lines[#lines]
+      for i = 1, #lines - 1 do
+        self.heard(lines[i])
+      end
+    end
+    local code = process.poll()
+    if code == nil or not process.atEof() then
+      return said != ""
+    end
+    self.ended = true
+    self.process = nil
+    if code! != 0 then
+      self.failure = Run.last(Bytes.toString(process.readErr()) ?? "")
+    end
+    return true
+  end
+
+  -- The last line of `text`: what is said to a person; what comes before
+  -- it is for the log.
+  static local fn last(text: string) -> string
+    local said = ""
+    for line in String.split(text, "\n") do
+      if String.trim(line) != "" then
+        said = String.trim(line)
+      end
+    end
+    if said == "" then
+      return "The installation stopped before it was complete."
+    end
+    return said
+  end
+end

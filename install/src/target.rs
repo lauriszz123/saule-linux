@@ -16,6 +16,10 @@
 //!    the partition at the end of the disk, copied from the stick's own,
 //!    and for a BIOS in the disk's first sectors, last of all.
 //!
+//! With `--beside BYTES` the disk is shared with the system that is on it:
+//! instead of 1, room is made in it (`beside.rs`), and 4 leaves what starts
+//! the other system where it is.
+//!
 //! With `--keep-data`, on a disk that has Saule Linux already: the same
 //! without 1, and with no new file system in 3. The system is written
 //! again and what was kept stays, but for the answers given this time.
@@ -24,9 +28,12 @@
 //! installer's window to show:
 //!
 //! ```text
-//!   step prepare | system | data | boot
+//!   plan prepare system data boot     the steps there will be
+//!   step prepare | room | system | data | software | boot | newest
+//!   moved 42             how far along making room is, in percent
 //!   copied 42            how much of the system is on the disk, in percent
 //!   driver gen3          the pack chosen (or `driver none`)
+//!   version 2027.1.2     what is installed, after `newest`
 //!   done
 //! ```
 //!
@@ -40,15 +47,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::answers::Answers;
+use crate::beside;
 use crate::disks::{self, Contents, Disk};
 use crate::drivers;
 use crate::grub::{self, Grub};
-use crate::layout::{self, Layout, DATA_LABEL, MEDIUM_LABEL, SYSTEM_LABEL, TABLE_AT};
+use crate::layout::{self, Layout, Partition, DATA_LABEL, MEDIUM_LABEL, SYSTEM_LABEL, TABLE_AT};
 use crate::sys::{self, Format, Mounted};
 
 /// Where the stick and the new system are mounted meanwhile.
 const MEDIUM_AT: &str = "/run/saule/medium";
 const TARGET_AT: &str = "/run/saule/target";
+const DATA_AT: &str = "/run/saule/target-data";
 
 /// The kernel options an installed system starts with when the stick
 /// doesn't say (its `cmdline` file).
@@ -56,14 +65,28 @@ const DEFAULT_OPTIONS: &str = "quiet";
 
 pub struct Request<'a> {
     pub disk: &'a str,
-    pub keep_data: bool,
+    pub way: Way,
     /// A folder laid out as the stick is, instead of the stick itself.
     pub from: Option<&'a Path>,
     /// What the person told the installer.
     pub answers: Answers,
+    /// The newest version instead of the stick's, where a network has it.
+    pub newest: bool,
 }
 
-fn say(line: &str) {
+/// What becomes of what is on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// All of it erased.
+    Erase,
+    /// Saule Linux is there, and its data stays.
+    Keep,
+    /// Another system is there, and stays: this many bytes are Saule
+    /// Linux's (`beside.rs`).
+    Beside(u64),
+}
+
+pub fn say(line: &str) {
     println!("{line}");
     let _ = io::stdout().flush();
 }
@@ -72,10 +95,9 @@ fn refuse<T>(why: impl Into<String>) -> io::Result<T> {
     Err(io::Error::other(why.into()))
 }
 
-pub fn install(request: &Request) -> io::Result<()> {
-    say("step prepare");
-
-    let disk = match disks::find(request.disk) {
+/// The disk called `name`, if it may be written to.
+pub fn chosen(name: &str) -> io::Result<Disk> {
+    let disk = match disks::find(name) {
         Some(disk) => disk,
         None => return refuse("That disk is no longer there."),
     };
@@ -85,6 +107,67 @@ pub fn install(request: &Request) -> io::Result<()> {
     if sys::in_use(&disk.name) {
         return refuse("The disk is in use.");
     }
+    Ok(disk)
+}
+
+/// The stick, or the folder standing in for it.
+pub struct Medium {
+    at: PathBuf,
+    _mounted: Option<Mounted>,
+}
+
+impl Medium {
+    pub fn find(from: Option<&Path>) -> io::Result<Medium> {
+        if let Some(folder) = from {
+            return Ok(Medium {
+                at: folder.to_path_buf(),
+                _mounted: None,
+            });
+        }
+        let mounted = mount_medium()?;
+        Ok(Medium {
+            at: mounted.path().to_path_buf(),
+            _mounted: Some(mounted),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.at
+    }
+}
+
+pub fn install(request: &Request) -> io::Result<()> {
+    install_on(request).map_err(|error| in_words(error, request.disk, request.from.is_none()))
+}
+
+/// `error` as it is shown to somebody: one of the system's own ("Input/output
+/// error") says nothing of what to do. `sticks`: the installation reads a
+/// stick, which may have been pulled out.
+fn in_words(error: io::Error, disk: &str, sticks: bool) -> io::Error {
+    let Some(number) = error.raw_os_error() else {
+        return error;
+    };
+    eprintln!("saule-install: {error}");
+    let gone = |contents: bool| !disks::all().iter().any(|each| {
+        if contents { each.contents == Contents::Medium } else { each.name == disk }
+    });
+    io::Error::other(if gone(false) {
+        "The disk is no longer connected.".to_string()
+    } else if sticks && gone(true) {
+        "The USB drive was removed. Connect it again, then choose Try Again.".to_string()
+    } else if number == libc::ENOSPC {
+        "There isn't enough space on the disk.".to_string()
+    } else if matches!(number, libc::EIO | libc::EROFS | libc::ENXIO | libc::ENODEV) {
+        "The USB drive or the disk could not be read or written. It may be damaged. Try again, or use another one.".to_string()
+    } else {
+        format!("The installation could not be completed ({error}).")
+    })
+}
+
+fn install_on(request: &Request) -> io::Result<()> {
+    say("step prepare");
+
+    let disk = chosen(request.disk)?;
     // Started by UEFI, the disk gets a GPT (see gpt.rs: a tablet's
     // firmware finds no EFI system partition in an MBR); by a BIOS, an MBR.
     let uefi = crate::efi::uefi();
@@ -100,39 +183,57 @@ pub fn install(request: &Request) -> io::Result<()> {
         ));
     };
 
-    // The stick, or the folder standing in for it.
-    let mounted;
-    let medium: &Path = match request.from {
-        Some(folder) => folder,
-        None => {
-            mounted = mount_medium()?;
-            mounted.path()
-        }
-    };
-    let grub = Grub::read(&medium.join("grub"))?;
+    // All that is needed of the stick is found before the disk is touched.
+    let stick = Medium::find(request.from)?;
+    let medium = stick.path();
+    let starter = Starter::on(medium)?;
     let system = System::on(medium)?;
     say(&format!(
         "driver {}",
         system.pack.as_deref().unwrap_or("none")
     ));
 
+    // What there is to do, for how far along each step is.
+    let mut plan = vec!["prepare"];
+    plan.extend(matches!(request.way, Way::Beside(_)).then_some("room"));
+    plan.extend(["system", "data"]);
+    plan.extend(medium.join("tools/usr").is_dir().then_some("software"));
+    plan.push("boot");
+    plan.extend(request.newest.then_some("newest"));
+    say(&format!("plan {}", plan.join(" ")));
+    let _ = fs::remove_file(crate::newest::SKIP);
+
     let mut whole = File::options().read(true).write(true).open(&disk.device)?;
 
-    let (system_device, data_device) = if request.keep_data {
-        (kept_system(&disk)?, None)
-    } else {
-        if uefi {
-            crate::gpt::write(&mut whole, &layout, disk.sectors)?;
+    let mut windows = matches!(disk.contents, Contents::Windows | Contents::WindowsAndLinux);
+    let mut ours = beside::shares(&mut whole, disk.sectors);
+    let (system_device, data_device) = match request.way {
+        Way::Keep => (kept_system(&disk)?, None),
+        Way::Beside(bytes) => {
+            starter.check_beside(uefi)?;
+            windows = beside::others(&mut whole, disk.sectors).iter().any(|name| name == "Windows");
+            say("step room");
+            let made = beside::make(&mut whole, disk.sectors, uefi, bytes, &mut |at| say(&format!("moved {at}")))?;
             sys::reread_partitions(&whole)?;
-        } else {
-            write_table(&mut whole, &layout)?;
+            ours = Some(made);
+            let devices = (made.system.number, made.data.number);
+            (partition_device(&disk, devices.0), Some(partition_device(&disk, devices.1)))
         }
-        let system_device = partition_device(&disk, 1);
-        let data_device = partition_device(&disk, 2);
-        sys::wait_for(&system_device)?;
-        sys::wait_for(&data_device)?;
-        (system_device, Some(data_device))
+        Way::Erase => {
+            ours = None;
+            if uefi {
+                crate::gpt::write(&mut whole, &layout, disk.sectors)?;
+                sys::reread_partitions(&whole)?;
+            } else {
+                write_table(&mut whole, &layout)?;
+            }
+            (partition_device(&disk, 1), Some(partition_device(&disk, 2)))
+        }
     };
+    sys::wait_for(&system_device)?;
+    if let Some(device) = &data_device {
+        sys::wait_for(device)?;
+    }
 
     say("step system");
     sys::format(
@@ -154,16 +255,19 @@ pub fn install(request: &Request) -> io::Result<()> {
     match data_device {
         Some(data_device) => {
             sys::format(&data_device, None, DATA_LABEL, Format::Data)?;
-            let local_clock =
-                matches!(disk.contents, Contents::Windows | Contents::WindowsAndLinux);
-            settle(&data_device, local_clock, &request.answers)?;
+            let clock = match (windows, ours.is_some()) {
+                (true, true) => Clock::Shared,
+                (true, false) => Clock::Local,
+                _ => Clock::Utc,
+            };
+            settle(&data_device, clock, &request.answers)?;
         }
         // The data kept: only what was answered this time is written.
-        None if !request.answers.is_empty() => {
+        None if !request.answers.is_empty() || Path::new(NETWORKS).is_file() => {
             let Some((number, _)) = disks::labelled_partition(&disk, DATA_LABEL) else {
                 return refuse("The disk has no data partition to keep the answers on.");
             };
-            settle(&partition_device(&disk, number), false, &request.answers)?;
+            settle(&partition_device(&disk, number), Clock::Utc, &request.answers)?;
         }
         None => {}
     }
@@ -174,41 +278,213 @@ pub fn install(request: &Request) -> io::Result<()> {
     }
 
     say("step boot");
-    copy_efi(&mut whole, &disk, &layout, request)?;
-    // GRUB for a BIOS goes where a GPT is: on such a disk only the
-    // firmware's GRUB starts it.
-    if !has_gpt(&mut whole) {
-        if request.keep_data {
-            grub.write_keeping_table(&mut whole)?;
-        } else {
-            grub.write(&mut whole, &layout.table())?;
+    if request.way == Way::Erase {
+        write_efi(&mut whole, layout.efi, request.from)?;
+        if !uefi {
+            starter.grub.write(&mut whole, &layout.table())?;
         }
+        enter_whole(&mut whole, &disk);
+    } else {
+        starter.put(&mut whole, &disk, ours.as_ref(), &system_device, request.from)?;
     }
+    crate::menu::settle_on(&disk, Path::new(TARGET_AT), Path::new(DATA_AT))?;
     // SAFETY: a plain system call.
     unsafe { libc::sync() };
 
-    // The firmware's own list: a tablet's shows a built-in disk only
-    // through it. A disk not in it still boots where the firmware looks
-    // for itself, so this does not stop an installation.
-    //
-    // GRUB also at Windows' boot manager's place, which some firmware
-    // starts and nothing else (an Inspiron 7559's). Whether or not the
-    // installer itself was started by UEFI: started by the firmware's
-    // legacy BIOS, it has just written the EFI system partition again, and
-    // a disk with a GPT gets no GRUB for a BIOS. Left without GRUB there,
-    // such a machine had nothing it would start, and the installer said it
-    // had finished (saule-linux#124).
+    // The stick's version is on the disk and starts. A newer one may take
+    // its place; whatever stands in the way of that, this one stays.
+    if request.newest {
+        say("step newest");
+        let there = system.version().unwrap_or_default();
+        match bring_newest(&disk, &system_device, &there) {
+            Ok(version) => say(&format!("version {version}")),
+            Err(error) => say(&format!("version {there} ({error})")),
+        }
+    }
+
+    say("done");
+    Ok(())
+}
+
+/// The two partitions mounted for `newest::bring`.
+fn bring_newest(disk: &Disk, system_device: &Path, there: &str) -> io::Result<String> {
+    let Some((number, _)) = disks::labelled_partition(disk, DATA_LABEL) else {
+        return refuse("The disk has no data partition.");
+    };
+    let target = Mounted::new(system_device, Path::new(TARGET_AT), false)?;
+    let data = Mounted::new(&partition_device(disk, number), Path::new(DATA_AT), false)?;
+    let brought = crate::newest::bring(target.path(), data.path(), there);
+    data.unmount()?;
+    target.unmount()?;
+    brought
+}
+
+/// What makes a computer start a disk: GRUB, for each way of starting, as
+/// the stick has it.
+pub struct Starter {
+    grub: Grub,
+    folder: PathBuf,
+}
+
+impl Starter {
+    pub fn on(medium: &Path) -> io::Result<Starter> {
+        let folder = medium.join("grub");
+        Ok(Starter {
+            grub: Grub::read(&folder)?,
+            folder,
+        })
+    }
+
+    /// GRUB for UEFI, that goes in a folder beside the other systems'.
+    fn program(&self) -> PathBuf {
+        let bits = crate::efi::bits();
+        self.folder.join(if bits == 32 { "besideia32.efi" } else { "besidex64.efi" })
+    }
+
+    /// That the stick has the GRUB for a disk that is shared.
+    fn check_beside(&self, uefi: bool) -> io::Result<()> {
+        if uefi && !self.program().is_file() {
+            return refuse("The USB stick has no GRUB for UEFI on it.");
+        }
+        if !uefi {
+            Grub::read_beside(&self.folder)?;
+        }
+        Ok(())
+    }
+
+    /// Have the computer start the Saule Linux that is on `disk`, whose
+    /// partitions stay as they are. Beside another system (`ours`) nothing
+    /// of that one's is written over.
+    pub fn put(
+        &self,
+        whole: &mut File,
+        disk: &Disk,
+        ours: Option<&beside::Ours>,
+        system_device: &Path,
+        from: Option<&Path>,
+    ) -> io::Result<()> {
+        let gpt = has_gpt(whole);
+        if let Some(ours) = ours {
+            let names = beside::others(whole, disk.sectors);
+            let target = Mounted::new(system_device, Path::new(TARGET_AT), false)?;
+            if gpt {
+                self.beside_by_uefi(whole, disk, system_device, &names, target.path())?;
+            } else {
+                let grub = Grub::read_beside(&self.folder)?;
+                beside::start_by_bios(whole, &grub, ours, &names, target.path())?;
+            }
+            return target.unmount();
+        }
+
+        // GRUB for a BIOS goes where a GPT is: on such a disk only the
+        // firmware's GRUB starts it.
+        if let Some(esp) = efi_partition(&disk.device) {
+            // An EFI system partition that isn't the one made here is
+            // somebody else's too.
+            if beside::is_own_esp(whole, esp) {
+                write_efi(whole, esp, from)?;
+            } else {
+                if disks::labelled_partition(disk, SYSTEM_LABEL).is_none() {
+                    return refuse("The disk has no system partition to start.");
+                }
+                let names = beside::others(whole, disk.sectors);
+                let target = Mounted::new(system_device, Path::new(TARGET_AT), false)?;
+                self.beside_by_uefi(whole, disk, system_device, &names, target.path())?;
+                return target.unmount();
+            }
+        }
+        if !gpt {
+            self.grub.write_keeping_table(whole)?;
+        }
+        enter_whole(whole, disk);
+        Ok(())
+    }
+
+    /// GRUB's two pieces as they are on the disk now, among the system's
+    /// files: what tells later whether the disk is still started by them
+    /// (`Grub::renew`).
+    pub fn keep_beside(&self, system_device: &Path) -> io::Result<()> {
+        let target = Mounted::new(system_device, Path::new(TARGET_AT), false)?;
+        fs::write(target.path().join("grub/core.img"), &self.grub.core)?;
+        fs::write(target.path().join("grub/boot.img"), &self.grub.boot)?;
+        target.unmount()
+    }
+
+    fn beside_by_uefi(
+        &self,
+        whole: &mut File,
+        disk: &Disk,
+        system_device: &Path,
+        names: &[String],
+        target: &Path,
+    ) -> io::Result<()> {
+        let Some(esp) = crate::gpt::entries(whole).into_iter().find(|entry| entry.system) else {
+            return refuse("The disk has no EFI system partition.");
+        };
+        let bits = crate::efi::bits();
+        // What GRUB finds them by is read from the partitions themselves:
+        // the disk as a whole shows what it did when it was first read, and
+        // the system's partition has been made anew since.
+        let esp_device = partition_device(disk, esp.number);
+        beside::start_by_uefi(
+            &esp_device,
+            &self.program(),
+            bits,
+            &beside::ext_id(&File::open(system_device)?)?,
+            &beside::fat_id(&File::open(&esp_device)?)?,
+            names,
+            target,
+        )?;
+        say(&format!("firmware {}", crate::efi::register(whole, beside::loader(bits))));
+        Ok(())
+    }
+}
+
+/// The firmware's own list: a tablet's shows a built-in disk only through
+/// it. A disk not in it still boots where the firmware looks for itself,
+/// so this does not stop an installation.
+///
+/// GRUB also at Windows' boot manager's place, which some firmware starts
+/// and nothing else (an Inspiron 7559's). Whether or not the installer
+/// itself was started by UEFI: started by the firmware's legacy BIOS, it
+/// has just written the EFI system partition again, and a disk with a GPT
+/// gets no GRUB for a BIOS. Left without GRUB there, such a machine had
+/// nothing it would start, and the installer said it had finished
+/// (saule-linux#124). Only on a disk that is Saule Linux's alone: beside
+/// Windows that file is Windows'.
+fn enter_whole(whole: &mut File, disk: &Disk) {
     let mut file = crate::efi::loader(crate::efi::bits());
-    let esp = crate::gpt::entries(&mut whole).into_iter().find(|entry| entry.system);
+    let esp = crate::gpt::entries(whole).into_iter().find(|entry| entry.system);
     if let Some(esp) = esp {
-        let said = crate::efi::as_windows(&partition_device(&disk, esp.number));
+        let said = crate::efi::as_windows(&partition_device(disk, esp.number));
         if said.starts_with("GRUB also") {
             file = crate::efi::WINDOWS;
         }
         say(&format!("firmware {said}"));
     }
-    say(&format!("firmware {}", crate::efi::register(&mut whole, file)));
+    say(&format!("firmware {}", crate::efi::register(whole, file)));
+}
 
+/// Take Saule Linux off a disk it shares: the computer starts the other
+/// system again, by itself, before the partitions go.
+pub fn remove(name: &str) -> io::Result<()> {
+    let disk = chosen(name)?;
+    let mut whole = File::options().read(true).write(true).open(&disk.device)?;
+    let Some(ours) = beside::shares(&mut whole, disk.sectors) else {
+        return refuse("Saule Linux is alone on this disk. Install another system to replace it.");
+    };
+    if has_gpt(&mut whole) {
+        if let Some(esp) = crate::gpt::entries(&mut whole).into_iter().find(|entry| entry.system) {
+            if let Some(unique) = esp.unique {
+                say(&format!("firmware {}", crate::efi::forget(unique)));
+            }
+            beside::give_back_folder(&partition_device(&disk, esp.number))?;
+        }
+    } else {
+        beside::give_back_first(&mut whole, &ours)?;
+    }
+    beside::unmake(&mut whole, disk.sectors)?;
+    sys::reread_partitions(&whole)?;
     say("done");
     Ok(())
 }
@@ -302,7 +578,7 @@ fn is_private_key(text: &[u8]) -> bool {
 
 /// `bytes` written to `path`, readable by its owner alone from the
 /// moment it exists, root's.
-fn keep_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn keep_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
     let part = path.with_extension("part");
@@ -493,23 +769,11 @@ pub fn live_drivers() -> io::Result<()> {
 /// The image's command-line tools.
 const BUSYBOX: &str = "/usr/bin/busybox";
 
-/// GRUB for UEFI, from the stick's partition for it into the disk's.
-///
-/// Keeping the data keeps the disk's partitions, so a disk installed
-/// before there was such a partition has none to fill, and goes on
-/// starting from a BIOS only. Installing from a folder rather than a stick
-/// takes `efi.img` beside the folder, when there is one.
-fn copy_efi(whole: &mut File, disk: &Disk, layout: &Layout, request: &Request) -> io::Result<()> {
-    let into = if request.keep_data {
-        match efi_partition(&disk.device) {
-            Some(partition) => partition,
-            None => return Ok(()),
-        }
-    } else {
-        layout.efi
-    };
-
-    if let Some(folder) = request.from {
+/// GRUB for UEFI, from the stick's partition for it into the disk's own,
+/// `into`. Installing from a folder rather than a stick takes `efi.img`
+/// beside the folder, when there is one.
+fn write_efi(whole: &mut File, into: Partition, from: Option<&Path>) -> io::Result<()> {
+    if let Some(folder) = from {
         let image = folder.with_file_name("efi.img");
         if !image.is_file() {
             return Ok(());
@@ -532,7 +796,7 @@ fn copy_efi(whole: &mut File, disk: &Disk, layout: &Layout, request: &Request) -
 
 /// The EFI system partition of the disk at `device`, as its table (GPT
 /// or MBR) lists it.
-fn efi_partition(device: &Path) -> Option<layout::Partition> {
+pub(crate) fn efi_partition(device: &Path) -> Option<Partition> {
     crate::gpt::entries(&mut File::open(device).ok()?)
         .into_iter()
         .find(|entry| entry.system)
@@ -540,14 +804,14 @@ fn efi_partition(device: &Path) -> Option<layout::Partition> {
 }
 
 /// Whether the disk has a GPT: its MBR only protects one.
-fn has_gpt(whole: &mut File) -> bool {
+pub(crate) fn has_gpt(whole: &mut File) -> bool {
     let mut sector = [0u8; 512];
     whole.seek(SeekFrom::Start(0)).is_ok()
         && whole.read_exact(&mut sector).is_ok()
         && layout::partitions_in(&sector).iter().any(|(kind, _)| *kind == 0xEE)
 }
 
-fn partition_device(disk: &Disk, number: u32) -> PathBuf {
+pub fn partition_device(disk: &Disk, number: u32) -> PathBuf {
     Path::new("/dev").join(layout::partition_name(&disk.name, number))
 }
 
@@ -563,24 +827,54 @@ fn kept_system(disk: &Disk) -> io::Result<PathBuf> {
     }
 }
 
+/// What a PC's own clock shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clock {
+    Utc,
+    /// Local time, from the Windows that was there: until it is set.
+    Local,
+    /// Local time for good, for the Windows that is there.
+    Shared,
+}
+
 /// What a new system finds on its data disk before anything has run:
-/// the answers given to the installer, and whether the PC's clock keeps
-/// local time.
+/// the answers given to the installer, and what the PC's clock shows.
 ///
 /// Windows sets a PC's own clock to local time, where Linux expects UTC.
 /// A machine that had Windows on it is taken to have its clock that way
 /// still: said in a file on the new data disk, which init reads once the
 /// person has chosen a time zone (`clock` in ../init/src/system.rs), so
 /// the time comes out right without anyone having to set it.
-fn settle(data_device: &Path, local_clock: bool, answers: &Answers) -> io::Result<()> {
+fn settle(data_device: &Path, clock: Clock, answers: &Answers) -> io::Result<()> {
     let data = Mounted::new(data_device, Path::new(TARGET_AT), false)?;
-    if local_clock {
+    let note = match clock {
+        Clock::Utc => None,
+        Clock::Local => Some("local\n"),
+        Clock::Shared => Some("shared\n"),
+    };
+    if let Some(note) = note {
         let folder = data.path().join("system");
         fs::create_dir_all(&folder)?;
-        fs::write(folder.join("clock"), "local\n")?;
+        fs::write(folder.join("clock"), note)?;
     }
     answers.keep(data.path())?;
+    keep_networks(Path::new(NETWORKS), &data.path().join("system"))?;
     data.unmount()
+}
+
+/// Where the stick's system keeps the Wi-Fi networks joined, with their
+/// passwords (`../system/src/wifi.rs`), while it has no disk to.
+const NETWORKS: &str = "/run/saule/wifi.conf";
+
+/// The networks joined in the installer, for the new system to join: into
+/// its data disk's `system`, root's alone to read.
+fn keep_networks(from: &Path, system: &Path) -> io::Result<()> {
+    let known = fs::read_to_string(from).unwrap_or_default();
+    if !known.contains("network={") {
+        return Ok(());
+    }
+    fs::create_dir_all(system)?;
+    keep_secret(&system.join("wifi.conf"), known.as_bytes())
 }
 
 /// A new partition table on `whole`, and zeros over the rest of the first
@@ -598,7 +892,7 @@ fn write_table(whole: &mut File, layout: &Layout) -> io::Result<()> {
 
 /// What the stick has for the system partition, and what this machine
 /// takes of it.
-struct System {
+pub struct System {
     medium: PathBuf,
     /// Files copied as they are, by their path on both.
     files: Vec<String>,
@@ -610,7 +904,7 @@ struct System {
 }
 
 impl System {
-    fn on(medium: &Path) -> io::Result<System> {
+    pub fn on(medium: &Path) -> io::Result<System> {
         let mut files = Vec::new();
         for needed in [
             "vmlinuz",
@@ -661,7 +955,7 @@ impl System {
 
     /// Copy it all into the file system mounted at `target`, saying how
     /// far along it is, and write GRUB's configuration for it.
-    fn copy_to(&self, target: &Path) -> io::Result<()> {
+    pub fn copy_to(&self, target: &Path) -> io::Result<()> {
         let total: u64 = self
             .files
             .iter()
@@ -705,8 +999,20 @@ impl System {
             target.join("grub/grub.cfg"),
             grub::config(&self.options, &overlays),
         )?;
+        // As an update leaves it: what an update later goes by.
+        if let Some(version) = self.version() {
+            fs::write(target.join("version"), format!("{version}\n"))?;
+        }
         say("copied 100");
         Ok(())
+    }
+
+    /// The stick's version: its apps' folder is named by it.
+    pub fn version(&self) -> Option<String> {
+        self.files.iter().find_map(|file| {
+            let version = file.strip_prefix(APPS)?.strip_prefix('/')?.split('/').next()?;
+            Some(version.to_string())
+        })
     }
 }
 

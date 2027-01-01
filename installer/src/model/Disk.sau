@@ -1,6 +1,7 @@
 -- A disk of this computer, as `saule-install disks` describes it: one
--- line each, tab-separated — name, bytes, `internal` or `usb`, what is on
--- it, and its maker's name for it.
+-- line each, tab-separated: name, bytes, `internal` or `usb`, what is on
+-- it, its maker's name for it, the systems on it that are not Saule Linux
+-- ("Windows; Ubuntu"), and `small` where Saule Linux has no room on it.
 
 from Numbers import Numbers
 
@@ -29,19 +30,25 @@ export class Disk
   usb: boolean
   contents: Contents
   model: string
+  others: table<string>
+  small: boolean
 
   fn init(
     name: string,
     bytes: integer,
     usb: boolean,
     contents: Contents,
-    model: string
+    model: string,
+    others: table<string> = {},
+    small: boolean = false
   )
     self.name = name
     self.bytes = bytes
     self.usb = usb
     self.contents = contents
     self.model = model
+    self.others = others
+    self.small = small
   end
 
   -- The disk one line of `saule-install disks` describes. Nil for a line
@@ -61,12 +68,19 @@ export class Disk
     if #parts >= 5 then
       model = String.trim(parts[5])
     end
+    local others: table<string> = {}
+    if #parts >= 6 and parts[6] != "" then
+      others = String.split(parts[6], "; ")
+    end
+    local small = #parts >= 7 and parts[7] == "small"
     return Disk(
       parts[1],
       bytes!,
       parts[3] == "usb",
       Disk.contentsNamed(parts[4]),
-      model
+      model,
+      others,
+      small
     )
   end
 
@@ -107,16 +121,49 @@ export class Disk
     return String.format("%.0f MB", (self.bytes as float) / 1000000.0)
   end
 
+  -- The other systems on it, said together: "Windows and Ubuntu". ""
+  -- where there are none.
+  fn neighbours() -> string
+    local names = self.others
+    if #names == 0 then
+      return match self.contents
+        case Contents.Windows then "Windows"
+        case Contents.Linux then "another Linux system"
+        case Contents.Both then "Windows and another Linux system"
+        case _ then ""
+      end
+    end
+    local said = names[1]
+    for i = 2, #names do
+      if i == #names then
+        said = said .. " and " .. names[i]
+      else
+        said = said .. ", " .. names[i]
+      end
+    end
+    return said
+  end
+
+  -- Whether another system is on it, that Saule Linux could be beside.
+  fn shared() -> boolean
+    return self.neighbours() != ""
+  end
+
   -- What is on it, in a few words.
   fn holds() -> string
+    if self.small then
+      return "Too small for Saule Linux"
+    end
+    local others = self.neighbours()
+    if self.contents == Contents.Saule and others != "" then
+      return "Contains Saule Linux and " .. others
+    end
     return match self.contents
       case Contents.Blank then "Empty"
       case Contents.Saule then "Contains Saule Linux"
       case Contents.SauleData then "Contains Saule Linux data"
-      case Contents.Windows then "Contains Windows"
-      case Contents.Linux then "Contains another Linux system"
-      case Contents.Both then "Contains Windows and another Linux system"
       case Contents.Other then "Contains data"
+      case _ then "Contains " .. others
     end
   end
 

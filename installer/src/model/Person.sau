@@ -1,0 +1,223 @@
+-- Who the computer is for, as typed: their name, the short name their
+-- account goes by, and a password, twice.
+
+export class Person
+  name: string
+  password: string
+  verify: string
+
+  -- The short name their account goes by: what their home folder is
+  -- called and what a terminal's prompt says. Made from the full name
+  -- as it is typed ("Ada Lovelace" is "adalovelace"), until the person
+  -- types one of their own.
+  account: string
+  accountTyped: boolean
+
+  fn init()
+    self.name = ""
+    self.password = ""
+    self.verify = ""
+    self.account = ""
+    self.accountTyped = false
+  end
+
+  -- The full name was typed: the short one follows it, unless the
+  -- person has typed their own.
+  fn named(name: string) -> nil
+    self.name = name
+    if self.accountTyped then
+      return
+    end
+    self.account = Person.shortFrom(name)
+    -- A name in letters none of the table's: with a keyboard that has
+    -- those and no others, one could not be typed either.
+    if self.account == "" and String.trim(name) != "" then
+      self.account = "user"
+    end
+  end
+
+  -- The short name was typed: from then on it is the person's own, and
+  -- emptied it stays empty for another to be typed, as a Mac's does.
+  -- (Filled again from the full name as it emptied, it could never be
+  -- cleared.)
+  fn accountNamed(account: string) -> nil
+    self.account = String.lower(String.trim(account))
+    self.accountTyped = true
+  end
+
+  -- Letters with marks on them, and those of other alphabets, with the
+  -- plain small letters a short name has for each. (The first of them are
+  -- init's table as well, ../init/src/person.rs, which makes a short name
+  -- where none was given.)
+  static local marked: table<table<string>> = {
+    {"àáâãäåāăą", "a"},
+    {"çćĉċč", "c"},
+    {"ďđ", "d"},
+    {"èéêëēĕėęě", "e"},
+    {"ĝğġģ", "g"},
+    {"ĥħ", "h"},
+    {"ìíîïĩīĭįı", "i"},
+    {"ĵ", "j"},
+    {"ķ", "k"},
+    {"ĺļľŀł", "l"},
+    {"ñńņň", "n"},
+    {"òóôõöøōŏő", "o"},
+    {"ŕŗř", "r"},
+    {"śŝşšß", "s"},
+    {"ţťŧ", "t"},
+    {"ùúûüũūŭůűų", "u"},
+    {"ýÿŷ", "y"},
+    {"źżž", "z"},
+    {"æ", "ae"},
+    {"œ", "oe"},
+    {"þ", "th"},
+    {"ð", "d"},
+    {"а", "a"},
+    {"б", "b"},
+    {"в", "v"},
+    {"гґ", "g"},
+    {"дђ", "d"},
+    {"еёэє", "e"},
+    {"ж", "zh"},
+    {"з", "z"},
+    {"иіїй", "i"},
+    {"ј", "j"},
+    {"к", "k"},
+    {"л", "l"},
+    {"љ", "lj"},
+    {"м", "m"},
+    {"н", "n"},
+    {"њ", "nj"},
+    {"о", "o"},
+    {"п", "p"},
+    {"р", "r"},
+    {"с", "s"},
+    {"тћ", "t"},
+    {"у", "u"},
+    {"ў", "u"},
+    {"ф", "f"},
+    {"х", "h"},
+    {"ц", "ts"},
+    {"ч", "ch"},
+    {"џ", "dz"},
+    {"ш", "sh"},
+    {"щ", "shch"},
+    {"ъь", ""},
+    {"ы", "y"},
+    {"ю", "yu"},
+    {"я", "ya"},
+    {"αά", "a"},
+    {"β", "v"},
+    {"γ", "g"},
+    {"δ", "d"},
+    {"εέ", "e"},
+    {"ζ", "z"},
+    {"ηήιίϊΐυύϋΰ", "i"},
+    {"θ", "th"},
+    {"κ", "k"},
+    {"λ", "l"},
+    {"μ", "m"},
+    {"ν", "n"},
+    {"ξ", "x"},
+    {"οόωώ", "o"},
+    {"π", "p"},
+    {"ρ", "r"},
+    {"σς", "s"},
+    {"τ", "t"},
+    {"φ", "f"},
+    {"χ", "ch"},
+    {"ψ", "ps"},
+  }
+
+  -- A short name made of a full one: its letters and digits, small and
+  -- run together, at most 32 of them, not starting with a digit. "" when
+  -- the name has none (it is written in another alphabet).
+  static fn shortFrom(full: string) -> string
+    local text = String.lower(full)
+    local out = ""
+    for i = 1, String.len(text) do
+      local char = String.sub(text, i, i)
+      local plain = char
+      for pair in Person.marked do
+        if String.contains(pair[1], char) then
+          plain = pair[2]
+        end
+      end
+      local code = String.byte(plain, 1) ?? 0
+      local letter = code >= 97 and code <= 122
+      local digit = code >= 48 and code <= 57
+      local fits = String.len(out) + String.len(plain) <= 32
+      if fits and (letter or (digit and out != "")) then
+        out = out .. plain
+      end
+    end
+    return out
+  end
+
+  -- Whether `name` can be an account's: a small letter, then small
+  -- letters, digits, hyphens and underscores.
+  static fn validAccount(name: string) -> boolean
+    if name == "" or String.len(name) > 32 then
+      return false
+    end
+    for i = 1, String.len(name) do
+      local code = String.byte(name, i) ?? 0
+      local letter = code >= 97 and code <= 122
+      local digit = code >= 48 and code <= 57
+      local mark = code == 45 or code == 95
+      if not letter and (i == 1 or not (digit or mark)) then
+        return false
+      end
+    end
+    return true
+  end
+
+  -- What is wrong with the account as typed, said to the person, or ""
+  -- when it can go on. A password is not required: without one the
+  -- computer starts straight to the desktop.
+  fn problem() -> string
+    if String.trim(self.name) == "" then
+      return "Enter a name."
+    end
+    if self.account == "" then
+      return "Enter an account name."
+    end
+    if not Person.validAccount(self.account) then
+      return "The account name must start with a letter and contain only lowercase letters and digits."
+    end
+    if self.account == "root" then
+      return "The account name “root” is reserved."
+    end
+    return self.mismatch()
+  end
+
+  -- What is wrong with the two passwords, or "".
+  fn mismatch() -> string
+    if String.trim(self.password) != String.trim(self.verify) then
+      return "The passwords do not match."
+    end
+    return ""
+  end
+
+  -- The answers as the tool reads them (../install/src/answers.rs): a
+  -- line each, and none for what wasn't answered.
+  fn answers() -> table<string>
+    local lines: table<string> = {}
+    if String.trim(self.name) != "" then
+      Table.insert(lines, "person " .. String.trim(self.name))
+      if Person.validAccount(self.account) then
+        Table.insert(lines, "account " .. self.account)
+      end
+    end
+    if String.trim(self.password) != "" then
+      Table.insert(lines, "password " .. String.trim(self.password))
+    end
+    return lines
+  end
+
+  -- Nothing here needs the password any more.
+  fn forget() -> nil
+    self.password = ""
+    self.verify = ""
+  end
+end

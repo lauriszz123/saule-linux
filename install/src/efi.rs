@@ -192,6 +192,11 @@ fn option_name(option: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// Whether an option is Saule Linux's, on the partition `unique`.
+fn leads_to(option: &[u8], unique: [u8; 16]) -> bool {
+    option_name(option).as_deref() == Some(NAME) && option.windows(16).any(|part| part == unique)
+}
+
 /// `BootOrder` with `number` first, and nowhere else.
 pub fn order_with_first(order: &[u8], number: u16) -> Vec<u8> {
     let mut out = number.to_le_bytes().to_vec();
@@ -215,8 +220,8 @@ pub fn register(disk: &mut std::fs::File, file: &str) -> String {
     };
     let place = Place {
         number: found.number,
-        start: u64::from(found.partition.start),
-        sectors: u64::from(found.partition.sectors),
+        start: found.partition.start,
+        sectors: found.partition.sectors,
     };
     let signed = match found.unique {
         Some(unique) => Signed::Gpt(unique),
@@ -239,6 +244,36 @@ pub fn register(disk: &mut std::fs::File, file: &str) -> String {
     match write_entry(&option) {
         Ok(number) => format!("entry Boot{number:04X} \"{NAME}\" first, {file}"),
         Err(e) => format!("the entry could not be written: {e}"),
+    }
+}
+
+/// Take Saule Linux's entry out of the firmware's list, for the system
+/// that is next in it to start, if it is for the EFI partition `unique`:
+/// it may lead to a Saule Linux on another disk. What was done, in a line.
+pub fn forget(unique: [u8; 16]) -> String {
+    if !uefi() {
+        return "started by a BIOS: no entry to take away".into();
+    }
+    if let Err(e) = reach_variables() {
+        return format!("the firmware's variables can't be reached: {e}");
+    }
+    let ours = (0..=0x100u16).find(|number| {
+        fs::read(variable(&format!("Boot{number:04X}")))
+            .is_ok_and(|held| held.get(4..).is_some_and(|option| leads_to(option, unique)))
+    });
+    let Some(number) = ours else {
+        return "no entry".into();
+    };
+    let order = fs::read(variable("BootOrder")).unwrap_or_default();
+    let rest: Vec<u8> = order_with_first(order.get(4..).unwrap_or(&[]), number).split_off(2);
+    let done = write_variable("BootOrder", &rest).and_then(|()| {
+        let path = variable(&format!("Boot{number:04X}"));
+        may_change(&path)?;
+        fs::remove_file(path)
+    });
+    match done {
+        Ok(()) => format!("entry Boot{number:04X} taken away"),
+        Err(e) => format!("the entry could not be taken away: {e}"),
     }
 }
 
@@ -303,13 +338,11 @@ fn write_entry(option: &[u8]) -> io::Result<u16> {
     Ok(number)
 }
 
-/// A variable written whole, in one write as efivarfs wants it. One that
-/// is there already is kept from being written by the kernel (marked
-/// immutable) until that mark is taken off.
-fn write_variable(name: &str, data: &[u8]) -> io::Result<()> {
-    let path = variable(name);
-    if Path::new(&path).exists() {
-        let file = File::open(&path)?;
+/// Take off the mark that keeps a variable from being written (the kernel
+/// marks each immutable), if it is there.
+fn may_change(path: &str) -> io::Result<()> {
+    if Path::new(path).exists() {
+        let file = File::open(path)?;
         let mut flags: libc::c_long = 0;
         // SAFETY: the flags of an open file, into a long.
         unsafe {
@@ -319,6 +352,13 @@ fn write_variable(name: &str, data: &[u8]) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// A variable written whole, in one write as efivarfs wants it.
+fn write_variable(name: &str, data: &[u8]) -> io::Result<()> {
+    let path = variable(name);
+    may_change(&path)?;
     let mut whole = ATTRIBUTES.to_le_bytes().to_vec();
     whole.extend_from_slice(data);
     let mut file = File::options().write(true).create(true).truncate(false).open(&path)?;
@@ -338,8 +378,8 @@ mod tests {
         let (signature, place) = system_partition(&first).unwrap();
         assert_eq!(signature, u32::from_le_bytes(*b"SAUL"));
         assert_eq!(place.number, 3);
-        assert_eq!(place.start, u64::from(layout.efi.start));
-        assert_eq!(place.sectors, u64::from(layout.efi.sectors));
+        assert_eq!(place.start, layout.efi.start);
+        assert_eq!(place.sectors, layout.efi.sectors);
     }
 
     #[test]
@@ -366,6 +406,16 @@ mod tests {
         let path = &option[6 + name.len()..];
         assert_eq!(&path[24..40], &guid);
         assert_eq!(&path[40..42], &[2, 2]);
+    }
+
+    #[test]
+    fn only_the_entry_of_the_disk_itself_is_taken_away() {
+        let place = Place { number: 1, start: 2048, sectors: 204_800 };
+        let ours = load_option(NAME, Signed::Gpt([7; 16]), place, "\\EFI\\saule\\grubx64.efi");
+        assert!(leads_to(&ours, [7; 16]));
+        assert!(!leads_to(&ours, [8; 16]));
+        let place = Place { number: 1, start: 2048, sectors: 204_800 };
+        assert!(!leads_to(&load_option("Windows Boot Manager", Signed::Gpt([7; 16]), place, WINDOWS), [7; 16]));
     }
 
     #[test]

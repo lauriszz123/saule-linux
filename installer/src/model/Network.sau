@@ -1,0 +1,126 @@
+-- The computer's network, as saule-system says it stands (the file
+-- `network` in `SAULE_SYSTEM` or /run/saule/system) and as it is asked to
+-- join one (a file dropped in `requests/` there). See
+-- ../system/src/{network,wifi,requests}.rs.
+--
+--   wired eth0 1 192.168.1.20
+--   wifi on joining 0 - Home            (tabs between them)
+--   seen 80 1 0 Home
+
+from Numbers import Numbers
+
+-- A Wi-Fi network in reach.
+export class Air
+  name: string
+  signal: integer
+  secured: boolean
+  -- Its password is there from before.
+  known: boolean
+
+  fn init(name: string, signal: integer, secured: boolean, known: boolean)
+    self.name = name
+    self.signal = signal
+    self.secured = secured
+    self.known = known
+  end
+end
+
+export class Network
+  -- Whether a cable has a network at its other end.
+  static wired: boolean = false
+  -- Whether there is Wi-Fi in this computer, turned on.
+  static radio: boolean = false
+  -- "idle", "joining", "joined" or "failed", and the network it is about.
+  static state: string = "idle"
+  static name: string = ""
+  static seen: table<Air> = {}
+
+  -- What the file said last, and how long ago it was read: every half
+  -- second on every page, for whether Wi-Fi is asked about at all, and
+  -- the newest version brought, is known before their turn.
+  static local said: string = ""
+  static local waited: float = 1.0
+  static every: float = 0.5
+  static local count: integer = 0
+
+  -- Another folder than the system's, for a test.
+  static at: string? = nil
+
+  static fn folder() -> string
+    return Network.at ?? Os.getenv("SAULE_SYSTEM") ?? "/run/saule/system"
+  end
+
+  static fn online() -> boolean
+    return Network.wired or Network.state == "joined"
+  end
+
+  -- Read again when it is time: whether anything changed.
+  static fn check(dt: float) -> boolean
+    Network.waited += dt
+    if Network.waited < Network.every then
+      return false
+    end
+    Network.waited = 0.0
+    local file = Io.open(Network.folder() .. "/network", IoMode.Read)
+    if file == nil then
+      return false
+    end
+    local text = file!.read("a") ?? ""
+    file!.close()
+    if text == Network.said then
+      return false
+    end
+    Network.said = text
+    Network.take(text)
+    return true
+  end
+
+  static fn take(text: string) -> nil
+    Network.wired = false
+    Network.radio = false
+    Network.state = "idle"
+    Network.name = ""
+    Network.seen = {}
+    for line in String.split(text, "\n") do
+      local fields = String.split(line, "\t")
+      if fields[1] == "wired" and #fields >= 4 then
+        -- With an address: a cable alone is not a network.
+        if fields[3] == "1" and fields[4] != "-" and fields[4] != "" then
+          Network.wired = true
+        end
+      elseif fields[1] == "wifi" and #fields >= 6 then
+        Network.radio = fields[2] == "on"
+        Network.state = fields[3]
+        Network.name = fields[6]
+      elseif fields[1] == "seen" and #fields >= 5 and fields[5] != "" then
+        local signal = Numbers.whole(fields[2]) ?? 0
+        Table.insert(Network.seen, Air(fields[5], signal, fields[3] == "1", fields[4] == "1"))
+      end
+    end
+  end
+
+  static fn join(name: string, password: string) -> nil
+    local request = "wifi join " .. name
+    if password != "" then
+      request = request .. "\t" .. password
+    end
+    -- Said at once; the system's answer follows.
+    Network.state = "joining"
+    Network.name = name
+    Network.ask(request)
+  end
+
+  -- Written beside and renamed in, so that it is never read half-written.
+  static local fn ask(request: string) -> nil
+    Network.count += 1
+    local name = tostring(Os.timeMillis()) .. "-" .. tostring(Network.count)
+    local path = Network.folder() .. "/requests/" .. name
+    local file = Io.open(path .. ".part", IoMode.Write)
+    if file == nil then
+      return
+    end
+    file!.write(request .. "\n")
+    file!.close()
+    Os.rename(path .. ".part", path)
+  end
+end

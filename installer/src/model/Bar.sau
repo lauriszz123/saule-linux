@@ -1,0 +1,82 @@
+-- How far the work is, for the bar: each step has a share of it by how
+-- long it usually takes, of the steps this installation has. The tool says
+-- them first (`plan system data boot`): an installation with nothing to
+-- download doesn't stop at two thirds and jump to the end.
+
+export class Bar
+  -- From 0 to 1: how far it is, and how far the bar shows, which follows
+  -- smoothly instead of jumping.
+  reached: float
+  shown: float
+
+  local plan: table<string>
+  local step: string
+
+  -- How fast the bar catches up: most of the way in a third of a second.
+  static follow: float = 5.0
+
+  -- About how long each step takes, against the others.
+  static local lengths: table<string, float> = {
+    prepare: 1.0,
+    check: 6.0,
+    room: 40.0,
+    system: 25.0,
+    data: 3.0,
+    software: 80.0,
+    boot: 3.0,
+    newest: 50.0,
+  }
+
+  fn init()
+    self.reached = 0.0
+    self.shown = 0.0
+    self.plan = {"prepare", "system", "data", "boot"}
+    self.step = ""
+  end
+
+  fn planned(steps: table<string>) -> nil
+    self.plan = steps
+  end
+
+  -- `step` has begun.
+  fn begin(step: string) -> nil
+    self.step = step
+    self.at(0)
+  end
+
+  -- `percent` of the step under way is done. The bar never goes back.
+  fn at(percent: integer) -> nil
+    local whole = 0.0
+    local past = 0.0
+    local length = 0.0
+    for step in self.plan do
+      local long = Bar.lengths[step] ?? 1.0
+      if step == self.step then
+        past = whole
+        length = long
+      end
+      whole += long
+    end
+    if whole <= 0.0 then
+      return
+    end
+    local share = (past + length * (percent as float) / 100.0) / whole
+    -- The end is said by the tool, not reckoned.
+    self.reached = Math.max(self.reached, Math.min(share, 0.99))
+  end
+
+  fn finish() -> nil
+    self.reached = 1.0
+  end
+
+  -- `dt` seconds later. True while it moves.
+  fn move(dt: float) -> boolean
+    local was = self.shown
+    local gap = self.reached - self.shown
+    self.shown += gap * Math.min(1.0, dt * Bar.follow)
+    if gap < 0.005 then
+      self.shown = self.reached
+    end
+    return self.shown != was
+  end
+end

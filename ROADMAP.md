@@ -82,7 +82,9 @@ QEMU as the HP Mini 210-1001sa; `SLOW=1` runs it at about its speed).
   - [x] the size of everything chosen in Settings, or by the screen's
         resolution (Shine's `Window.setScale`; apps drawn at the same
         scale, pixel for pixel);
-  - [ ] installing beside Windows instead of over it.
+  - [x] installing beside Windows or another Linux instead of over it;
+  - [x] repairing, a forgotten password and reinstalling from the stick;
+  - [x] the latest version installed straight away, with a network.
 - [ ] **On the real netbook** (an HP Mini 210-1000): the stick boots from
       its BIOS, the desktop comes up, apps open, the battery, the lid, the
       backlight, the touchpad and Bluetooth's radio are found. From its

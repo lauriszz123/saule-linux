@@ -1,0 +1,233 @@
+-- Over the whole screen as the installer starts and ends: its first frame
+-- is the start screen the kernel shows until then (docs/booting.md), the
+-- sun and the bar in the same place, and it fades away over the first
+-- page; and it goes black before the installer ends.
+--
+-- The window manager's `StartScreen` is the same for the desktop, with
+-- more in it. The sizes are the kernel's (fb_start_screen.c): the three
+-- must stay the same.
+
+import shine
+from uikit import *
+
+export class StartCover extends View
+  static file: string = "/sys/module/fb/parameters/start_screen"
+
+  -- How long the bar takes to fill, and the black to go and to come, in
+  -- seconds.
+  static fills: float = Durations.base
+  static lifts: float = Durations.slow
+  static falls: float = Durations.slow
+
+  -- "" not looked yet, "waits", "fills", "lifts", "away", "falls" or
+  -- "black".
+  static at: string = ""
+  static local sun: boolean = false
+  static local reached: float = 0.0
+  static local shade: float = 0.0
+  static local lit: float = 1.0
+  static local drawn: integer = 0
+  static local said: boolean = false
+
+  fn init(key: string? = nil)
+    self.super(key)
+  end
+
+  -- What the kernel shows: "on", the bar in millionths and how far it all
+  -- has faded in, in thousandths; "black" or "off". `SAULE_WM_START` stands in for it, as in the window manager.
+  static local fn now() -> string
+    local now = Os.getenv("SAULE_WM_START")
+    if now != nil then
+      return now!
+    end
+    local file = Io.open(StartCover.file, IoMode.Read)
+    if file == nil then
+      return "off"
+    end
+    local said = file!.read("a") ?? ""
+    file!.close()
+    return String.trim(said)
+  end
+
+  static local fn look() -> nil
+    local now = StartCover.now()
+    StartCover.at = "away"
+    StartCover.sun = String.starts(now, "on ")
+    if StartCover.sun or now == "black" then
+      StartCover.at = "waits"
+      StartCover.shade = 1.0
+    end
+    StartCover.readBar(now)
+  end
+
+  static local fn readBar(now: string) -> nil
+    if String.starts(now, "on ") then
+      local said = String.split(now, " ")
+      local at = ((said[2] as integer?) ?? 0) as float
+      StartCover.reached = Math.clamp(at / 1000000.0, StartCover.reached, 1.0)
+      if #said >= 3 then
+        local lit = ((said[3] as integer?) ?? 1000) as float
+        StartCover.lit = Math.clamp(lit / 1000.0, 0.0, 1.0)
+      end
+    end
+  end
+
+  -- How much light there is `at` of the way into the fade (0 to 1) of the
+  -- sun, or of the bar, which begins a little later: the kernel's numbers.
+  static local fn light(at: float, later: float) -> float
+    local t = Math.clamp((at * 500.0 - later) / 400.0, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+  end
+
+  -- Black over everything, and then the end of the app. In a window on a
+  -- desktop, at once.
+  static fn leave() -> nil
+    if StartCover.now() == "off" then
+      App.quit()
+      return
+    end
+    StartCover.sun = false
+    StartCover.at = "falls"
+    Repaint.request()
+  end
+
+  fn ticks() -> boolean
+    return true
+  end
+
+  fn tick(el: Element, dt: float) -> nil
+    if StartCover.at == "" then
+      StartCover.look()
+    end
+    if StartCover.at == "away" then
+      -- Without a start screen init is told too, after a frame.
+      if not StartCover.said then
+        if StartCover.drawn > 0 then
+          StartCover.tellInit()
+        end
+        StartCover.drawn += 1
+      end
+      return
+    end
+    -- A frame that took long (the first ones load the fonts) moves it on
+    -- by no more than a thirtieth of a second's worth.
+    local step = Math.min(dt, 1.0 / 30.0)
+    if StartCover.drawn > 0 then
+      StartCover.lit = Math.min(StartCover.lit + step / 0.5, 1.0)
+    end
+    match StartCover.at
+      case "waits" then
+        if StartCover.drawn > 0 then
+          StartCover.tellInit()
+          StartCover.at = "fills"
+        end
+      case "fills" then
+        StartCover.reached = Math.min(StartCover.reached + step / MotionPrefs.time(StartCover.fills), 1.0)
+        if StartCover.reached >= 1.0 or not StartCover.sun then
+          StartCover.at = "lifts"
+        end
+      case "lifts" then
+        StartCover.shade = Math.max(StartCover.shade - step / MotionPrefs.time(StartCover.lifts), 0.0)
+        if StartCover.shade <= 0.0 then
+          StartCover.at = "away"
+        end
+      case "falls" then
+        StartCover.shade = Math.min(StartCover.shade + step / MotionPrefs.time(StartCover.falls), 1.0)
+        if StartCover.shade >= 1.0 then
+          StartCover.at = "black"
+          StartCover.drawn = 0
+        end
+      case _ then
+        if StartCover.drawn > 0 then
+          App.quit()
+        end
+    end
+    el.markNeedsPaint()
+  end
+
+  -- The screen is drawn here now: init leaves black under it, for when
+  -- the installer ends.
+  static local fn tellInit() -> nil
+    StartCover.said = true
+    local up = Os.getenv("SAULE_STARTED")
+    if up == nil then
+      return
+    end
+    local file = Io.open(up!, IoMode.Write)
+    if file != nil then
+      file!.close()
+    end
+  end
+
+  fn layout(el: Element, constraints: Constraints) -> Size
+    return constraints.biggest()
+  end
+
+  fn handleEvent(el: Element, event: PointerEvent, x: float, y: float, inside: boolean) -> boolean
+    if StartCover.shade < 1.0 and StartCover.at != "falls" then
+      return false
+    end
+    Cursors.request("none")
+    return true
+  end
+
+  fn paint(el: Element, x: float, y: float) -> nil
+    local shade = StartCover.shade
+    if shade <= 0.0 then
+      return
+    end
+    -- The kernel's bar went on while the first frame was drawn.
+    if StartCover.drawn == 0 and StartCover.sun then
+      StartCover.readBar(StartCover.now())
+    end
+    StartCover.drawn += 1
+    Graphics.setColor(0.0, 0.0, 0.0, shade)
+    Graphics.rectangle("fill", x, y, el.size.width, el.size.height)
+    if not StartCover.sun then
+      return
+    end
+
+    local s = Display.scale()
+    local w = Math.floor(el.size.width * s + 0.5)
+    local h = Math.floor(el.size.height * s + 0.5)
+    local least = Math.min(w, h) as float
+    local side = Math.floor(least / 8.0)
+    local wide = Math.floor(least / 5.0)
+    if h * 5 >= w * 9 then
+      -- A phone, upright.
+      side = Math.floor(least / 5.0)
+      wide = Math.floor(least * 2.0 / 5.0)
+    end
+    side = side - side % 2
+    wide = wide - wide % 2
+    local high = Math.max(Math.floor(least / 180.0), 3) as float
+    Graphics.push("all")
+    Graphics.scale(1.0 / s, 1.0 / s)
+    Graphics.translate(Math.floor(x * s + (w as float) / 2.0) as float, Math.floor(y * s + (h as float) / 2.0) as float)
+    StartCover.mark(side as float, shade * StartCover.light(StartCover.lit, 0.0))
+    shade = shade * StartCover.light(StartCover.lit, 100.0)
+    local left = -(wide as float) / 2.0
+    local grey = 60.0 / 255.0
+    Graphics.setColor(grey, grey, grey, shade)
+    Graphics.rectangle("fill", left, side as float, wide as float, high, high / 2.0)
+    local filled = (wide as float) * StartCover.reached
+    if filled >= high then
+      Graphics.setColor(1.0, 1.0, 1.0, shade)
+      Graphics.rectangle("fill", left, side as float, filled, high, high / 2.0)
+    end
+    Graphics.pop()
+  end
+
+  -- The sun, `side` across, round the origin.
+  static local fn mark(side: float, shade: float) -> nil
+    Graphics.setColor(1.0, 1.0, 1.0, shade)
+    Graphics.circle("fill", 0.0, 0.0, side * 0.22)
+    Graphics.setLineWidth(side * 0.09)
+    for i = 0, 7 do
+      local angle = Math.pi * (i as float) / 4.0
+      local dx = Math.cos(angle)
+      local dy = Math.sin(angle)
+      Graphics.line(dx * side * 0.33, dy * side * 0.33, dx * side * 0.48, dy * side * 0.48)
+    end
+  end
+end

@@ -1,10 +1,11 @@
 -- The first page: install, or try the system first. Trying ends the
 -- installer in the way that has init start Saule Linux as it runs from
--- the stick, with no disk touched.
+-- the stick, with no disk touched. Where a Saule Linux is on a disk
+-- already, it can be repaired from here.
 
 from uikit import *
-from model import Installation, Page
-from views import Choice, Step
+from model import Installation
+from views import Choice, StartCover, Step
 
 export class Welcome extends View
   installation: Installation
@@ -22,23 +23,24 @@ export class Welcome extends View
 
     local tryFirst = fn()
       installation.exitCode = Installation.tryFirst
-      App.quit()
+      StartCover.leave()
     end
-    -- On to the keyboard's layout, or past it where the stick has none
-    -- to choose from.
     local install = fn()
-      installation.findLayouts()
-      installation.page = Page.Keyboard
-      if #installation.layouts == 0 then
-        installation.page = Page.Account
-      end
+      installation.begin()
       refresh()
+    end
+    local aside: table<View> = {Choice.quiet("Try It First", tryFirst)}
+    if installation.mends() then
+      Table.insert(aside, Choice.quiet("Repair…", fn()
+        installation.mend()
+        refresh()
+      end))
     end
 
     return Step(
       title: "Welcome to Saule Linux",
       said: "Install Saule Linux on this computer, or try it without installing. Trying it runs from the USB drive and makes no changes to this computer.",
-      aside: {Choice.quiet("Try It First", tryFirst)},
+      aside: aside,
       forward: {Choice.main("Install", install)}
     )
   end

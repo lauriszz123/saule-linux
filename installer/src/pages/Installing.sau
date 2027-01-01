@@ -1,10 +1,11 @@
 -- While it installs: a bar, and what is being done. No buttons: there is
--- nothing safe to do with a disk half written but finish.
+-- nothing safe to do with a disk half written but finish. Only the latest
+-- version's download, which comes last, can be left out.
 
 from uikit import *
-from model import Installation
+from model import Installation, Tool, Work
 from theme import Look
-from views import Step
+from views import Choice, Step
 
 export class Installing extends View
   installation: Installation
@@ -17,17 +18,33 @@ export class Installing extends View
   fn body(context: BuildContext) -> View
     local installation = self.installation
     local advice = Text("Do not remove the USB drive or turn off the computer.")
-    local bar = ProgressView(value: installation.shown, height: 8.0)
+    local bar = ProgressView(value: installation.bar.shown, height: 8.0)
 
     local content = VStack(alignment: StackAlignment.Center, spacing: 14.0) do
       bar.frame(width: Look.width(380.0))
-      show(advice.font(Look.smallSize).foregroundStyle(Look.dimText))
+      show(advice.font(Look.smallSize).foregroundStyle(Look.dimText).multilineTextAlignment(TextAlign.Center))
     end
 
+    local title = "Installing Saule Linux"
+    match installation.work
+      case Work.Install then nil
+      case Work.Repair then title = "Repairing Saule Linux"
+      case Work.Password then title = "Resetting the Password"
+      case Work.Remove then title = "Removing Saule Linux"
+    end
+    local forward: table<View> = {}
+    local skipped = context.state("skipped", false)
+    if installation.step == "newest" and not skipped.flag(false) then
+      Table.insert(forward, Choice.quiet("Skip Download", fn()
+        Tool.skipNewest()
+        skipped.set(true)
+      end))
+    end
     return Step(
-      title: "Installing Saule Linux",
+      title: title,
       said: installation.doing(),
-      content: content
+      content: content,
+      forward: forward
     )
   end
 end

@@ -75,6 +75,10 @@ pub enum Mark {
 
 /// A partition as its table lists it: where it starts, in bytes, and whose
 /// the table says it is, when it says.
+/// The smallest disk offered, 4 GB as disks are sold: the system takes half
+/// a gigabyte, and the software installed with it over one.
+const SMALLEST: u64 = 4_000_000_000;
+
 struct Listed {
     start: u64,
     kind: Option<Mark>,
@@ -95,16 +99,28 @@ impl Disk {
         self.sectors * SECTOR
     }
 
-    /// One line for the installer's window: tab-separated, the model last
-    /// since it is the one part that has spaces in it.
+    /// One line for the installer's window, tab-separated: name, bytes,
+    /// `internal` or `usb`, what is on it, its maker's name for it, the
+    /// other systems on it by name (`Windows; Ubuntu`: Saule Linux may be
+    /// there beside them), and `small` where it is too small.
     pub fn line(&self) -> String {
+        let others = match self.contents {
+            Contents::System | Contents::Windows | Contents::Linux | Contents::WindowsAndLinux => {
+                File::open(&self.device)
+                    .map(|mut whole| crate::beside::others(&mut whole, self.sectors))
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         format!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.name,
             self.bytes(),
             if self.usb { "usb" } else { "internal" },
             self.contents.word(),
-            self.model
+            self.model,
+            others.join("; "),
+            if self.bytes() < SMALLEST { "small" } else { "" }
         )
     }
 }

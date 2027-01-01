@@ -1,0 +1,25 @@
+import shine
+from uikit import *
+from views import Entry, TouchKeys
+
+describe "The keys on the screen" do
+  test "a letter held offers its marked ones, and one of them is typed" do
+    local typed: table<string> = {""}
+    local page = VStack(alignment: StackAlignment.Fill) do
+      Entry("", "", fn(text: string)
+        typed[1] = text
+      end, first: true, key: "field")
+      Spacer()
+      TouchKeys(key: "keys").frame(height: TouchKeys.height())
+    end
+    local t = Tester(page, device: Device("upright", 800, 1280))
+    t.settle()
+    t.tap("t")
+    t.longPress("e")
+    t.tap("ė")
+    expect(typed[1]).toBe("tė")
+    -- The letters are back.
+    expect(t.has("q")).toBe(true)
+    t.close()
+  end
+end

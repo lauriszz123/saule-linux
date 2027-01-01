@@ -2,8 +2,8 @@
 -- time, so the stick comes out first.
 
 from uikit import *
-from model import Installation
-from views import Choice, Step
+from model import Installation, Way, Work
+from views import Choice, StartCover, Step
 
 export class Done extends View
   installation: Installation
@@ -18,19 +18,43 @@ export class Done extends View
 
     local shutDown = fn()
       installation.exitCode = Installation.powerOff
-      App.quit()
+      StartCover.leave()
     end
     local restart = fn()
       installation.exitCode = Installation.restart
-      App.quit()
+      StartCover.leave()
     end
 
+    local title, done = Done.words(installation)
     return Step(
-      title: "Installation Complete",
-      said: "Remove the USB drive, then restart. The computer will start from its own disk.",
+      title: title,
+      said: done .. " Remove the USB drive, then restart.",
       aside: {Choice.quiet("Shut Down", shutDown)},
       forward: {Choice.main("Restart", restart)},
       done: true
     )
+  end
+
+  -- What was done, as a title and a sentence.
+  static fn words(installation: Installation) -> (string, string)
+    local other = "the other system"
+    if installation.disk() != nil and installation.disk()!.shared() then
+      other = installation.disk()!.neighbours()
+    end
+    if installation.work == Work.Password then
+      return "Password Reset", "The new password is asked for the next time the computer starts."
+    elseif installation.work == Work.Remove then
+      return "Saule Linux Removed", "The computer starts " .. other .. " again. The space Saule Linux had is free."
+    elseif installation.work == Work.Repair then
+      if installation.result == "back" then
+        return "Repair Complete", "The latest update did not start, so the version before it was restored (" .. installation.version .. ")."
+      elseif installation.result == "again" then
+        return "Repair Complete", "Damaged system files were replaced by version " .. installation.version .. "."
+      end
+      return "Repair Complete", "The disk was checked and startup was set up again."
+    elseif installation.way == Way.Beside then
+      return "Installation Complete", "When the computer starts, choose Saule Linux or " .. other .. "."
+    end
+    return "Installation Complete", "The computer will start from its own disk."
   end
 end

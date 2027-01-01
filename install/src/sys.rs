@@ -13,13 +13,26 @@ use std::time::{Duration, Instant};
 const BLKRRPART: libc::Ioctl = 0x125F;
 
 /// Have the kernel read the partition table of the disk `file` is open on.
+/// It doesn't while something has one of the partitions open, if only to
+/// look what is on it: asked again for up to ten seconds.
 pub fn reread_partitions(file: &File) -> io::Result<()> {
-    // SAFETY: an ioctl with no argument, on a file opened by the caller.
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
+    while_busy(|| {
+        // SAFETY: an ioctl with no argument, on a file opened by the caller.
+        done(unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) })
+    })
+    .map_err(|e| named("reading the table of", Path::new("the disk"), e))
+}
+
+/// `ask` again every tenth of a second while the answer is that something
+/// is in use, a hundred times at most.
+fn while_busy(mut ask: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..100 {
+        match ask() {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => std::thread::sleep(Duration::from_millis(100)),
+            answer => return answer,
+        }
     }
-    Ok(())
+    ask()
 }
 
 /// Wait for `path` to exist: the kernel makes a partition's device a
@@ -44,6 +57,17 @@ pub struct Mounted {
     /// Mounted before this, read only, by somebody else: made writable
     /// for as long as this lives, and read only again after.
     borrowed: bool,
+}
+
+/// Held by whatever writes to the running system's own partition, one at a
+/// time: it is made writable for each and read only again after.
+pub fn alone() -> io::Result<File> {
+    let file = File::create("/run/saule/install.lock")?;
+    // SAFETY: a plain system call on an open file, closed with it.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// How every file system here is mounted, but for whether it is written.
@@ -74,18 +98,10 @@ impl Mounted {
         }
 
         // SAFETY: NUL-terminated strings that outlive the call.
-        let result = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                fstype.as_ptr(),
-                flags,
-                std::ptr::null(),
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        while_busy(|| done(unsafe {
+            libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, std::ptr::null())
+        }))
+        .map_err(|e| named("mounting", device, e))?;
         Ok(Mounted {
             at: at.to_path_buf(),
             borrowed: false,
@@ -129,14 +145,9 @@ impl Mounted {
         }
         let target = CString::new(self.at.as_os_str().as_encoded_bytes())?;
         // SAFETY: plain system calls with a NUL-terminated path.
-        let result = unsafe {
-            libc::sync();
-            libc::umount2(target.as_ptr(), 0)
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        unsafe { libc::sync() };
+        while_busy(|| done(unsafe { libc::umount2(target.as_ptr(), 0) }))
+            .map_err(|e| named("unmounting", &self.at, e))
     }
 }
 
@@ -154,19 +165,25 @@ fn remount(at: &Path, read_only: bool) -> io::Result<()> {
         flags |= libc::MS_RDONLY;
     }
     // SAFETY: a NUL-terminated string that outlives the call.
-    let result = unsafe {
-        libc::mount(
-            std::ptr::null(),
-            target.as_ptr(),
-            std::ptr::null(),
-            flags,
-            std::ptr::null(),
-        )
-    };
+    while_busy(|| done(unsafe {
+        libc::mount(std::ptr::null(), target.as_ptr(), std::ptr::null(), flags, std::ptr::null())
+    }))
+    .map_err(|e| named("mounting again", at, e))
+}
+
+/// A system call's answer.
+fn done(result: libc::c_int) -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// `error` as it is, its number being what the person is told by
+/// (`target.rs`); what it was about, for the log.
+fn named(doing: &str, at: &Path, error: io::Error) -> io::Error {
+    eprintln!("saule-install: {doing} {}: {error}", at.display());
+    error
 }
 
 /// Where `device` is mounted, as `mounts` (`/proc/mounts`) has it.
@@ -282,6 +299,22 @@ pub fn format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_in_use_is_asked_for_again() {
+        let mut asked = 0;
+        let done = while_busy(|| {
+            asked += 1;
+            if asked < 3 { Err(io::Error::from_raw_os_error(libc::EBUSY)) } else { Ok(()) }
+        });
+        assert!(done.is_ok() && asked == 3);
+        let mut asked = 0;
+        let refused = while_busy(|| {
+            asked += 1;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        assert!(refused.is_err() && asked == 1);
+    }
 
     const MOUNTS: &str = "\
 proc /proc proc rw 0 0

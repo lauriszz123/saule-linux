@@ -1,19 +1,77 @@
--- One thing to pick in a list: its name, lit when it is the one chosen.
--- Clicking it chooses it.
+-- One of a few things to choose between: its name, a few words under it,
+-- and a dot in a ring that is filled in the one chosen. Clicked, or with
+-- the keyboard's focus and Space, it is chosen.
 
+import shine
 from uikit import *
 from theme import Look
 
 export class PickRow extends View
   title: string
+  detail: string
   chosen: boolean
   onChosen: Action
+  enabled: boolean
 
-  fn init(title: string, chosen: boolean, onChosen: Action, key: string? = nil)
-    self.super(key)
+  fn init(
+    title: string,
+    chosen: boolean,
+    onChosen: Action,
+    detail: string = "",
+    enabled: boolean = true,
+    key: string? = nil
+  )
+    self.super(key ?? title)
     self.title = title
+    self.detail = detail
     self.chosen = chosen
     self.onChosen = onChosen
+    self.enabled = enabled
+  end
+
+  -- What is under the name: why it can't be chosen, where it can't, is
+  -- there to be read.
+  local fn said() -> Color
+    if self.enabled then
+      return Look.dimText
+    end
+    return Look.warning
+  end
+
+  fn body(context: BuildContext) -> View
+    local ink = Look.text
+    if not self.enabled then
+      ink = Look.dimText
+    end
+    local name = Text(self.title).font(Look.bodySize + 1.0).foregroundStyle(ink)
+    local words = VStack(alignment: StackAlignment.Leading, spacing: 3.0, sizing: StackSize.Fit) do
+      show(name.lineLimit(2))
+      if self.detail != "" then
+        show(Text(self.detail).font(Look.smallSize).foregroundStyle(self.said()).lineLimit(8))
+      end
+    end
+    local row = HStack(alignment: StackAlignment.Center, spacing: 12.0) do
+      Ring(self.chosen, self.enabled).frame(width: 18.0, height: 18.0)
+      words.expanded()
+    end
+    return Chosen(row, self.chosen, self.onChosen, self.enabled)
+  end
+end
+
+-- What is round a row that can be chosen: its fill, lit when it is the one
+-- chosen, a ring while the keyboard is on it, and what choosing it takes.
+export class Chosen extends View
+  child: View
+  chosen: boolean
+  onChosen: Action
+  enabled: boolean
+
+  fn init(child: View, chosen: boolean, onChosen: Action, enabled: boolean = true, key: string? = nil)
+    self.super(key)
+    self.child = claimed(child) ?? child
+    self.chosen = chosen
+    self.onChosen = onChosen
+    self.enabled = enabled
   end
 
   fn body(context: BuildContext) -> View
@@ -21,13 +79,71 @@ export class PickRow extends View
     if self.chosen then
       fill = Look.rowChosen
     end
-    local name = Text(self.title).font(Look.bodySize).foregroundStyle(Look.text)
-    local row = HStack(alignment: StackAlignment.Center) do
-      show(name.lineLimit(1))
-      Spacer()
+    local data = context.data()
+    local edge: Color? = nil
+    if data.focused == true and KeyboardMode.on then
+      edge = Look.accent
     end
-    local inset = EdgeInsets.symmetric(horizontal: 12.0, vertical: Look.rowPadding)
-    local shown = row.padding(insets: inset).background(fill, 8.0)
-    return GestureArea(child: shown, onTap: self.onChosen)
+    local inset = EdgeInsets.symmetric(horizontal: 14.0, vertical: Look.rowPadding + 3.0)
+    local filled = self.child.padding(insets: inset).background(
+      fill,
+      radius: Look.rowRadius,
+      border: edge,
+      borderWidth: 2.0
+    )
+    if not self.enabled then
+      return filled
+    end
+    local choose = self.onChosen
+    return Focus(
+      child: Pressable.row(filled, onTap: choose, radius: Look.rowRadius),
+      node: nodeFor(data),
+      onKeyDown: fn(event: KeyEvent) -> boolean
+        if event.key != "space" then
+          return false
+        end
+        choose()
+        return true
+      end,
+      onFocusChange: fn(gained: boolean)
+        data.focused = gained
+        context.markNeedsBuild()
+      end
+    )
+  end
+end
+
+-- The ring of one choice of several, with a dot where it is the one.
+class Ring extends View
+  chosen: boolean
+  enabled: boolean
+
+  fn init(chosen: boolean, enabled: boolean, key: string? = nil)
+    self.super(key)
+    self.chosen = chosen
+    self.enabled = enabled
+  end
+
+  fn layout(el: Element, constraints: Constraints) -> Size
+    return constraints.biggest()
+  end
+
+  fn paint(el: Element, x: float, y: float) -> nil
+    local r = el.size.width / 2.0
+    if self.chosen then
+      Look.accent.apply()
+      Graphics.circle("fill", x + r, y + r, r)
+      Look.text.apply()
+      Graphics.circle("fill", x + r, y + r, r * 0.4)
+      return
+    end
+    if self.enabled then
+      Look.dimText.apply()
+    else
+      Look.hairline.apply()
+    end
+    Graphics.setLineWidth(1.5)
+    Graphics.circle("line", x + r, y + r, r - 1.0)
+    Graphics.setLineWidth(1.0)
   end
 end

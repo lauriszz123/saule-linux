@@ -3,49 +3,23 @@
 -- SAULE_INSTALL names another, which is how the installer is tried on a
 -- desktop with dev/fake-install.
 
-from Disk import Disk
-
 export class Tool
   static fn path() -> string
     return Os.getenv("SAULE_INSTALL") ?? "/sbin/saule-install"
   end
 
-  -- Every disk Saule Linux could be installed on, in the kernel's order.
-  -- None when the tool can't be run.
-  static fn disks() -> table<Disk>
-    local found: table<Disk> = {}
-    local process = Os.spawn(Tool.path(), {"disks"})
-    if process == nil then
-      return found
-    end
-    process!.wait()
-
-    local said = Bytes.toString(process!.read()) ?? ""
-    for line in String.split(said, "\n") do
-      local disk = Disk.parse(line)
-      if disk != nil then
-        Table.insert(found, disk!)
+  -- Start it with `args`. `answers`, where there are any, is what the
+  -- person told the installer (see ../install/src/answers.rs), handed over
+  -- in a file the tool removes as it reads it: an argument could be read
+  -- by any other program. Nil when the tool can't be run.
+  static fn run(args: table<string>, answers: table<string> = {}) -> Process?
+    if #answers > 0 then
+      local file = Tool.keep(String.join("\n", answers) .. "\n")
+      if file == nil then
+        return nil
       end
-    end
-    return found
-  end
-
-  -- Start installing onto `disk`: erasing it, or with `keepFiles` writing
-  -- only the system again. `answers` is what the person told the
-  -- installer (see ../install/src/answers.rs), handed over in a file the
-  -- tool removes as it reads it: an argument could be read by any other
-  -- program. Nil when the tool can't be run.
-  static fn install(disk: Disk, keepFiles: boolean, answers: string) -> Process?
-    local args: table<string> = {"install", disk.name}
-    if keepFiles then
-      Table.insert(args, "--keep-data")
-    end
-    if answers != "" then
-      local file = Tool.keep(answers)
-      if file != nil then
-        Table.insert(args, "--answers")
-        Table.insert(args, file!)
-      end
+      Table.insert(args, "--answers")
+      Table.insert(args, file!)
     end
     return Os.spawn(Tool.path(), args)
   end
@@ -63,5 +37,14 @@ export class Tool
     file!.write(answers)
     file!.close()
     return path
+  end
+
+  -- Have it stop looking for a newer version, or downloading it
+  -- (../install/src/newest.rs): what the USB drive has stays.
+  static fn skipNewest() -> nil
+    local file = Io.open("/run/saule/install-skip", IoMode.Write)
+    if file != nil then
+      file!.close()
+    end
   end
 end

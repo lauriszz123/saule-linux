@@ -1,0 +1,158 @@
+import shine
+from uikit import *
+from model import Air, Battery, Form, Installation, Network, Page, Room, Way, Work
+from InstallerView import InstallerView
+from theme import Look
+from views import StartCover
+
+-- Every page on every screen the installer is used on, with the longest
+-- texts it can have: nothing is cut off, over something else or too small
+-- to touch. With SAULE_INSTALLER_PICTURES=1 each is drawn as well, to
+-- tests/snapshots/, for looking at.
+fn made(disks: string) -> Installation
+  Os.setenv("SAULE_INSTALL", Os.cwd() .. "/dev/fake-install")
+  Os.setenv("FAKE_DISKS", disks)
+  Os.setenv("FAKE_FAST", "1")
+  Battery.folder = "/nowhere"
+  StartCover.at = "away"
+  local it = Installation()
+  it.findDisks()
+  for i = 1, 300 do
+    if it.finding() then
+      it.advance(0.1)
+      Os.sleep(0.01)
+    end
+  end
+  it.layouts = {{"us", "English (US)"}, {"lt", "Lithuanian"}, {"cz", "Czech"}, {"de", "German"}, {"fr", "French"}, {"no", "Norwegian"}, {"latam", "Spanish (Latin American)"}}
+  it.settleIn("US")
+  it.person.named("Wolfeschlegelsteinhausenbergerdorff")
+  return it
+end
+
+fn page(name: string) -> Installation
+  local disks = "several"
+  if name == "share-both" then
+    disks = "beside"
+  elseif name == "share" or name == "size" or name == "refused" or name == "beside" or name == "erase" then
+    disks = "windows"
+  elseif name == "repair" or name == "remove" then
+    disks = "beside"
+  elseif name == "none" then
+    disks = "none"
+  end
+  local it = made(disks)
+  if #it.disks > 0 then
+    it.pick(1)
+  end
+  it.room = Room(8000000000, 180000000000, 110000000000, 245000000000)
+  it.bytes = 110000000000
+  it.way = Way.Beside
+  Network.take("wifi\ton\tfailed\t0\t-\tA network with quite a long name\nseen\t80\t1\t0\tA network with quite a long name\nseen\t60\t1\t1\tHome\nseen\t20\t0\t0\tCafé\n")
+  match name
+    case "welcome" then it.page = Page.Welcome
+    case "region" then it.page = Page.Region
+    case "zone" then it.page = Page.Zone
+    case "keyboard" then it.page = Page.Keyboard
+    case "wifi" then it.page = Page.Wifi
+    case "account" then it.page = Page.Account
+    case "disks" then it.page = Page.Disks
+    case "none" then it.page = Page.Disks
+    case "share" then it.page = Page.Share
+    case "share-both" then
+      it.way = Way.Keep
+      it.page = Page.Share
+    case "refused" then
+      it.page = Page.Share
+      it.room = nil
+      it.refusal = "Windows is not fully shut down. Start Windows, hold Shift while choosing Shut Down, then start from the stick again."
+    case "size" then it.page = Page.Size
+    case "beside" then it.page = Page.Confirm
+    case "erase" then
+      it.way = Way.Erase
+      it.page = Page.Confirm
+    case "remove" then
+      it.mending = true
+      it.work = Work.Remove
+      it.page = Page.Confirm
+    case "repair" then
+      it.mending = true
+      it.version = "2026.12.31.1653"
+      it.page = Page.Repair
+    case "password" then
+      it.owner = "Wolfeschlegelsteinhausenbergerdorff"
+      it.page = Page.Password
+    case "installing" then
+      it.step = "newest"
+      it.bar.shown = 0.6
+      it.bar.reached = 0.6
+      it.page = Page.Installing
+    case "failed" then
+      it.failure = "The USB drive or the disk could not be read or written. It may be damaged. Try again, or use another one."
+      it.page = Page.Failed
+    case _ then it.page = Page.Done
+  end
+  return it
+end
+
+local names: table<string> = {
+  "welcome", "region", "zone", "keyboard", "wifi", "account", "disks", "none", "share",
+  "share-both", "refused", "size", "beside", "erase", "remove", "repair", "password",
+  "installing", "failed", "done",
+}
+
+-- The stick's screen has no bars of a window manager over it, so a touched
+-- one is a plain screen of its size here, found to be a tablet's as the
+-- installer finds it.
+fn looked(name: string, width: integer, height: integer, touched: boolean = false) -> string
+  local wrong: table<string> = {}
+  for each in names do
+    Look.setTablet(false)
+    Form.tablet = false
+    local it = page(each)
+    local t = Tester(InstallerView(it), device: Device(name, width, height))
+    if touched then
+      Os.setenv("SAULE_FORM", "tablet")
+      Headless.setTouch(true)
+      t.wait(3.2)
+      it.bar.shown = it.bar.reached
+    end
+    t.settle()
+    if Os.getenv("SAULE_INSTALLER_PICTURES") == "1" then
+      t.snapshot("look-" .. name .. "-" .. each)
+    end
+    for problem in t.layoutProblems({"A network with quite a long name"}) do
+      Table.insert(wrong, each .. ": " .. problem)
+    end
+    Headless.setTouch(false)
+    t.close()
+    Os.setenv("SAULE_FORM", "laptop")
+  end
+  Look.setTablet(false)
+  return String.join("\n", wrong)
+end
+
+describe "Every page" do
+  test "fits a computer" do
+    expect(looked("computer", 1280, 800)).toBe("")
+  end
+
+  test "fits a large screen" do
+    expect(looked("large", 1920, 1080)).toBe("")
+  end
+
+  test "fits a tablet upright, with keys on it" do
+    expect(looked("upright", 800, 1280, touched: true)).toBe("")
+  end
+
+  test "fits a tablet on its side" do
+    expect(looked("side", 1280, 800, touched: true)).toBe("")
+  end
+
+  test "fits a phone" do
+    expect(looked("phone", 390, 844, touched: true)).toBe("")
+  end
+
+  test "fits a small phone" do
+    expect(looked("small-phone", 320, 568, touched: true)).toBe("")
+  end
+end

@@ -1,0 +1,41 @@
+-- How much of a disk Saule Linux can have beside the system that is on it
+-- (`saule-install room`, a line: `room LEAST MOST USUAL SHARED`, in
+-- bytes): from `least` to `most`, `usual` when nothing else is said, and
+-- `shared`, what the two have between them. `shared` is 0 where there is
+-- nothing to choose: there is free space enough, and Saule Linux takes it.
+
+from Numbers import Numbers
+
+export class Room
+  least: integer
+  most: integer
+  usual: integer
+  shared: integer
+
+  fn init(least: integer, most: integer, usual: integer, shared: integer)
+    self.least = least
+    self.most = most
+    self.usual = usual
+    self.shared = shared
+  end
+
+  static fn parse(line: string) -> Room?
+    local words = String.split(line, "\t")
+    if words[1] != "room" or #words < 5 then
+      return nil
+    end
+    local least = Numbers.whole(words[2])
+    local most = Numbers.whole(words[3])
+    local usual = Numbers.whole(words[4])
+    local shared = Numbers.whole(words[5])
+    if least == nil or most == nil or usual == nil or shared == nil then
+      return nil
+    end
+    return Room(least!, most!, usual!, shared!)
+  end
+
+  -- `bytes` in whole gigabytes, as disks are sold: "120 GB".
+  static fn said(bytes: integer) -> string
+    return String.format("%.0f GB", (bytes as float) / 1000000000.0)
+  end
+end

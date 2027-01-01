@@ -1,69 +1,88 @@
--- Where the installer is: which page, what was answered (the keyboard's
--- layout, who the computer is for and their password), which disk, and
--- how far an installation under way has got.
+-- Where the installer is: which page, what was answered (the region, the
+-- keyboard, who the computer is for), which disk and what becomes of what
+-- is on it, and how far the work under way has got.
 --
--- The answers are asked before the disk, so that the last thing before
--- anything is written is what will be erased. They go to the tool that
--- installs in a file (`Tool.install`), and it puts them on the new
--- system's disk.
+-- A page is passed over where there is nothing to ask: the time zone in a
+-- country with one, Wi-Fi with a cable in, the disk where there is one. So
+-- the plain way is a region, a keyboard, a name and Install. The answers
+-- are asked before the disk, so that the last thing before anything is
+-- written is what will be erased. They go to the tool that installs in a
+-- file (`Tool.run`), and it puts them on the new system's disk.
 
 import shine
 
-from Numbers import Numbers
+from Bar import Bar
+from Battery import Battery
 from Disk import Contents, Disk
+from Form import Form
+from Network import Network
+from Numbers import Numbers
+from Person import Person
+from Regions import Place, Regions
+from Room import Room
+from Run import Run
+from Steps import Page, Steps, Way, Work
 from Tool import Tool
-
--- The steps, in order. Failed can follow Installing.
-export enum Page
-  Welcome,
-  Keyboard,
-  Account,
-  Disks,
-  Confirm,
-  Installing,
-  Done,
-  Failed
-end
 
 export class Installation
   page: Page
+  -- The pages come through to this one, for the way back; and which way
+  -- the last turn was: 1 on, -1 back.
+  trail: table<Page>
+  turned: integer
+
+  -- The region's two letters ("" until one is chosen), its time zones,
+  -- and the one the computer is in.
+  region: string
+  zones: table<Place>
+  zone: string
 
   -- Every keyboard layout there is to choose from, as {code, name}, and
   -- the one chosen ("us" until another is). None where the stick has no
   -- layouts: the page for them is then passed over.
   layouts: table<table<string>>
   layout: string
+  -- Chosen by the person: a region chosen after doesn't change it.
+  layoutChosen: boolean
 
-  -- Who the computer is for, their password, and the password typed
-  -- again.
-  person: string
-  password: string
-  verify: string
-
-  -- The short name their account goes by: what their home folder is
-  -- called and what a terminal's prompt says. Made from the full name
-  -- as it is typed ("Ada Lovelace" is "adalovelace"), until the person
-  -- types one of their own.
-  account: string
-  accountTyped: boolean
+  person: Person
 
   disks: table<Disk>
   -- The place in `disks` of the one chosen; 0 when none is.
   chosen: integer
+  way: Way
 
-  -- The installation under way, and what it last said it was doing
-  -- (`saule-install`'s `step` lines: prepare, system, data, boot).
-  process: Process?
+  -- How much room there is beside the other system: nil until the disk has
+  -- been looked at, and `refusal` says why where there is none. `bytes` is
+  -- how much Saule Linux is to have.
+  room: Room?
+  refusal: string
+  bytes: integer
+
+  -- Whether this is about a Saule Linux that is there; what is known of
+  -- it, for that.
+  mending: boolean
+  version: string
+  owner: string
+
+  work: Work
+  bar: Bar
+  -- What the tool last said it was doing: `step` lines.
   step: string
-  -- How far it is, from 0 to 1, and how far the bar shows: the bar
-  -- follows smoothly instead of jumping.
-  reached: float
-  shown: float
-  -- What it wrote that hasn't ended in a new line yet.
-  pending: string
+  -- What it said at its end: the version installed, or what a repair did
+  -- ("back", "again" or "").
+  result: string
   finished: boolean
   -- Why it stopped, when it failed.
   failure: string
+
+  -- Since the battery was last looked at, in seconds.
+  local waited: float
+
+  -- The tool looking for disks, at the chosen one, or writing.
+  local looking: Run?
+  local asking: Run?
+  local working: Run?
 
   -- How the installer ends, for init (../init/src/session.rs): 80 turns
   -- the computer off, 81 restarts it, 83 starts Saule Linux from the
@@ -74,30 +93,118 @@ export class Installation
   static restart: integer = 81
   static tryFirst: integer = 83
 
-  -- How fast the bar catches up with the installation: most of the way
-  -- in a third of a second.
-  static follow: float = 5.0
-
   fn init()
     self.page = Page.Welcome
+    self.trail = {}
+    self.turned = 1
+    self.region = ""
+    self.zones = {}
+    self.zone = ""
     self.layouts = {}
     self.layout = "us"
-    self.person = ""
-    self.password = ""
-    self.verify = ""
-    self.account = ""
-    self.accountTyped = false
+    self.layoutChosen = false
+    self.person = Person()
     self.disks = {}
     self.chosen = 0
-    self.process = nil
+    self.way = Way.Erase
+    self.room = nil
+    self.refusal = ""
+    self.bytes = 0
+    self.mending = false
+    self.version = ""
+    self.owner = ""
+    self.work = Work.Install
+    self.bar = Bar()
     self.step = ""
-    self.reached = 0.0
-    self.shown = 0.0
-    self.pending = ""
+    self.result = ""
     self.finished = false
     self.failure = ""
+    self.waited = 0.0
+    self.looking = nil
+    self.asking = nil
+    self.working = nil
     self.exitCode = 0
   end
+
+  -- From page to page ------------------------------------------------------
+
+  -- Whether `page` has something to ask here.
+  fn asks(page: Page) -> boolean
+    return match page
+      case Page.Region then #Regions.all() > 0
+      case Page.Zone then #self.zones > 1
+      -- On a tablet with no keyboard the region's is kept, for one
+      -- plugged in later.
+      case Page.Keyboard then #self.layouts > 0 and (Form.keyboard or self.region == "")
+      case Page.Wifi then Network.radio and not Network.wired
+      case Page.Disks then self.finding() or self.only() == 0
+      case Page.Share then self.disk() != nil and self.disk()!.shared()
+      case Page.Size then self.sizes()
+      case _ then true
+    end
+  end
+
+  -- On to the next question there is.
+  fn onward() -> nil
+    if self.page == Page.Region then
+      self.useLayout(self.layout)
+    end
+    local past = self.page == Page.Welcome
+    for page in Steps.order do
+      if past and self.asks(page) then
+        self.open(page)
+        return
+      end
+      if page == self.page then
+        past = true
+      end
+    end
+  end
+
+  -- Show `page`, with this one on the way back from it.
+  fn open(page: Page) -> nil
+    Table.insert(self.trail, self.page)
+    self.turned = 1
+    self.show(page)
+  end
+
+  fn back() -> nil
+    if #self.trail == 0 then
+      return
+    end
+    self.turned = -1
+    local page = Table.remove(self.trail)!
+    if page == Page.Welcome then
+      self.mending = false
+    end
+    self.show(page)
+  end
+
+  local fn show(page: Page) -> nil
+    self.page = page
+    match page
+      -- Regions are searched for by their English names.
+      case Page.Region then Keyboard.setLayout("us", "")
+      case Page.Disks then
+        if self.only() > 0 then
+          self.pick(self.only())
+        end
+      case Page.Share then self.measure()
+      case Page.Confirm then Battery.check()
+      case Page.Repair then Battery.check()
+      case _ then nil
+    end
+  end
+
+  -- Begin installing: the layouts there are, and the first question.
+  fn begin() -> nil
+    self.mending = false
+    self.work = Work.Install
+    self.findLayouts()
+    self.onward()
+  end
+
+  -- The region and the keyboard --------------------------------------------
 
   -- Read the layouts there are, once.
   fn findLayouts() -> nil
@@ -114,8 +221,23 @@ export class Installation
     self.layouts = found
   end
 
-  -- Type with `code` from now, in the installer too: the password is
-  -- typed on the next page.
+  -- The computer is in the region `code`: its time zone and its keyboard
+  -- follow, the keyboard unless one has been chosen: typed with once the
+  -- region's page is left (`onward`), as a search settles in one after
+  -- another. "" is no region.
+  fn settleIn(code: string) -> nil
+    self.region = code
+    self.zones = Regions.zones(code)
+    self.zone = ""
+    if #self.zones > 0 then
+      self.zone = self.zones[1].id
+    end
+    if not self.layoutChosen then
+      self.layout = Regions.keyboard(code, self.layouts)
+    end
+  end
+
+  -- Type with `code` from now, in the installer too.
   fn useLayout(code: string) -> nil
     if Keyboard.setLayout(code, "") then
       self.layout = code
@@ -132,296 +254,347 @@ export class Installation
     return "English (US)"
   end
 
-  -- The full name was typed: the short one follows it, unless the
-  -- person has typed their own.
-  fn named(person: string) -> nil
-    self.person = person
-    if not self.accountTyped then
-      self.account = Installation.shortFrom(person)
-    end
-  end
+  -- The disks --------------------------------------------------------------
 
-  -- The short name was typed: from then on it is the person's own, and
-  -- emptied it stays empty for another to be typed, as a Mac's does.
-  -- (Filled again from the full name as it emptied, it could never be
-  -- cleared.)
-  fn accountNamed(account: string) -> nil
-    self.account = String.lower(String.trim(account))
-    self.accountTyped = true
-  end
-
-  -- Letters with marks on them, and the letter each is without: a short
-  -- name is plain small letters. The same table as init's
-  -- (../init/src/person.rs), which makes a short name where none was
-  -- given.
-  static local marked: table<table<string>> = {
-    {"àáâãäåāăą", "a"},
-    {"çćĉċč", "c"},
-    {"ďđ", "d"},
-    {"èéêëēĕėęě", "e"},
-    {"ĝğġģ", "g"},
-    {"ĥħ", "h"},
-    {"ìíîïĩīĭįı", "i"},
-    {"ĵ", "j"},
-    {"ķ", "k"},
-    {"ĺļľŀł", "l"},
-    {"ñńņň", "n"},
-    {"òóôõöøōŏő", "o"},
-    {"ŕŗř", "r"},
-    {"śŝşšß", "s"},
-    {"ţťŧ", "t"},
-    {"ùúûüũūŭůűų", "u"},
-    {"ýÿŷ", "y"},
-    {"źżž", "z"},
-  }
-
-  -- A short name made of a full one: its letters and digits, small and
-  -- run together, at most 32 of them, not starting with a digit. "" when
-  -- the name has none (it is written in another alphabet).
-  static fn shortFrom(full: string) -> string
-    local text = String.lower(full)
-    local out = ""
-    for i = 1, String.len(text) do
-      local char = String.sub(text, i, i)
-      for pair in Installation.marked do
-        if String.contains(pair[1], char) then
-          char = pair[2]
-        end
-      end
-      local code = String.byte(char, 1) ?? 0
-      local letter = code >= 97 and code <= 122
-      local digit = code >= 48 and code <= 57
-      if String.len(out) < 32 and (letter or (digit and out != "")) then
-        out = out .. char
-      end
-    end
-    return out
-  end
-
-  -- Whether `name` can be an account's: a small letter, then small
-  -- letters, digits, hyphens and underscores.
-  static fn validAccount(name: string) -> boolean
-    if name == "" or String.len(name) > 32 then
-      return false
-    end
-    for i = 1, String.len(name) do
-      local code = String.byte(name, i) ?? 0
-      local letter = code >= 97 and code <= 122
-      local digit = code >= 48 and code <= 57
-      local mark = code == 45 or code == 95
-      if not letter and (i == 1 or not (digit or mark)) then
-        return false
-      end
-    end
-    return true
-  end
-
-  -- What is wrong with the account as typed, said to the person, or ""
-  -- when it can go on. A password is not required: without one the
-  -- computer starts straight to the desktop.
-  fn accountProblem() -> string
-    if String.trim(self.person) == "" then
-      return "Enter a name."
-    end
-    if self.account == "" then
-      return "Enter an account name."
-    end
-    if not Installation.validAccount(self.account) then
-      return "The account name must start with a letter and contain only lowercase letters and digits."
-    end
-    if self.account == "root" then
-      return "The account name “root” is reserved."
-    end
-    if String.trim(self.password) != String.trim(self.verify) then
-      return "The passwords do not match."
-    end
-    return ""
-  end
-
-  -- The answers as the tool reads them: a line each, and none for what
-  -- wasn't answered.
-  fn answers() -> string
-    local lines: table<string> = {}
-    if String.trim(self.person) != "" then
-      Table.insert(lines, "person " .. String.trim(self.person))
-    end
-    if Installation.validAccount(self.account) then
-      Table.insert(lines, "account " .. self.account)
-    end
-    if String.trim(self.password) != "" then
-      Table.insert(lines, "password " .. String.trim(self.password))
-    end
-    if #self.layouts > 0 then
-      Table.insert(lines, "keyboard " .. self.layout)
-    end
-    if #lines == 0 then
-      return ""
-    end
-    return String.join("\n", lines) .. "\n"
-  end
-
-  -- Look at the disks again, and choose the one there is when there is
-  -- only one a system would go on: the disk inside the computer.
+  -- Look at the disks again, not waiting for it.
   fn findDisks() -> nil
-    self.disks = Tool.disks()
+    local found: table<Disk> = {}
     self.chosen = 0
+    self.looking = Run(Tool.run({"disks"}), fn(line: string)
+      local disk = Disk.parse(line)
+      if disk != nil then
+        Table.insert(found, disk!)
+        self.disks = found
+      end
+    end)
+    self.disks = found
+  end
 
-    local inside = 0
+  fn finding() -> boolean
+    return self.looking != nil
+  end
+
+  -- The place in `disks` of the one there is no need to ask about: the
+  -- only one inside the computer that a system would go on. 0 when it has
+  -- to be asked. To mend, the only one with a Saule Linux.
+  fn only() -> integer
+    if self.finding() then
+      return 0
+    end
+    local place = 0
     for i = 1, #self.disks do
-      if not self.disks[i].usb then
-        inside += 1
-        self.chosen = i
+      local disk = self.disks[i]
+      local fits = not disk.usb and not disk.small
+      if self.mending then
+        fits = disk.contents == Contents.Saule
+      end
+      if fits then
+        if place > 0 then
+          return 0
+        end
+        place = i
       end
     end
-    if inside != 1 then
-      self.chosen = 0
+    return place
+  end
+
+  -- How many of the disks could be chosen.
+  fn choices() -> integer
+    local count = 0
+    for disk in self.disks do
+      if self.offers(disk) then
+        count += 1
+      end
     end
+    return count
+  end
+
+  fn offers(disk: Disk) -> boolean
+    if self.mending then
+      return disk.contents == Contents.Saule
+    end
+    return not disk.small
+  end
+
+  -- Whether there is a Saule Linux to mend.
+  fn mends() -> boolean
+    for disk in self.disks do
+      if disk.contents == Contents.Saule then
+        return true
+      end
+    end
+    return false
+  end
+
+  fn pick(place: integer) -> nil
+    if place == self.chosen then
+      return
+    end
+    self.chosen = place
+    self.room = nil
+    self.refusal = ""
+    self.bytes = 0
+    self.way = Way.Erase
+    self.asking = nil
   end
 
   fn disk() -> Disk?
+    -- Passed over, the page for it chose nothing.
+    if self.chosen == 0 and self.only() > 0 then
+      self.pick(self.only())
+    end
     if self.chosen < 1 or self.chosen > #self.disks then
       return nil
     end
     return self.disks[self.chosen]
   end
 
-  -- Start installing on the chosen disk.
-  fn start(keepFiles: boolean) -> nil
+  -- Ask the tool how much room there is beside the other system: seconds,
+  -- as it goes through the whole of its file system.
+  local fn measure() -> nil
+    if self.room != nil or self.refusal != "" or self.measuring() then
+      return
+    end
+    self.way = Way.Beside
+    if self.disk()!.contents == Contents.Saule then
+      self.way = Way.Keep
+    end
+    self.asking = Run(Tool.run({"room", self.disk()!.name}), fn(line: string)
+      local room = Room.parse(line)
+      if room != nil then
+        self.room = room
+        self.bytes = room!.usual
+      end
+    end)
+  end
+
+  fn measuring() -> boolean
+    return self.asking != nil
+  end
+
+  local fn sizes() -> boolean
+    return self.way == Way.Beside and self.room != nil and self.room!.shared > 0
+  end
+
+  -- A Saule Linux that is there --------------------------------------------
+
+  -- What to do with it: on its page, once it is known which.
+  fn mend() -> nil
+    self.mending = true
+    self.chosen = 0
+    self.findLayouts()
+    if self.disk() == nil then
+      self.open(Page.Disks)
+      return
+    end
+    self.look()
+  end
+
+  -- Open the page for the Saule Linux on the disk chosen.
+  fn look() -> nil
+    self.version = ""
+    self.owner = ""
+    self.asking = Run(Tool.run({"about", self.disk()!.name}), fn(line: string)
+      local word, rest = Installation.halves(line)
+      match word
+        case "version" then self.version = rest
+        case "person" then self.owner = rest
+        case "keyboard" then self.useLayout(rest)
+        case _ then nil
+      end
+    end)
+    self.open(Page.Repair)
+  end
+
+  -- `line`'s first word, and what is after it.
+  static fn halves(line: string) -> (string, string)
+    local word = String.split(String.trim(line), " ")[1]
+    return word, String.trim(String.sub(String.trim(line), String.len(word) + 1))
+  end
+
+  -- The work ---------------------------------------------------------------
+
+  -- Begin what was asked for on the chosen disk.
+  fn start(work: Work) -> nil
     local disk = self.disk()
     if disk == nil then
       return
     end
-
+    self.work = work
+    self.bar = Bar()
     self.step = "prepare"
-    self.reached = 0.0
-    self.shown = 0.0
-    self.pending = ""
+    self.result = ""
     self.finished = false
     self.failure = ""
+    self.turned = 1
     self.page = Page.Installing
-
-    self.process = Tool.install(disk!, keepFiles, self.answers())
-    -- The tool has the password now; nothing here needs it again.
-    self.password = ""
-    self.verify = ""
-    if self.process == nil then
-      self.fail("The installer is missing from this USB drive.")
-    end
+    self.working = Run(self.launch(work, disk!.name), fn(line: string)
+      self.heard(line)
+    end)
   end
 
-  -- Called every frame while installing, `dt` seconds after the last:
-  -- read what the installation said, move the bar. True when the window
-  -- has something new to show.
+  local fn launch(work: Work, disk: string) -> Process?
+    if work == Work.Password then
+      return Tool.run(Steps.asked(work, disk), {"password " .. String.trim(self.person.password)})
+    elseif work != Work.Install then
+      return Tool.run(Steps.asked(work, disk))
+    end
+    local args = Steps.asked(work, disk, self.way, self.bytes)
+    if Network.online() then
+      Table.insert(args, "--newest")
+    end
+    return Tool.run(args, self.answers())
+  end
+
+  -- The answers as the tool reads them: a line each. Mending asks none.
+  fn answers() -> table<string>
+    if self.mending then
+      return {}
+    end
+    local lines = self.person.answers()
+    if #self.layouts > 0 then
+      Table.insert(lines, "keyboard " .. self.layout)
+    end
+    if self.zone != "" then
+      Table.insert(lines, "timezone " .. self.zone)
+      Table.insert(lines, "region " .. self.region)
+    end
+    return lines
+  end
+
+  -- Called every frame, `dt` seconds after the last: take what the tool
+  -- has said, move the bar. True when the window has something new to
+  -- show.
   fn advance(dt: float) -> boolean
-    if self.page != Page.Installing then
-      return false
-    end
-    local before = self.shown
-    local step = self.step
-
-    local process = self.process
-    if process != nil then
-      self.listen(process!)
-    end
-
-    -- The bar closes a share of the distance each frame, and the last
-    -- hundredth at once.
-    local gap = self.reached - self.shown
-    self.shown += gap * Math.min(1.0, dt * Installation.follow)
-    if gap < 0.01 then
-      self.shown = self.reached
-    end
-
-    -- Done only once the bar has shown it.
-    if self.finished and self.shown >= 1.0 then
-      self.page = Page.Done
-      return true
-    end
-    return self.shown != before or self.step != step or self.page != Page.Installing
-  end
-
-  -- Take what `process` has written since last time, a line at a time,
-  -- and notice when it has ended.
-  local fn listen(process: Process) -> nil
-    local said = Bytes.toString(process.read()) ?? ""
-    if said != "" then
-      local lines = String.split(self.pending .. said, "\n")
-      self.pending = lines[#lines]
-      for i = 1, #lines - 1 do
-        self.heard(lines[i])
+    local changed = false
+    if self.looking != nil and self.looking!.listen() then
+      changed = true
+      if self.looking!.ended then
+        self.looking = nil
+        self.found()
       end
     end
+    if self.asking != nil and self.asking!.listen() then
+      changed = true
+      if self.asking!.ended then
+        self.asked(self.asking!.failure)
+      end
+    end
+    if self.page != Page.Installing and Network.check(dt) then
+      changed = true
+    end
+    if self.page == Page.Confirm or self.page == Page.Repair then
+      -- A charger plugged in is noticed.
+      self.waited += dt
+      if self.waited > 1.0 then
+        self.waited = 0.0
+        Battery.check()
+        changed = true
+      end
+    end
+    if self.page != Page.Installing then
+      return changed
+    end
 
-    local code = process.poll()
-    if code == nil or not process.atEof() then
+    if self.working != nil and self.working!.listen() then
+      changed = true
+      if self.working!.ended then
+        self.stopped(self.working!.failure)
+      end
+    end
+    if self.bar.move(dt) then
+      changed = true
+    end
+    -- Done only once the bar has shown it.
+    if self.page == Page.Installing and self.finished and self.bar.shown >= 1.0 then
+      self.person.forget()
+      self.page = Page.Done
+      changed = true
+    end
+    return changed
+  end
+
+  -- The disks are known: with nothing to ask about them, the page that
+  -- waited for them is gone on from.
+  local fn found() -> nil
+    if self.page == Page.Disks and self.only() > 0 then
+      self.pick(self.only())
+      local trail = self.trail
+      if self.mending then
+        self.look()
+      else
+        self.onward()
+      end
+      -- Not a page to come back to.
+      Table.remove(trail)
+    end
+  end
+
+  local fn asked(failure: string) -> nil
+    self.asking = nil
+    if self.page != Page.Share or self.room != nil then
       return
     end
-    self.process = nil
-    if code! != 0 or not self.finished then
-      local why = String.trim(Bytes.toString(process.readErr()) ?? "")
-      if why == "" then
-        why = "The installation stopped before it was complete."
+    self.refusal = failure
+    if failure == "" then
+      self.refusal = "This disk has no room for a second system."
+    end
+    -- Nothing is chosen in its place: erasing is chosen by a person.
+  end
+
+  local fn stopped(failure: string) -> nil
+    self.working = nil
+    if failure != "" or not self.finished then
+      self.failure = failure
+      if failure == "" then
+        self.failure = "The installation stopped before it was complete."
       end
-      self.fail(why)
+      self.page = Page.Failed
     end
   end
 
   -- One line from `saule-install`: see ../install/src/target.rs.
-  local fn heard(line: string) -> nil
-    local words = String.split(String.trim(line), " ")
-    if words[1] == "step" and #words >= 2 then
-      self.step = words[2]
-      self.reached = Math.max(self.reached, Installation.startOf(words[2]))
-    elseif words[1] == "copied" and #words >= 2 then
-      -- Copying is the long part: the system, from 5% of the bar to 25%;
-      -- the command-line tools, 1.2 GB of them, from 28% to 94%.
-      local percent = Numbers.whole(words[2]) ?? 0
-      local start = 0.05
-      local span = 0.20
-      if self.step == "software" then
-        start = 0.28
-        span = 0.66
-      end
-      local share = start + span * (percent as float) / 100.0
-      self.reached = Math.max(self.reached, share)
-    elseif words[1] == "done" then
-      self.finished = true
-      self.reached = 1.0
-    end
-  end
-
-  -- Where on the bar each step begins.
-  static fn startOf(step: string) -> float
-    return match step
-      case "prepare" then 0.02
-      case "system" then 0.05
-      case "data" then 0.25
-      case "software" then 0.28
-      case "boot" then 0.95
-      case _ then 0.0
+  fn heard(line: string) -> nil
+    local word, rest = Installation.halves(line)
+    match word
+      case "plan" then self.bar.planned(String.split(rest, " "))
+      case "step" then
+        self.step = rest
+        self.bar.begin(rest)
+      case "copied" then self.bar.at(Numbers.whole(rest) ?? 0)
+      case "moved" then self.bar.at(Numbers.whole(rest) ?? 0)
+      case "version" then self.result = String.split(rest, " ")[1]
+      case "repaired" then
+        local version, how = Installation.halves(rest)
+        self.version = version
+        self.result = how
+      case "done" then
+        self.finished = true
+        self.bar.finish()
+      case _ then nil
     end
   end
 
   -- What the step under way is, said to a person.
   fn doing() -> string
-    return match self.step
-      case "system" then "Copying Saule Linux…"
-      case "data" then "Preparing storage…"
-      case "software" then "Copying command-line tools…"
-      case "boot" then "Configuring startup…"
-      case _ then "Preparing the disk…"
+    return Steps.said(self.work, self.step)
+  end
+
+  -- After a failure: the disks looked at afresh, and chosen again.
+  fn again() -> nil
+    self.chosen = 0
+    self.room = nil
+    self.refusal = ""
+    self.findDisks()
+    self.turned = -1
+    if self.mending then
+      self.trail = {}
+      self.page = Page.Welcome
+      return
     end
-  end
-
-  local fn fail(why: string) -> nil
-    self.process = nil
-    self.failure = why
-    self.page = Page.Failed
-  end
-
-  -- Whether the chosen disk has anything on it that installing would lose.
-  fn erases() -> boolean
-    local disk = self.disk()
-    return disk != nil and disk!.contents != Contents.Blank
+    while #self.trail > 0 and not (self.trail[#self.trail] == Page.Account or self.trail[#self.trail] == Page.Welcome) do
+      Table.remove(self.trail)
+    end
+    self.page = Page.Disks
   end
 end

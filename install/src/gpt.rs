@@ -52,7 +52,7 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 /// megabyte short of where the copy of the table is.
 pub fn layout(sectors: u64) -> Option<Layout> {
     let room = sectors.checked_sub(1 + ENTRY_SECTORS)?;
-    Layout::disk(room / 2048 * 2048)
+    Layout::up_to(room / 2048 * 2048)
 }
 
 /// A partition as a table lists it: its number (from 1), where it is, and
@@ -73,20 +73,28 @@ pub fn entries(file: &mut File) -> Vec<Entry> {
     if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut first).is_err() {
         return Vec::new();
     }
-    let from_mbr = layout::partitions_in(&first);
-    if from_mbr.iter().any(|(kind, _)| *kind == 0xEE) {
+    let from_mbr = layout::slots_in(&first);
+    if from_mbr.iter().any(|(_, kind, _)| *kind == 0xEE) {
         return from_gpt(file).unwrap_or_default();
     }
-    from_mbr
-        .into_iter()
-        .enumerate()
-        .map(|(i, (kind, partition))| Entry {
-            number: i as u32 + 1,
-            partition,
-            system: kind == layout::EFI_SYSTEM,
+    let mut found: Vec<Entry> = from_mbr
+        .iter()
+        .map(|(number, kind, partition)| Entry {
+            number: *number,
+            partition: *partition,
+            system: *kind == layout::EFI_SYSTEM,
             unique: None,
         })
-        .collect()
+        .collect();
+    // Those inside an extended partition, where Saule Linux is beside a
+    // system that left one entry of the four.
+    found.extend(crate::table::logical(file, &first).into_iter().map(|part| Entry {
+        number: part.number,
+        partition: part.place,
+        system: false,
+        unique: None,
+    }));
+    found
 }
 
 fn from_gpt(file: &mut File) -> Option<Vec<Entry>> {
@@ -116,8 +124,8 @@ fn from_gpt(file: &mut File) -> Option<Vec<Entry>> {
                 Some(Entry {
                     number: i as u32 + 1,
                     partition: Partition {
-                        start: u32::try_from(first).ok()?,
-                        sectors: u32::try_from(last + 1 - first).ok()?,
+                        start: first,
+                        sectors: last.checked_add(1)?.checked_sub(first)?,
                     },
                     system: entry[..16] == SYSTEM_TYPE,
                     unique: entry[16..32].try_into().ok(),
@@ -144,8 +152,8 @@ pub fn tables(layout: &Layout, sectors: u64, guids: &[[u8; 16]; 4]) -> (Vec<u8>,
         let entry = &mut table[i * SIZE..(i + 1) * SIZE];
         entry[..16].copy_from_slice(kind);
         entry[16..32].copy_from_slice(&guids[i + 1]);
-        entry[32..40].copy_from_slice(&u64::from(partition.start).to_le_bytes());
-        let end = u64::from(partition.start) + u64::from(partition.sectors) - 1;
+        entry[32..40].copy_from_slice(&partition.start.to_le_bytes());
+        let end = partition.start + partition.sectors - 1;
         entry[40..48].copy_from_slice(&end.to_le_bytes());
         for (j, unit) in name.encode_utf16().take(36).enumerate() {
             entry[56 + j * 2..58 + j * 2].copy_from_slice(&unit.to_le_bytes());
@@ -214,7 +222,7 @@ pub fn write(whole: &mut File, layout: &Layout, sectors: u64) -> io::Result<[u8;
 }
 
 /// A random GUID (version 4), as kept on disk.
-fn random_guid() -> io::Result<[u8; 16]> {
+pub fn random_guid() -> io::Result<[u8; 16]> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     // The version in the third part (kept byte-swapped), the variant in
@@ -250,7 +258,7 @@ mod tests {
     #[test]
     fn the_layout_ends_before_the_copy_of_the_table() {
         let layout = layout(EMMC).unwrap();
-        let end = u64::from(layout.efi.start) + u64::from(layout.efi.sectors);
+        let end = layout.efi.start + layout.efi.sectors;
         assert!(end <= EMMC - 33);
         assert_eq!(layout.efi.start % 2048, 0);
     }

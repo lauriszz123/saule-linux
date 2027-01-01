@@ -6,38 +6,37 @@ from uikit import *
 from model import Disk
 from theme import Look
 from DiskGlyph import DiskGlyph
+from PickRow import Chosen
 
 export class DiskRow extends View
   disk: Disk
   chosen: boolean
   onChosen: Action
+  enabled: boolean
 
-  fn init(disk: Disk, chosen: boolean, onChosen: Action, key: string? = nil)
-    self.super(key)
+  fn init(disk: Disk, chosen: boolean, onChosen: Action, enabled: boolean = true, key: string? = nil)
+    self.super(key ?? disk.name)
     self.disk = disk
     self.chosen = chosen
     self.onChosen = onChosen
+    self.enabled = enabled
   end
 
   fn body(context: BuildContext) -> View
-    local fill = Look.row
-    if self.chosen then
-      fill = Look.rowChosen
+    local ink = Look.text
+    if not self.enabled then
+      ink = Look.dimText
     end
-
-    local name = Text(self.disk.title()).font(Look.bodySize + 1.0).foregroundStyle(Look.text)
+    local name = Text(self.disk.title()).font(Look.bodySize + 1.0).foregroundStyle(ink)
     local detail = Text(self.disk.detail()).font(Look.smallSize)
     local words = VStack(alignment: StackAlignment.Leading, spacing: 3.0) do
-      show(name.lineLimit(1))
-      show(detail.foregroundStyle(Look.dimText).lineLimit(1))
+      show(name.lineLimit(3))
+      show(detail.foregroundStyle(Look.dimText).lineLimit(2))
     end
-
     local row = HStack(alignment: StackAlignment.Center, spacing: 12.0) do
       DiskGlyph(self.disk.usb).frame(width: 36.0, height: 36.0)
       words.expanded()
     end
-    local inset = EdgeInsets.symmetric(horizontal: 14.0, vertical: Look.rowPadding + 3.0)
-    local shown = row.padding(insets: inset).background(fill, Look.rowRadius)
-    return GestureArea(child: shown, onTap: self.onChosen)
+    return Chosen(row, self.chosen, self.onChosen, self.enabled)
   end
 end

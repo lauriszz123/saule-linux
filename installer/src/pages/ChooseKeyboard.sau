@@ -1,15 +1,15 @@
--- The keyboard's layout: what is printed on its keys. Asked first, since
--- the next page has a password typed on it, and a password typed on the
--- wrong layout is one nobody can type again.
+-- The keyboard's layout: what is printed on its keys, the region's own
+-- chosen. Asked before a password is typed on it: one typed on the wrong
+-- layout is one nobody can type again.
 --
 -- A search narrows the list, which has the layout chosen at its top.
 -- Choosing one types with it at once, and the field under the list is
 -- for trying it: what the keys type shows there.
 
 from uikit import *
-from model import Installation, Page
+from model import Installation
 from theme import Look
-from views import Choice, Entry, PickRow, Step
+from views import Choice, Entry, PickList, Step
 
 export class ChooseKeyboard extends View
   installation: Installation
@@ -25,83 +25,73 @@ export class ChooseKeyboard extends View
     local installation = self.installation
     local refresh = self.refresh
     local query = context.state("query", "")
-
-    local back = fn()
-      installation.page = Page.Welcome
-      refresh()
-    end
-    local onward = fn()
-      installation.page = Page.Account
-      refresh()
-    end
-
     local tried = context.state("tried", "")
 
     -- The one chosen first, so it is seen without scrolling; then the
-    -- rest by name, or those the search finds.
+    -- rest by name, or those the search finds. (`pinned` is the one that
+    -- was chosen as the page came: choosing moves no rows.)
+    local pinned = context.state("pinned", installation.layout).text("us")
     local wanted = String.lower(String.trim(query.text("")))
-    local listed: table<table<string>> = {}
-    for layout in installation.layouts do
-      if layout[1] == installation.layout and wanted == "" then
-        Table.insert(listed, layout)
+    local codes: table<string> = {}
+    local names: table<string> = {}
+    for turn = 1, 2 do
+      for layout in installation.layouts do
+        local first = layout[1] == pinned and wanted == ""
+        local named = String.contains(String.lower(layout[2]), wanted) or layout[1] == wanted
+        if first == (turn == 1) and (wanted == "" or named) then
+          Table.insert(codes, layout[1])
+          Table.insert(names, layout[2])
+        end
       end
     end
-    for layout in installation.layouts do
-      local named = String.contains(String.lower(layout[2]), wanted)
-      local first = layout[1] == installation.layout and wanted == ""
-      if not first and (wanted == "" or named or layout[1] == wanted) then
-        Table.insert(listed, layout)
+    local at = 0
+    for i = 1, #codes do
+      if codes[i] == installation.layout then
+        at = i
       end
     end
 
-    local rows: table<View> = {}
-    for layout in listed do
-      local code = layout[1]
-      local choose = fn()
-        installation.useLayout(code)
-        refresh()
-      end
-      Table.insert(
-        rows,
-        PickRow(layout[2], code == installation.layout, choose, key: code)
-      )
-    end
-    if #rows == 0 then
-      local none = Text("No matching layout.").font(Look.bodySize)
-      Table.insert(rows, none.foregroundStyle(Look.dimText).centered())
-    end
-    local fill = StackAlignment.Fill
-    local list = VStack(alignment: fill, spacing: 4.0, children: rows)
-
-    local searched = fn(text: string)
-      query.set(text)
+    local onward = fn()
+      installation.onward()
+      refresh()
     end
     local entered = fn(text: string)
       onward()
     end
-    local search = Entry(
-      query.text(""),
-      "Search for a layout",
-      searched,
-      entered,
-      first: true
-    )
-    local typed = fn(text: string)
-      tried.set(text)
+    local choose = fn(i: integer)
+      installation.layoutChosen = true
+      installation.useLayout(codes[i])
+      refresh()
     end
-    local trial = Entry(tried.text(""), "Type here to test the layout", typed, entered)
-    local content = VStack(alignment: fill, spacing: 8.0) do
+    local search = Entry(query.text(""), "Search", fn(text: string)
+      query.set(text)
+    end, entered, key: "search")
+    local trial = Entry(tried.text(""), "Type here to test the layout", fn(text: string)
+      tried.set(text)
+    end, entered, key: "trial")
+    local content = VStack(alignment: StackAlignment.Fill, spacing: 8.0) do
       show(search)
-      ScrollView(child: list).frame(height: Look.listHeight(104.0))
+      PickList(names, at, choose, "No matching layout.").expanded()
       show(trial)
     end
 
     return Step(
       title: "Select Your Keyboard Layout",
       said: "Choose the layout that matches this keyboard. Current layout: " .. installation.layoutName() .. ".",
-      content: content.frame(width: Look.width(400.0)),
-      aside: {Choice.quiet("Back", back)},
-      forward: {Choice.main("Continue", onward)}
+      content: Focus(
+        child: content,
+        tabStop: false,
+        global: true,
+        onKeyDown: fn(event: KeyEvent) -> boolean
+          return PickList.arrows(event, #codes, at, choose)
+        end
+      ).frame(width: Look.width(400.0)),
+      aside: {Choice.quiet("Back", fn()
+        installation.back()
+        refresh()
+      end)},
+      forward: {Choice.main("Continue", onward)},
+      fills: true
     )
   end
 end

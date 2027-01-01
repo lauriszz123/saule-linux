@@ -1,0 +1,38 @@
+from model import Person
+
+describe "Who the computer is for" do
+  test "a short name is made of the full one, whatever its alphabet" do
+    expect(Person.shortFrom("Ada Lovelace")).toBe("adalovelace")
+    expect(Person.shortFrom("Žydrūnas Šulcas 3")).toBe("zydrunassulcas3")
+    expect(Person.shortFrom("Юлія Щербак")).toBe("yuliyashcherbak")
+  end
+
+  test "a name in letters it doesn't know still gives an account" do
+    local person = Person()
+    person.named("田中")
+    expect(person.account).toBe("user")
+    expect(person.problem()).toBe("")
+  end
+
+  test "one typed is kept, and may be emptied" do
+    local person = Person()
+    person.named("Ada")
+    person.accountNamed("Countess")
+    person.named("Ada Lovelace")
+    expect(person.account).toBe("countess")
+    person.accountNamed("")
+    expect(person.problem()).toBe("Enter an account name.")
+    person.accountNamed("root")
+    expect(person.problem() != "").toBe(true)
+  end
+
+  test "the answers have only what was given" do
+    local person = Person()
+    expect(#person.answers()).toBe(0)
+    person.named("Ada")
+    person.password = "two words"
+    expect(person.problem()).toBe("The passwords do not match.")
+    person.verify = "two words"
+    expect(String.join("|", person.answers())).toBe("person Ada|account ada|password two words")
+  end
+end

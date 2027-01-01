@@ -2,8 +2,8 @@
 -- it; trying again starts from the list of disks, looked at afresh.
 
 from uikit import *
-from model import Installation, Page
-from views import Choice, Step
+from model import Installation, Work
+from views import Choice, StartCover, Step
 
 export class Failed extends View
   installation: Installation
@@ -21,16 +21,22 @@ export class Failed extends View
 
     local shutDown = fn()
       installation.exitCode = Installation.powerOff
-      App.quit()
+      StartCover.leave()
     end
     local again = fn()
-      installation.findDisks()
-      installation.page = Page.Disks
+      installation.again()
       refresh()
     end
 
+    local title = "Installation Failed"
+    match installation.work
+      case Work.Install then nil
+      case Work.Repair then title = "Repair Failed"
+      case Work.Password then title = "Password Not Reset"
+      case Work.Remove then title = "Saule Linux Was Not Removed"
+    end
     return Step(
-      title: "Installation Failed",
+      title: title,
       said: installation.failure,
       aside: {Choice.quiet("Shut Down", shutDown)},
       forward: {Choice.main("Try Again", again)},

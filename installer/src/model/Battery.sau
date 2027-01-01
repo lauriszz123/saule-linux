@@ -1,0 +1,65 @@
+-- The battery, as the kernel has it: an installation cut off halfway by an
+-- empty one leaves a computer that doesn't start.
+
+from Numbers import Numbers
+
+export class Battery
+  static folder: string = "/sys/class/power_supply"
+
+  -- Below this, and on no charger, nothing is begun; below `low` it is
+  -- said.
+  static least: integer = 10
+  static low: integer = 25
+
+  -- Its charge in percent, or 100 where there is none; and whether a
+  -- charger is on.
+  static charge: integer = 100
+  static charging: boolean = false
+
+  static fn check() -> nil
+    Battery.charge = 100
+    Battery.charging = false
+    if not Os.exists(Battery.folder) then
+      return
+    end
+    local found = false
+    for name in Os.list(Battery.folder) do
+      local kind = Battery.read(name, "type")
+      if kind == "Battery" and Battery.read(name, "scope") != "Device" then
+        local charge = Numbers.whole(Battery.read(name, "capacity"))
+        if charge != nil and (not found or charge! > Battery.charge) then
+          Battery.charge = charge!
+          found = true
+        end
+        local status = Battery.read(name, "status")
+        if status == "Charging" or status == "Full" or status == "Not charging" then
+          Battery.charging = true
+        end
+      elseif kind != "Battery" and Battery.read(name, "online") == "1" then
+        Battery.charging = true
+      end
+    end
+  end
+
+  static fn empty() -> boolean
+    return not Battery.charging and Battery.charge < Battery.least
+  end
+
+  -- What there is to say of it, or "".
+  static fn note() -> string
+    if Battery.charging or Battery.charge >= Battery.low then
+      return ""
+    end
+    return "The battery is at " .. tostring(Battery.charge) .. "%. Connect the power adapter."
+  end
+
+  static local fn read(name: string, what: string) -> string
+    local file = Io.open(Battery.folder .. "/" .. name .. "/" .. what, IoMode.Read)
+    if file == nil then
+      return ""
+    end
+    local line = file!.read("l") ?? ""
+    file!.close()
+    return String.trim(line)
+  end
+end

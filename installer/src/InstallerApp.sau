@@ -12,10 +12,9 @@ export class InstallerApp extends App
   fn init()
     self.super()
     self.installation = Installation()
-    -- Laid out for a tablet from the first page, where it is one.
+    self.installation.findDisks()
     Form.check(0.0)
     Look.useFonts()
-    Look.setTablet(Form.tablet)
   end
 
   fn body() -> Scene

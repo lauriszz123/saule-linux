@@ -1,0 +1,90 @@
+-- The pages, the kinds of work there are, and how the work is asked of the
+-- tool that does it (`saule-install`) and said to a person.
+
+export enum Page
+  Welcome,
+  Region,
+  Zone,
+  Keyboard,
+  Wifi,
+  Account,
+  Disks,
+  -- What becomes of another system on the disk, and how much it keeps.
+  Share,
+  Size,
+  Confirm,
+  -- What to do with a Saule Linux that is there, and a new password.
+  Repair,
+  Password,
+  Installing,
+  Done,
+  Failed
+end
+
+-- What becomes of what is on the disk.
+export enum Way
+  Erase,
+  Keep,
+  Beside
+end
+
+-- What the tool is run for, once it writes.
+export enum Work
+  Install,
+  Repair,
+  Password,
+  Remove
+end
+
+export class Steps
+  -- The questions, in order.
+  static order: table<Page> = {
+    Page.Region,
+    Page.Zone,
+    Page.Keyboard,
+    Page.Wifi,
+    Page.Account,
+    Page.Disks,
+    Page.Share,
+    Page.Size,
+    Page.Confirm,
+  }
+
+  -- What `saule-install` is run with for `work` on `disk`: installing in
+  -- `way`, with `bytes` for Saule Linux beside another system.
+  static fn asked(work: Work, disk: string, way: Way = Way.Erase, bytes: integer = 0) -> table<string>
+    if work == Work.Repair then
+      return {"repair", disk}
+    elseif work == Work.Remove then
+      return {"remove", disk}
+    elseif work == Work.Password then
+      return {"password", disk}
+    elseif way == Way.Keep then
+      return {"install", disk, "--keep-data"}
+    elseif way == Way.Beside then
+      return {"install", disk, "--beside", tostring(bytes)}
+    end
+    return {"install", disk}
+  end
+
+  -- The tool's `step` line in words.
+  static fn said(work: Work, step: string) -> string
+    if work == Work.Password then
+      return "Resetting the password…"
+    elseif work == Work.Remove then
+      return "Removing Saule Linux…"
+    elseif work == Work.Repair and step == "system" then
+      return "Checking the system files…"
+    end
+    return match step
+      case "check" then "Checking the disk for errors…"
+      case "room" then "Making room for Saule Linux…"
+      case "system" then "Copying Saule Linux…"
+      case "data" then "Preparing storage…"
+      case "software" then "Copying command-line tools…"
+      case "boot" then "Configuring startup…"
+      case "newest" then "Downloading the latest version…"
+      case _ then "Preparing the disk…"
+    end
+  end
+end

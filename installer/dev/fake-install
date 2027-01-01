@@ -4,38 +4,87 @@
 #
 #   SAULE_INSTALL=dev/fake-install saule run .
 #
-# FAKE_FAIL=1 makes the installation stop halfway.
+# FAKE_DISKS says which computer it is: `one` (an empty disk), `windows`,
+# `beside` (Saule Linux and Windows), `saule`, `none`, `small`, or by
+# default several disks. FAKE_REFUSE=1 finds no room beside Windows,
+# FAKE_FAIL=1 makes the installation stop halfway, FAKE_FAST=1 waits for
+# nothing.
+wait_for() { [ -n "$FAKE_FAST" ] || sleep "$1"; }
+windows='sda\t250059350016\tinternal\twindows\tHitachi HTS545025B9A300\tWindows\t\n'
 case $1 in
 disks)
-    printf 'sda\t250059350016\tinternal\twindows\tHitachi HTS545025B9A300\n'
-    printf 'sdb\t120034123776\tinternal\tsaule\tSamsung SSD 840\n'
-    printf 'sdc\t15931539456\tusb\tblank\tSanDisk Cruzer Blade\n'
-    printf 'sdd\t4004511744\tusb\tmedium\tGeneric Flash Disk\n'
+    case $FAKE_DISKS in
+    none) ;;
+    small) printf 'sda\t2004511744\tinternal\tblank\tSSD 2GB\t\tsmall\n' ;;
+    one) printf 'sda\t250059350016\tinternal\tblank\tHitachi HTS545025B9A300\t\t\n' ;;
+    windows) printf "$windows" ;;
+    beside) printf 'sda\t250059350016\tinternal\tsaule\tHitachi HTS545025B9A300\tWindows; Ubuntu 24.04.2 LTS\t\n' ;;
+    saule) printf 'sda\t120034123776\tinternal\tsaule\tSamsung SSD 840\t\t\n' ;;
+    *)
+        printf "$windows"
+        printf 'sdb\t120034123776\tinternal\tsaule\tSamsung SSD 840 EVO 120GB mSATA Series X\t\t\n'
+        printf 'sdc\t15931539456\tusb\tblank\tSanDisk Cruzer Blade\t\t\n'
+        printf 'sde\t2004511744\tusb\tother\tOld Stick\t\tsmall\n'
+        ;;
+    esac
+    printf 'sdd\t4004511744\tusb\tmedium\tGeneric Flash Disk\t\t\n'
+    ;;
+room)
+    wait_for 2
+    if [ -n "$FAKE_REFUSE" ]; then
+        echo "Windows is not fully shut down. Start Windows, hold Shift while choosing Shut Down, then start from the stick again." >&2
+        exit 1
+    fi
+    printf 'room\t8000000000\t180000000000\t110000000000\t245000000000\n'
+    ;;
+about)
+    printf 'version 2026.12.31.1653\nperson Ada Lovelace\npassword yes\nkeyboard lt\n'
+    ;;
+repair)
+    echo "plan prepare check system boot"
+    for step in prepare check system boot; do echo "step $step"; wait_for 1; done
+    echo "repaired 2026.12.31.1653 back"
+    echo "done"
+    ;;
+password | remove)
+    [ "$1" = password ] && rm -f "$4"
+    wait_for 1
+    echo "done"
     ;;
 install)
     # The answers' file is removed as it is read, as the real one does.
     shift
+    steps="prepare system data boot"
     while [ $# -gt 0 ]; do
-        if [ "$1" = --answers ] && [ -n "${2:-}" ]; then
+        case $1 in
+        --answers)
             echo "fake-install: answers were:" >&2
             sed 's/^password .*/password (given)/' "$2" >&2
             rm -f "$2"
-        fi
+            ;;
+        --beside) steps="prepare room system data boot" ;;
+        --newest) steps="$steps newest" ;;
+        esac
         shift
     done
-    echo "step prepare"; sleep 1
-    echo "driver gen3"
-    echo "step system"
-    for percent in 10 25 40 55 70 85 100; do
-        sleep 0.4
-        echo "copied $percent"
-        if [ -n "$FAKE_FAIL" ] && [ "$percent" = 55 ]; then
-            echo "the disk stopped answering" >&2
-            exit 1
-        fi
+    echo "plan $steps"
+    for step in $steps; do
+        echo "step $step"
+        case $step in
+        room) word=moved ;;
+        system | newest) word=copied ;;
+        *) wait_for 1; continue ;;
+        esac
+        for percent in 10 25 40 55 70 85 100; do
+            wait_for 0.4
+            echo "$word $percent"
+            if [ -n "$FAKE_FAIL" ] && [ "$percent" = 55 ]; then
+                echo "The USB drive was removed. Connect it again, then choose Try Again." >&2
+                exit 1
+            fi
+        done
     done
-    echo "step data"; sleep 1
-    echo "step boot"; sleep 0.6
+    echo "version 2026.12.31.1653"
     echo "done"
     ;;
 *)

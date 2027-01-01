@@ -1,0 +1,105 @@
+-- A long list to choose one thing from (every country, every keyboard):
+-- only the rows in view are built. It is one stop for the Tab key; Up and
+-- Down go through it, from the search over it as well (`arrows`).
+
+from uikit import *
+from theme import Look
+
+export class PickList extends View
+  names: table<string>
+  -- The place in `names` of the one chosen; 0 for none.
+  chosen: integer
+  onChosen: ValueChanged<integer>
+  -- What is said where there is nothing in it.
+  empty: string
+
+  fn init(
+    names: table<string>,
+    chosen: integer,
+    onChosen: ValueChanged<integer>,
+    empty: string = "",
+    key: string? = nil
+  )
+    self.super(key)
+    self.names = names
+    self.chosen = chosen
+    self.onChosen = onChosen
+    self.empty = empty
+  end
+
+  -- What a key does over a list of `count` with `chosen` lit: true when it
+  -- was one of the list's.
+  static fn arrows(
+    event: KeyEvent,
+    count: integer,
+    chosen: integer,
+    choose: ValueChanged<integer>
+  ) -> boolean
+    local next = match event.key
+      case "down" then chosen + 1
+      case "up" then chosen - 1
+      case "pagedown" then chosen + 5
+      case "pageup" then chosen - 5
+      case _ then 0
+    end
+    if next == 0 and event.key != "up" and event.key != "pageup" then
+      return false
+    end
+    if count > 0 then
+      choose(Math.clamp(next, 1, count))
+    end
+    return true
+  end
+
+  fn body(context: BuildContext) -> View
+    if #self.names == 0 then
+      local none = Text(self.empty).font(Look.bodySize).foregroundStyle(Look.dimText)
+      return none.multilineTextAlignment(TextAlign.Center).centered()
+    end
+    local names = self.names
+    local chosen = self.chosen
+    local choose = self.onChosen
+    local data = context.data()
+    local onIt = data.focused == true and KeyboardMode.on
+
+    local list = LazyList(
+      count: #names,
+      extent: Look.listRow,
+      builder: fn(i: integer) -> View
+        local fill = Look.row
+        local edge: Color? = nil
+        if i == chosen then
+          fill = Look.rowChosen
+          if onIt then
+            edge = Look.accent
+          end
+        end
+        local name = Text(names[i]).font(Look.bodySize).foregroundStyle(Look.text).lineLimit(1)
+        local row = HStack(alignment: StackAlignment.Center) do
+          name.expanded()
+        end
+        local inset = EdgeInsets.symmetric(horizontal: 12.0, vertical: 0.0)
+        local filled = row.padding(insets: inset).background(fill, radius: 8.0, border: edge, borderWidth: 2.0)
+        return Pressable.row(filled, onTap: fn()
+          choose(i)
+        end, radius: 8.0, key: names[i])
+      end,
+      stamp: fn(i: integer) -> string
+        return names[i] .. tostring(i == chosen) .. tostring(onIt)
+      end,
+      reveal: chosen,
+      spacing: 4.0
+    )
+    return Focus(
+      child: list,
+      node: nodeFor(data),
+      onKeyDown: fn(event: KeyEvent) -> boolean
+        return PickList.arrows(event, #names, chosen, choose)
+      end,
+      onFocusChange: fn(gained: boolean)
+        data.focused = gained
+        context.markNeedsBuild()
+      end
+    )
+  end
+end

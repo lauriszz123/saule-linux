@@ -1,0 +1,107 @@
+-- A Wi-Fi network, only where there is no cable and the computer has
+-- Wi-Fi: with one, the latest version is installed instead of the USB
+-- drive's, and the installed system joins it by itself. Without one,
+-- installing goes on just the same.
+
+from uikit import *
+from model import Air, Installation, Network
+from theme import Look
+from views import Choice, Entry, Labelled, PickList, Step
+
+export class ChooseWifi extends View
+  installation: Installation
+  refresh: Action
+
+  fn init(installation: Installation, refresh: Action, key: string? = nil)
+    self.super(key)
+    self.installation = installation
+    self.refresh = refresh
+  end
+
+  fn body(context: BuildContext) -> View
+    local installation = self.installation
+    local refresh = self.refresh
+    -- The network lit, and the password typed for it.
+    local lit = context.state("lit", Network.name)
+    local typed = context.state("typed", "")
+
+    local names: table<string> = {}
+    local at = 0
+    local picked: Air? = nil
+    for i = 1, #Network.seen do
+      local air = Network.seen[i]
+      Table.insert(names, air.name)
+      if air.name == lit.text("") then
+        at = i
+        picked = air
+      end
+    end
+    local on = Network.state == "joined"
+    local here = on and Network.name == lit.text("")
+    local asks = picked != nil and picked!.secured and not picked!.known and not here
+    local joining = Network.state == "joining"
+
+    local choose = fn(i: integer)
+      lit.set(names[i])
+      typed.set("")
+    end
+    -- Eight characters are the shortest a Wi-Fi password can be.
+    local ready = picked != nil and not joining and (not asks or String.len(typed.text("")) >= 8)
+    local join = fn()
+      if ready then
+        Network.join(picked!.name, typed.text(""))
+        refresh()
+      end
+    end
+
+    local note = ""
+    local ink = Look.dimText
+    if joining then
+      note = "Joining “" .. Network.name .. "”…"
+    elseif on then
+      note = "Connected to “" .. Network.name .. "”. The latest version will be downloaded."
+    elseif Network.state == "failed" then
+      note = "Unable to join “" .. Network.name .. "”. Check the password."
+      ink = Look.warning
+    end
+
+    local content = VStack(alignment: StackAlignment.Fill, spacing: 8.0) do
+      PickList(names, at, choose, "Looking for networks…").expanded()
+      if asks then
+        Labelled("Password", Entry(typed.text(""), "", fn(text: string)
+          typed.set(text)
+        end, fn(text: string)
+          join()
+        end, hidden: true, first: true, key: "wifi-" .. picked!.name))
+      end
+      if note != "" then
+        show(Text(note).font(Look.smallSize).foregroundStyle(ink).multilineTextAlignment(TextAlign.Center).centered())
+      end
+    end
+
+    local onward = fn()
+      installation.onward()
+      refresh()
+    end
+    local aside: table<View> = {Choice.quiet("Back", fn()
+      installation.back()
+      refresh()
+    end)}
+    local forward: table<View> = {}
+    if here or (on and picked == nil) then
+      Table.insert(forward, Choice.main("Continue", onward))
+    else
+      Table.insert(forward, Choice.quiet("Not Now", onward))
+      Table.insert(forward, Choice.main("Join", join, ready))
+    end
+
+    return Step(
+      title: "Select a Wi-Fi Network",
+      said: "With a network, the latest version of Saule Linux is installed.",
+      content: content.frame(width: Look.width(400.0)),
+      aside: aside,
+      forward: forward,
+      fills: true
+    )
+  end
+end

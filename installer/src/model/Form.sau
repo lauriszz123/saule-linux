@@ -6,7 +6,10 @@
 -- and taking it out a tablet, so the file is read every few seconds.
 
 export class Form
+  -- A tablet or a phone.
   static tablet: boolean = false
+  -- Whether a keyboard with letters is plugged in or built in.
+  static keyboard: boolean = true
 
   -- How often the file is read, in seconds.
   static every: float = 3.0
@@ -22,14 +25,18 @@ export class Form
     Form.read = true
     Form.waited = 0.0
     local was = Form.tablet
-    Form.tablet = Form.said() == "tablet"
-    return Form.tablet != was
+    local had = Form.keyboard
+    local form = Form.said("form")
+    Form.tablet = form == "tablet" or form == "phone"
+    Form.keyboard = not Form.tablet or Form.said("keyboard") == "yes"
+    return Form.tablet != was or Form.keyboard != had
   end
 
-  -- "tablet" or "laptop" (or "" when nothing says).
-  static local fn said() -> string
+  -- What the file says of `what`: "tablet", "phone" or "laptop" for
+  -- "form", "yes" or "no" for "keyboard" ("" when nothing says).
+  static local fn said(what: string) -> string
     local asked = Os.getenv("SAULE_FORM")
-    if asked != nil then
+    if asked != nil and what == "form" then
       return asked!
     end
     local folder = Os.getenv("SAULE_SYSTEM") ?? "/run/saule/system"
@@ -40,8 +47,8 @@ export class Form
     local text = file!.read("a") ?? ""
     file!.close()
     for line in String.split(text, "\n") do
-      if String.starts(line, "form ") then
-        return String.trim(String.sub(line, 6))
+      if String.starts(line, what .. " ") then
+        return String.trim(String.sub(line, String.len(what) + 2))
       end
     end
     return ""

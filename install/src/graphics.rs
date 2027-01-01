@@ -56,6 +56,8 @@ const MOUNTED: &str = "/run/saule/disk";
 /// Where graphics files are unpacked, a folder a version. Init reads the
 /// same path (`../init/src/graphics/mod.rs`).
 pub const STORE: &str = "/data/system/var/lib/graphics";
+/// The same, under `/data/system`.
+pub const KEPT: &str = "var/lib/graphics";
 /// The most a graphics file unpacks to: far more than any is.
 const LARGEST: u64 = 4 << 30;
 
@@ -132,6 +134,24 @@ pub fn bundle(
 /// Apply the graphics file in `path` to this machine: unpacked to the
 /// data disk, for a version on its system partition.
 pub fn apply(path: &Path) -> io::Result<()> {
+    // Only for a system installed on this machine's disk.
+    if update::system_device().is_none() {
+        return Err(io::Error::other(
+            "This computer has no installed Saule Linux.",
+        ));
+    }
+    let partition = Path::new(MOUNTED);
+    let store = Path::new(STORE);
+    let next = fs::read_to_string(partition.join("version")).unwrap_or_default();
+    tidy(store, &[&update::running_version(), next.trim()]);
+    let name = apply_to(path, partition, store)?;
+    println!("done {name}");
+    Ok(())
+}
+
+/// The graphics file in `path`, checked and unpacked into `store`, for a
+/// version on the system partition mounted at `partition`. Its name.
+pub fn apply_to(path: &Path, partition: &Path, store: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let header = update::check(&mut file, PUBLIC)?;
     let [(file_name, length)] = header.files.as_slice() else {
@@ -144,18 +164,8 @@ pub fn apply(path: &Path) -> io::Result<()> {
             "This is not a graphics file for Saule Linux.",
         ));
     };
-    // Only for a system installed on this machine's disk.
-    if update::system_device().is_none() {
-        return Err(io::Error::other(
-            "This computer has no installed Saule Linux.",
-        ));
-    }
-    let partition = Path::new(MOUNTED);
-    let store = Path::new(STORE);
-    let next = fs::read_to_string(partition.join("version")).unwrap_or_default();
-    tidy(store, &[&update::running_version(), next.trim()]);
     let written = unpack_into(
-        &mut file,
+        &mut header.sums.over(&mut file),
         header.body_at,
         *length,
         &header.version,
@@ -175,15 +185,14 @@ pub fn apply(path: &Path) -> io::Result<()> {
             error
         }
     })?;
-    println!("done {name}");
-    Ok(())
+    Ok(name.to_string())
 }
 
 /// The archive at `at`, `length` long, into `store` as `<version>/<name>`,
 /// for the version whose apps are in `partition`: whole beside the old,
 /// then in its place.
 fn unpack_into(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     at: u64,
     length: u64,
     version: &str,
@@ -308,6 +317,13 @@ pub fn wanted(version: &str) -> Vec<String> {
         Path::new(STORE),
         version,
     )
+}
+
+/// The same for a system being installed: its partition mounted at
+/// `partition`, and its data's `system` folder.
+pub fn wanted_on(partition: &Path, system: &Path, version: &str) -> Vec<String> {
+    let state = fs::read_to_string(STATE).unwrap_or_default();
+    wanted_in(&state, false, partition, &system.join(KEPT), version)
 }
 
 /// The graphics files this machine's chips use, by name (a stick has

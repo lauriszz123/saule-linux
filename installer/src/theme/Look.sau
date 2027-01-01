@@ -3,7 +3,7 @@
 -- installs will look.
 
 import shine
-from uikit import Color, EdgeInsets, TextStyle, ThemeData
+from uikit import Color, EdgeInsets, Size, TextStyle, ThemeData, Touch
 
 export class Look
   -- The sky behind the card, from its top left to its bottom right.
@@ -50,6 +50,11 @@ export class Look
   -- at the top of a page.
   static rowPadding: float = 7.0
   static markSize: float = 56.0
+  -- How tall a row in a long list is: a finger's 44 points at least on a
+  -- touched screen.
+  static listRow: float = 32.0
+  -- How wide a page's fields and lists are at most on a touched screen.
+  static widest: float = 560.0
 
   -- Laid out for a tablet (`setTablet`): the page fills the screen,
   -- upright, everything larger to be touched, the buttons one above
@@ -99,6 +104,13 @@ export class Look
       Look.buttonRadius = 12.0
       Look.rowPadding = 13.0
       Look.markSize = 72.0
+      Look.listRow = 48.0
+      if Look.narrow() then
+        -- A phone.
+        Look.titleSize = 26.0
+        Look.cardPadding = 16.0
+        Look.markSize = 56.0
+      end
     else
       Look.titleSize = 22.0
       Look.bodySize = 13.0
@@ -110,26 +122,35 @@ export class Look
       Look.buttonRadius = 8.0
       Look.rowPadding = 7.0
       Look.markSize = 56.0
+      Look.listRow = 32.0
     end
+    Touch.setOn(tablet)
+  end
+
+  -- The screen, in points.
+  static fn screen() -> Size
+    local w, h = Window.getSize()
+    local scale = Window.getScale()
+    return Size((w as float) / scale, (h as float) / scale)
+  end
+
+  -- Whether it is as narrow as a phone held upright.
+  static fn narrow() -> boolean
+    return Look.screen().width < 500.0
+  end
+
+  -- Whether keys on the screen leave a page little height: a phone's.
+  static fn short() -> boolean
+    return Look.typing and Look.screen().height < 900.0
   end
 
   -- How wide something a page shows is: `width` on a computer's card, as
-  -- wide as the page is on a tablet's screen.
+  -- wide as the page is on a touched screen, up to `widest`.
   static fn width(width: float) -> float
     if not Look.tablet then
       return width
     end
-    local w, _h = Window.getSize()
-    return (w as float) / Window.getScale() - 2.0 * Look.cardPadding
-  end
-
-  -- How tall a list is: `height` on a computer, taller on a tablet's
-  -- upright screen.
-  static fn listHeight(height: float) -> float
-    if Look.tablet then
-      return height * 1.6
-    end
-    return height
+    return Math.min(Look.screen().width - 2.0 * Look.cardPadding, Look.widest)
   end
 
   -- uikit's own controls (the progress bar) in these colours.

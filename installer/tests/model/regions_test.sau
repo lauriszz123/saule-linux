@@ -1,0 +1,41 @@
+from model import Region, Regions
+
+describe "Countries and regions" do
+  test "are listed by name, and found by a few letters of it" do
+    expect(#Regions.all() > 200).toBe(true)
+    expect(Regions.matching("lit")[1].code).toBe("LT")
+    expect(Regions.matching("united k")[1].code).toBe("GB")
+    expect(#Regions.matching("xyzzy")).toBe(0)
+  end
+
+  test "a country with one time zone has it, and one that shares another's that" do
+    local zones = Regions.zones("LT")
+    expect(#zones).toBe(1)
+    expect(zones[1].id).toBe("Europe/Vilnius")
+    expect(Regions.zones("DK")[1].id).toBe("Europe/Berlin")
+    expect(#Regions.zones("DE")).toBe(1)
+  end
+
+  test "one with several begins with where most live" do
+    expect(Regions.zones("US")[1].id).toBe("America/New_York")
+    expect(Regions.zones("RU")[1].id).toBe("Europe/Moscow")
+    expect(Regions.zones("AU")[1].city).toBe("Sydney")
+    expect(#Regions.zones("US") > 10).toBe(true)
+    expect(#Regions.zones("CN")).toBe(1)
+  end
+
+  test "every one has a time zone and a keyboard there is" do
+    local layouts: table<table<string>> = {{"us", "English (US)"}, {"lt", "Lithuanian"}, {"latam", "Latin American"}}
+    local without: table<string> = {}
+    for region in Regions.all() do
+      if #Regions.zones(region.code) == 0 then
+        Table.insert(without, region.code)
+      end
+    end
+    -- Two islands nobody lives on.
+    expect(String.join(" ", without)).toBe("BV HM")
+    expect(Regions.keyboard("LT", layouts)).toBe("lt")
+    expect(Regions.keyboard("MX", layouts)).toBe("latam")
+    expect(Regions.keyboard("FR", layouts)).toBe("us")
+  end
+end

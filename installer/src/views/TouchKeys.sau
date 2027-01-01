@@ -2,7 +2,9 @@
 -- page that asks for typing, they type into its field with the focus
 -- (`Keyboard.typeText`, as keys on a keyboard would). Laid out as the
 -- system's own on-screen keyboard is: letters with shift, and numbers
--- and symbols on two more pages.
+-- and symbols on two more pages. A letter held has its marked ones in
+-- place of the top row ("e": é ė ę …), for a name to be typed as it is
+-- written.
 
 import shine
 from uikit import *
@@ -14,6 +16,24 @@ export class TouchKeys extends View
   static local page: string = "letters"
   static local shift: boolean = false
   static local caps: boolean = false
+  -- The marked letters shown, of the one held; "" for none.
+  static local offered: string = ""
+
+  static local accents: table<string> = {
+    "aąàáâãäåāă", "cčćç", "dďđð", "eęėèéêëē", "gģğ", "iįìíîï", "kķ", "lļł",
+    "nñńňņ", "oòóôõöøőō", "rřŕ", "sšśşß", "tťţ", "uųūùúûüůű", "yýÿ", "zžźż",
+  }
+
+  -- The letters `letter` is offered as when it is held: at most ten, "" for
+  -- one that has none.
+  static fn marked(letter: string) -> string
+    for each in TouchKeys.accents do
+      if String.sub(each, 1, 1) == letter then
+        return String.sub(each, 2)
+      end
+    end
+    return ""
+  end
 
   static rowHeight: float = 46.0
   static gap: float = 6.0
@@ -60,6 +80,13 @@ export class TouchKeys extends View
       rows = TouchKeys.symbols
     end
     local upper = TouchKeys.shift or TouchKeys.caps
+    if TouchKeys.offered != "" then
+      local top: table<string> = {}
+      for i = 1, String.len(TouchKeys.offered) do
+        Table.insert(top, String.sub(TouchKeys.offered, i, i))
+      end
+      rows = {top, rows[2], rows[3]}
+    end
 
     local lines: table<View> = {}
     for i = 1, #rows do
@@ -102,13 +129,22 @@ export class TouchKeys extends View
         if upper then
           shown = String.upper(character)
         end
-        Table.insert(keys, TouchKeys.button(shown, 10, false, fn()
-          Keyboard.typeText(shown)
-          if TouchKeys.shift then
-            TouchKeys.shift = false
+        local held: Action? = nil
+        local marked = TouchKeys.marked(character)
+        if TouchKeys.offered == "" and marked != "" then
+          held = fn()
+            TouchKeys.offered = marked
             again()
           end
-        end))
+        end
+        Table.insert(keys, TouchKeys.button(shown, 10, TouchKeys.offered != "" and i == 1, fn()
+          Keyboard.typeText(shown)
+          if TouchKeys.shift or TouchKeys.offered != "" then
+            TouchKeys.shift = false
+            TouchKeys.offered = ""
+            again()
+          end
+        end, held))
       end
       if i == 3 then
         Table.insert(keys, TouchKeys.button("⌫", 14, false, fn()
@@ -151,7 +187,7 @@ export class TouchKeys extends View
 
   -- A key `weight` tenths as wide as a letter's, `lit` while it holds
   -- (shift).
-  static fn button(label: string, weight: integer, lit: boolean, tapped: Action) -> View
+  static fn button(label: string, weight: integer, lit: boolean, tapped: Action, held: Action? = nil) -> View
     local face = TouchKeys.key
     if weight != 10 then
       face = TouchKeys.other
@@ -159,7 +195,12 @@ export class TouchKeys extends View
     if lit then
       face = Look.accent
     end
-    local text = Text(label).font(18.0).foregroundStyle(Look.text).centered()
-    return GestureArea(child: text.background(face, 6.0), onTap: tapped).expanded(weight: weight)
+    -- A word in a key of a narrow phone.
+    local size = 18.0
+    if String.len(label) > 3 and Look.narrow() then
+      size = 14.0
+    end
+    local text = Text(label).font(size).foregroundStyle(Look.text).centered()
+    return Pressable(text.background(face, 6.0), onTap: tapped, onHold: held, radius: 6.0).expanded(weight: weight)
   end
 end
