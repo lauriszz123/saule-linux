@@ -19,6 +19,8 @@ pub struct Account {
     pub gid: libc::gid_t,
     /// Supplementary groups: every group in `/etc/group` that lists the account.
     pub groups: Vec<libc::gid_t>,
+    /// Its home in memory. (`/etc/passwd` names the one on the data disk,
+    /// once that is there: `person::live_on_disk`.)
     pub home: PathBuf,
 }
 
@@ -40,7 +42,7 @@ impl Account {
             uid: line[2].parse().ok()?,
             gid: line[3].parse().ok()?,
             groups: Vec::new(),
-            home: PathBuf::from(line[5]),
+            home: in_memory(line[5]),
         };
 
         let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
@@ -77,6 +79,15 @@ impl Account {
     }
 }
 
+/// The home in memory of who has the home `named`: itself, or for one on
+/// the data disk the one by its name in `/home`.
+fn in_memory(named: &str) -> PathBuf {
+    match Path::new(named).strip_prefix(Path::new(crate::storage::MOUNT).join("home")) {
+        Ok(name) => Path::new("/home").join(name),
+        Err(_) => PathBuf::from(named),
+    }
+}
+
 /// The gid of group `name`, from `/etc/group`.
 pub fn group_id(name: &str) -> Option<libc::gid_t> {
     let group = std::fs::read_to_string("/etc/group").ok()?;
@@ -96,6 +107,56 @@ pub fn chown(path: &Path, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result
 pub fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// This thread's reach in the file system, made an account's own until this
+/// is dropped: root's work in a folder somebody else can write in. A link
+/// put there leads no further than the account itself could go, and what
+/// is made is the account's from the start.
+///
+/// Without it an app could put a link where a folder of its home was
+/// (`Pictures`, `.cache`) and have root hand it whatever the link names.
+/// The kernel keeps this per thread, and takes root's rights over files
+/// away with it.
+pub struct Reach(());
+
+impl Reach {
+    pub fn of(uid: libc::uid_t, gid: libc::gid_t) -> Reach {
+        // SAFETY: plain system calls. The group first, while root still.
+        unsafe {
+            libc::setfsgid(gid);
+            libc::setfsuid(uid);
+        }
+        Reach(())
+    }
+}
+
+impl Drop for Reach {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls.
+        unsafe {
+            libc::setfsuid(libc::geteuid());
+            libc::setfsgid(libc::getegid());
+        }
+    }
+}
+
+/// The text of the small file at `path`, which somebody else may have put
+/// there: a plain file of at most `most` bytes, not a link, and nothing
+/// that would keep the reader waiting (a pipe) or never end (a device).
+pub fn read_small(path: &Path, most: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    let mut text = String::new();
+    file.take(most).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Everything the child needs to become `account`, prepared before `fork`:
@@ -158,6 +219,61 @@ impl Switch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_on_the_disk_has_one_in_memory() {
+        assert_eq!(in_memory("/data/home/ada"), Path::new("/home/ada"));
+        assert_eq!(in_memory("/home/display"), Path::new("/home/display"));
+        assert_eq!(in_memory("/root"), Path::new("/root"));
+    }
+
+
+    #[test]
+    fn a_small_file_is_read_and_nothing_else_is_waited_for() {
+        let folder = std::env::temp_dir().join(format!("saule-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = |name: &str| folder.join(name);
+        std::fs::write(at("said"), "GSK_RENDERER=gl\n").unwrap();
+        assert_eq!(read_small(&at("said"), 4096).unwrap(), "GSK_RENDERER=gl\n");
+        assert_eq!(read_small(&at("said"), 3).unwrap(), "GSK");
+        // A pipe nobody writes to, a file with no end, and a link.
+        let pipe = std::ffi::CString::new(at("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(read_small(&at("pipe"), 4096).is_err());
+        assert!(read_small(Path::new("/dev/zero"), 4096).is_err());
+        std::os::unix::fs::symlink(at("said"), at("link")).unwrap();
+        assert!(read_small(&at("link"), 4096).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Only root can take another's reach: run as root, or not at all.
+    #[test]
+    fn with_an_account_s_reach_root_does_what_the_account_could() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: a plain system call.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("saule-reach-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("root")).unwrap();
+        chmod(&folder.join("root"), 0o700).unwrap();
+        std::fs::create_dir_all(folder.join("home")).unwrap();
+        chown(&folder.join("home"), 1000, 1000).unwrap();
+        std::os::unix::fs::symlink(folder.join("root"), folder.join("home/Pictures")).unwrap();
+        {
+            let _reach = Reach::of(1000, 1000);
+            assert!(std::fs::write(folder.join("home/Pictures/x"), "x").is_err());
+            assert!(chmod(&folder.join("home/Pictures"), 0o777).is_err());
+            std::fs::create_dir(folder.join("home/.cache")).unwrap();
+        }
+        let made = std::fs::metadata(folder.join("home/.cache")).unwrap();
+        assert_eq!((made.uid(), made.gid()), (1000, 1000));
+        // And root is itself again.
+        std::fs::write(folder.join("root/x"), "x").unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn runtime_dir_is_per_uid() {

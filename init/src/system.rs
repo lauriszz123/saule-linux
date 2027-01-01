@@ -1,9 +1,9 @@
 //! What the person chose for the machine: its name and its time zone.
 //!
-//! They are kept on the data disk, in `/data/system`, one small file each,
-//! written by the session (the window manager's first-start setup) and
-//! acted on here, since naming the machine and setting its clock take
-//! root:
+//! They are kept on the data disk, in `/data/system/session`, one small
+//! file each, written by the session (the window manager's first-start
+//! setup) and acted on here, since naming the machine and setting its
+//! clock take root:
 //!
 //!   hostname   the machine's name
 //!   timezone   the zone it is in: `Europe/Vilnius`
@@ -11,8 +11,14 @@
 //!              Windows sets it; the installer writes this when it erased
 //!              a Windows. Anything else, or no file: UTC.
 //!
-//! The folder is watched, so a choice takes effect as it is made, without
-//! a restart.
+//! What the installer or an earlier system left of them is in
+//! `/data/system` itself and counts where the session has said nothing
+//! since. That folder is root's, and was once the session's to write in:
+//! with it went what root starts from (the installed programs, the Wi-Fi
+//! passwords, the swap), so the session has one of its own (`own_folder`).
+//!
+//! Both are watched, so a choice takes effect as it is made, without a
+//! restart.
 //!
 //! What a zone means right now is written to `/run/saule/time` for the
 //! session to read, one line: the zone, how many seconds ahead of UTC it
@@ -35,6 +41,12 @@ use crate::zone::{self, Offset};
 use crate::{log, storage};
 
 const FOLDER: &str = "/data/system";
+/// The part of it the session writes in.
+const SESSIONS: &str = "session";
+/// What everybody may read of the files in `FOLDER`: what the installer,
+/// or a session of an earlier system, wrote for the session. The rest are
+/// passwords, keys and memory (`wifi.conf`, `report.key`, `swapfile`).
+const READABLE: &[&str] = &["hostname", "timezone", "keyboard", "setup", "clock", "saule-power.log"];
 const TIME: &str = "/run/saule/time";
 
 /// What was last put into effect, so that a change of zone can undo the
@@ -69,21 +81,51 @@ pub fn start() {
     std::thread::spawn(watch);
 }
 
-/// The folder is the session's to write in: the one person of the machine
-/// names it and says where it is.
-pub fn lend_to(account: &Account) {
-    let folder = Path::new(FOLDER);
-    if storage::mounted() && folder.is_dir() && !account.is_root() {
-        let _ = account::chown(folder, account.uid, account.gid);
-        let _ = account::chmod(folder, 0o755);
-        // And what the installer left in it (the keyboard's layout), which
-        // is root's as the installer wrote it.
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                let _ = account::chown(&entry.path(), account.uid, account.gid);
-            }
+/// `/data/system` made root's, with the files that are straight in it: a
+/// system from before the session had a folder of its own lent it all of
+/// them. Done before anything there is used.
+pub fn own_folder() {
+    if storage::mounted() {
+        own_in(Path::new(FOLDER), 0, 0);
+    }
+}
+
+fn own_in(folder: &Path, uid: u32, gid: u32) {
+    if !folder.is_dir() {
+        return;
+    }
+    let _ = account::chown(folder, uid, gid);
+    let _ = account::chmod(folder, 0o755);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if entry.file_name() == SESSIONS {
+            continue;
+        }
+        let _ = std::os::unix::fs::lchown(entry.path(), Some(uid), Some(gid));
+        if kind.is_file() {
+            let open = READABLE.iter().any(|name| entry.file_name() == *name);
+            let _ = account::chmod(&entry.path(), if open { 0o644 } else { 0o600 });
         }
     }
+}
+
+/// The session's part of the folder is its own to write in: the one person
+/// of the machine names it and says where it is.
+pub fn lend_to(account: &Account) {
+    if storage::mounted() && Path::new(FOLDER).is_dir() && !account.is_root() {
+        let own = Path::new(FOLDER).join(SESSIONS);
+        let _ = fs::create_dir(&own);
+        let _ = std::os::unix::fs::lchown(&own, Some(account.uid), Some(account.gid));
+    }
+}
+
+/// Whether the clock has been set from a time server since the start, as
+/// saule-system says.
+fn synced() -> bool {
+    fs::read_to_string("/run/saule/system/clock")
+        .is_ok_and(|said| said.lines().any(|line| line.starts_with("synced ") && line != "synced never"))
 }
 
 /// The zone the session should start in (its `TZ`), if one was chosen.
@@ -93,9 +135,16 @@ pub fn zone() -> Option<String> {
 }
 
 fn read(name: &str) -> Option<String> {
-    let text = fs::read_to_string(Path::new(FOLDER).join(name)).ok()?;
-    let line = text.lines().next()?.trim();
-    (!line.is_empty()).then(|| line.to_string())
+    read_in(Path::new(FOLDER), name)
+}
+
+/// What the session said last, or what was there before it could.
+fn read_in(folder: &Path, name: &str) -> Option<String> {
+    [folder.join(SESSIONS).join(name), folder.join(name)].iter().find_map(|path| {
+        let text = account::read_small(path, 4096).ok()?;
+        let line = text.lines().next()?.trim();
+        (!line.is_empty()).then(|| line.to_string())
+    })
 }
 
 fn apply() {
@@ -106,13 +155,16 @@ fn apply() {
     if let Some(name) = read("hostname").and_then(|name| host_name(&name)) {
         if name != applied.hostname && set_hostname(&name) {
             log::info(&format!("this machine is called {name}"));
+            crate::hosts::write(&name);
             applied.hostname = name;
         }
     }
 
     let zone = zone().unwrap_or_else(|| "UTC".to_string());
     let note = read("clock");
-    let local = note.as_deref() == Some("local");
+    // `shared`: the same for good, as Windows is on this computer too.
+    let shared = note.as_deref() == Some("shared");
+    let local = shared || note.as_deref() == Some("local");
     // `synced`: the clock was set from a time server, and the PC's own
     // clock with it, in UTC (saule-system's `clock.rs`). It is right as
     // it stands: whatever was added for a clock kept in local time is no
@@ -147,6 +199,11 @@ fn apply() {
     } else {
         0
     };
+    if shared && synced() {
+        // The system's clock was set from a time server since: right as it
+        // is, and only what the PC's is ahead by has changed.
+        applied.correction = correction;
+    }
     if correction != applied.correction && set_clock(read_as_utc - correction) {
         applied.correction = correction;
     }
@@ -208,6 +265,11 @@ fn model_from(product: &str) -> Option<String> {
     host_name(product)
 }
 
+/// What the machine is called now.
+pub fn host() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
+}
+
 fn set_hostname(name: &str) -> bool {
     // SAFETY: the pointer and length describe `name`, which outlives the call.
     unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) == 0 }
@@ -250,16 +312,23 @@ fn watch() {
     const EVENTS: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE;
     const DAY_MS: libc::c_int = 86_400_000;
 
-    let Ok(folder) = CString::new(FOLDER) else {
+    // Made here where no session has run yet: only a folder that is there
+    // can be watched.
+    let sessions = Path::new(FOLDER).join(SESSIONS);
+    let _ = fs::create_dir(&sessions);
+    let (Ok(folder), Ok(sessions)) =
+        (CString::new(FOLDER), CString::new(sessions.as_os_str().as_encoded_bytes()))
+    else {
         return;
     };
-    // SAFETY: plain system calls; the path is NUL-terminated.
+    // SAFETY: plain system calls; the paths are NUL-terminated.
     let fd = unsafe {
         let fd = libc::inotify_init1(libc::IN_CLOEXEC);
         if fd < 0 || libc::inotify_add_watch(fd, folder.as_ptr(), EVENTS) < 0 {
             log::warn("could not watch the machine's settings: they apply at the next start");
             return;
         }
+        libc::inotify_add_watch(fd, sessions.as_ptr(), EVENTS);
         fd
     };
     // Owned, so that it is closed if this ever returns.
@@ -309,6 +378,39 @@ mod tests {
         assert_eq!(model_from("System Product Name"), None);
         assert_eq!(model_from("Default string"), None);
         assert_eq!(model_from("  "), None);
+    }
+
+    #[test]
+    fn the_system_s_folder_is_root_s_and_the_session_s_words_count_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("saule-system-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("usr")).unwrap();
+        for name in ["hostname", "timezone", "wifi.conf", "swapfile"] {
+            fs::write(folder.join(name), "before\n").unwrap();
+            fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        // A link is not followed to what it names.
+        let outside = folder.join("usr/outside");
+        fs::write(&outside, "x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("sound")).unwrap();
+        // SAFETY: plain system calls.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        own_in(&folder, uid, gid);
+        let mode = |name: &str| fs::metadata(folder.join(name)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("wifi.conf"), 0o600);
+        assert_eq!(mode("swapfile"), 0o600);
+        assert_eq!(mode("hostname"), 0o644);
+        assert_eq!(mode("usr/outside"), 0o640);
+
+        assert_eq!(read_in(&folder, "hostname").as_deref(), Some("before"));
+        fs::create_dir(folder.join(SESSIONS)).unwrap();
+        fs::write(folder.join(SESSIONS).join("hostname"), "after\n").unwrap();
+        assert_eq!(read_in(&folder, "hostname").as_deref(), Some("after"));
+        assert_eq!(read_in(&folder, "timezone").as_deref(), Some("before"));
+        assert_eq!(read_in(&folder, "clock"), None);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

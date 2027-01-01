@@ -20,18 +20,41 @@ const WHERE: &str = "/run/saule/efi";
 const NAME: &str = "saule-failure.txt";
 
 /// Write what went wrong to the first `SAULE-EFI` partition. Says on the
-/// console where it went, or that it could not be written.
-pub fn keep() {
+/// console where it went, or that it could not be written, and returns
+/// whether it was.
+pub fn keep() -> bool {
     let Some(device) = partition() else {
         log::warn("no SAULE-EFI partition to write what went wrong to");
-        return;
+        return false;
     };
     match write_to(&device) {
-        Ok(()) => log::warn(&format!(
-            "what went wrong is on the USB drive, in {NAME} (read it on another computer)"
-        )),
-        Err(error) => log::warn(&format!("could not write {NAME} to {}: {error}", device.display())),
+        Ok(()) => {
+            log::warn(&format!(
+                "what went wrong is on the USB drive, in {NAME} (read it on another computer)"
+            ));
+            true
+        }
+        Err(error) => {
+            log::warn(&format!("could not write {NAME} to {}: {error}", device.display()));
+            false
+        }
     }
+}
+
+/// The end of what the session, init and the kernel said: a screenful, to
+/// be read where it happened.
+pub fn details() -> String {
+    let mut text = String::new();
+    for (title, body, lines) in [
+        ("The kernel", kernel_log(), 12),
+        ("The system", read(log::KEPT), 14),
+        ("The session", read(output::KEPT), 18),
+    ] {
+        let all: Vec<&str> = body.trim_end().lines().collect();
+        let last = &all[all.len().saturating_sub(lines)..];
+        text.push_str(&format!("==== {title}\n{}\n", last.join("\n")));
+    }
+    text
 }
 
 /// From now on, a panic in any of init's threads is said in the kernel's
@@ -143,7 +166,7 @@ fn listing(folder: &str) -> String {
 }
 
 /// Everything in the kernel's log buffer, without its colour codes.
-fn kernel_log() -> String {
+pub fn kernel_log() -> String {
     // SAFETY: SYSLOG_ACTION_SIZE_BUFFER (10) only returns a size.
     let size = unsafe { libc::klogctl(10, std::ptr::null_mut(), 0) };
     if size <= 0 {

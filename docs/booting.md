@@ -20,7 +20,7 @@ $ make APP=session run
 In QEMU with KVM the kernel hands over to init in under a second. The
 session then starts at once when there is a [data disk](storage.md), and
 after init has waited a second and a half for one when there isn't. The
-kernel is 11 MB; the initramfs, with the window manager, the wallpapers and
+kernel is 12 MB; the initramfs, with the window manager, the wallpapers and
 a graphics driver pack, is 40 MB. The apps stay on the disk until opened.
 
 1. **The kernel** (`config/kernel.config` on top of `allnoconfig`) unpacks the
@@ -79,6 +79,53 @@ a graphics driver pack, is 40 MB. The apps stay on the disk until opened.
    apps built with it. An initramfs started with nothing under it (`make run`,
    `run-netbook`) carries its apps itself, as it did.
 
+## The start screen
+
+From the first framebuffer until the session draws, the screen shows the
+sun in white on black with a thin bar under it, as a Mac's. Nobody sees one
+program take the screen over from another:
+
+1. **The kernel** draws it (`scripts/patches/linux-*-start-screen.patch`,
+   `fb_start_screen.c`), in place of the text console, on whatever
+   framebuffer there is: the firmware's at first, then the chip's own
+   driver's, in the same place. It fades in from black, the sun first and the
+   bar close behind, beside the rest of the start, which never waits for it.
+   Only on a quiet start (`quiet`), which every stick and installed system
+   is.
+2. **Init** says how far the start has come (`init/src/start_screen.rs`,
+   through `/sys/module/fb/parameters/start_screen`): init itself, the data
+   disk, the apps' disk, the graphics drivers, the session. Each step has a
+   stretch of the bar, which goes on slowly while the step's work is done,
+   and never back.
+3. **The session's** first frame is the same picture, the bar as far as it
+   was and, should the session be that quick, faded in as far (`saule-wm/src/ui/StartScreen.sau`, the installer's `StartCover`).
+   It says that it draws by making the file `SAULE_STARTED` names. The bar
+   fills, and the picture fades away over the login screen, or the desktop
+   where there is no password.
+
+The sizes are worked out from the screen's pixels in all three, and have to
+stay the same in them: a change to one is a change to each.
+
+Restart, Shut Down and Log Out fade to black, and what is under a session
+that has ended is black, not text: the next session fades in out of it.
+
+What the kernel and init print goes to the terminal as ever, unseen.
+**Escape** or **V** while the start screen is there shows it, and the start
+goes on in text. A debug image's shell is on that terminal.
+
+A session that cannot be started (five quick crashes in a row) is said in
+words under a circle with a line across it (`init/src/failure_page.rs`),
+which fade in, and out again: Return or the power button restarts the
+computer, Escape shows the last lines of the kernel, init and the session,
+and after a minute without either it is turned off. Without a keyboard the
+page names the power button alone. The whole of it is in
+`saule-failure.txt` on the partition SAULE-EFI, readable on any computer.
+
+A kernel that gives up (a panic) starts the computer anew after ten
+seconds (`CONFIG_PANIC_TIMEOUT`). Seen at a start: GRUB missed a read of
+the stick, which takes one slow moment of it, and started the kernel
+without its initramfs; the sun stood there for ever, over the message.
+
 Kernel command line options read by init:
 
 | Option | Default | |
@@ -87,6 +134,11 @@ Kernel command line options read by init:
 | `saule.user=NAME` | `display` | the account it runs as; `root` only when asked for |
 | `saule.on_exit=…` | `shell` on a debug image (`make DEBUG=1`), else `poweroff` | `poweroff`, `reboot`, `restart` or `shell` |
 | `saule.env.NAME=value` | | adds `NAME=value` to the session's otherwise clean environment, e.g. `saule.env.SHINE_TRACE_FRAMES=1` for its frame times on the console |
+
+And one of the kernel's own: `mitigations=off` turns off the protections
+against the faults of processors (Spectre, Meltdown and those found since),
+which cost a weak one the most. `/sys/devices/system/cpu/vulnerabilities`
+says what is on.
 
 How the session ends is a request init acts on, since the session runs as
 `display` and may not power the machine off itself (the window manager's

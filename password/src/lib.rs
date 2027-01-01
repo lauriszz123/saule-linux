@@ -13,8 +13,15 @@
 //!
 //! The rounds are in the line so they can be raised for new passwords
 //! without old ones ceasing to be right.
+//!
+//! **The start menu's.** GRUB asks for the password too, before the menu's
+//! entries can be changed, and knows PBKDF2 with SHA-512 alone. It can only
+//! be worked out while the password is known: as it is set, or typed right.
+//! [`for_menu`] makes it, a line that also names the line above it goes
+//! with (by its salt), so that one left from another password is told
+//! ([`menus`]).
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 /// How many times the hash is turned for a new password: about a tenth of
 /// a second on a laptop, and a second on a netbook's Atom.
@@ -68,6 +75,98 @@ pub fn is(kept: &str, password: &str) -> bool {
         .zip(&number)
         .fold(0u8, |differing, (a, b)| differing | (a ^ b))
         == 0
+}
+
+/// What GRUB calls such a number in its configuration.
+const GRUB_NAME: &str = "grub.pbkdf2.sha512";
+const GRUB_OUT: usize = 64;
+
+/// The line to keep for the start menu, for `password`, of which `kept` is
+/// the line [`keep`] made.
+pub fn for_menu(kept: &str, password: &str) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut salt = [0u8; SALT];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    Ok(for_menu_with(kept, password, &salt, ROUNDS))
+}
+
+fn for_menu_with(kept: &str, password: &str, salt: &[u8], rounds: u32) -> String {
+    let number = derive_512(password.as_bytes(), salt, rounds);
+    let capitals = |bytes: &[u8]| hex(bytes).to_uppercase();
+    format!("{} {GRUB_NAME}.{rounds}.{}.{}", salt_of(kept), capitals(salt), capitals(&number))
+}
+
+/// The hash for GRUB out of `line`, if it is one that [`for_menu`] made for
+/// `kept` and is whole.
+pub fn menus<'a>(kept: &str, line: &'a str) -> Option<&'a str> {
+    let (whose, hash) = line.trim().split_once(' ')?;
+    if whose.is_empty() || whose != salt_of(kept) {
+        return None;
+    }
+    let mut fields = hash.strip_prefix(GRUB_NAME)?.strip_prefix('.')?.split('.');
+    let rounds: u32 = fields.next()?.parse().ok()?;
+    let (salt, number) = (unhex(fields.next()?)?, unhex(fields.next()?)?);
+    let whole = rounds > 0 && salt.len() == SALT && number.len() == GRUB_OUT && fields.next().is_none();
+    whole.then_some(hash)
+}
+
+/// The longest code of digits that is said to be one.
+const LONGEST_CODE: usize = 16;
+
+/// The line to keep beside `kept` of how many digits `password` has, where
+/// it has nothing but digits: a tablet's lock screen shows that many, and
+/// tries the code with the last one. Never the digits themselves.
+pub fn for_code(kept: &str, password: &str) -> Option<String> {
+    let digits = password.chars().all(|c| c.is_ascii_digit());
+    let fits = (1..=LONGEST_CODE).contains(&password.len());
+    (digits && fits).then(|| format!("{} {}", salt_of(kept), password.len()))
+}
+
+/// How many digits the password has of which `kept` is the line, out of a
+/// `line` that [`for_code`] made for that very one.
+pub fn code(kept: &str, line: &str) -> Option<usize> {
+    let (whose, length) = line.trim().split_once(' ')?;
+    let length = length.parse().ok().filter(|n| (1..=LONGEST_CODE).contains(n))?;
+    (!whose.is_empty() && whose == salt_of(kept)).then_some(length)
+}
+
+/// The salt in a line of [`keep`]'s: no two have the same.
+fn salt_of(kept: &str) -> &str {
+    kept.trim().split(':').nth(2).unwrap_or("")
+}
+
+/// PBKDF2 with HMAC-SHA-512, its first block.
+fn derive_512(password: &[u8], salt: &[u8], rounds: u32) -> [u8; GRUB_OUT] {
+    const BLOCK: usize = 128;
+    let mut block = [0u8; BLOCK];
+    if password.len() > BLOCK {
+        block[..GRUB_OUT].copy_from_slice(&Sha512::digest(password));
+    } else {
+        block[..password.len()].copy_from_slice(password);
+    }
+    let mut inner = Sha512::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    let mut outer = Sha512::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    let hmac = |message: &[u8]| -> [u8; GRUB_OUT] {
+        let mut hash = inner.clone();
+        hash.update(message);
+        let within = hash.finalize();
+        let mut hash = outer.clone();
+        hash.update(within);
+        hash.finalize().into()
+    };
+    let mut first = salt.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut turn = hmac(&first);
+    let mut out = turn;
+    for _ in 1..rounds {
+        turn = hmac(&turn);
+        for (o, t) in out.iter_mut().zip(&turn) {
+            *o ^= t;
+        }
+    }
+    out
 }
 
 /// PBKDF2's first block: all this needs, a hash's length being the length
@@ -130,6 +229,22 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_code_s_length_goes_with_its_password_alone() {
+        let kept = keep_with("204618", b"0123456789abcdef", 10);
+        let line = for_code(&kept, "204618").unwrap();
+        assert!(!line.contains("204618"));
+        assert_eq!(code(&kept, &line), Some(6));
+        let other = keep_with("204619", b"fedcba9876543210", 10);
+        assert_eq!(code(&other, &line), None);
+        for line in ["", "6", " 6", "x 6"] {
+            assert_eq!(code(&kept, line), None);
+        }
+        for password in ["", "20a6", "20 6", "٣٤", "12345678901234567"] {
+            assert_eq!(for_code(&kept, password), None, "{password}");
+        }
+    }
+
     /// RFC 7914 §11's test vectors for PBKDF2-HMAC-SHA-256, their first
     /// 32 bytes.
     #[test]
@@ -159,6 +274,28 @@ mod tests {
         );
         let long = "x".repeat(100);
         assert!(is(&keep_with(&long, b"0123456789abcdef", 10), &long));
+    }
+
+    /// Against another program's: Python's hashlib.pbkdf2_hmac("sha512").
+    #[test]
+    fn the_start_menu_s_is_the_pbkdf2_with_sha_512() {
+        assert_eq!(hex(&derive_512(b"passwd", b"salt", 1))[..32], *"c74319d99499fc3e9013acff597c23c5");
+        assert_eq!(hex(&derive_512(&[b'x'; 200], b"saltsaltsaltsalt", 1000))[..32], *"3a9eb0868a6f453cc060cae2b49853ce");
+    }
+
+    #[test]
+    fn the_start_menu_s_line_goes_with_one_password_s() {
+        let kept = keep_with("first", b"0123456789abcdef", 10);
+        let line = for_menu_with(&kept, "first", b"fedcba9876543210", 10);
+        let hash = menus(&kept, &line).unwrap();
+        assert!(hash.starts_with("grub.pbkdf2.sha512.10.66656463"));
+        assert_eq!(hash.len(), "grub.pbkdf2.sha512.10.".len() + 32 + 1 + 128);
+        // Another password since, or a line cut short or added to.
+        assert_eq!(menus(&keep_with("next", b"another salt 16b", 10), &line), None);
+        assert_eq!(menus(&kept, &line[..line.len() - 1]), None);
+        assert_eq!(menus(&kept, &format!("{line}.00")), None);
+        assert_eq!(menus(&kept, ""), None);
+        assert_eq!(menus("", " grub"), None);
     }
 
     #[test]

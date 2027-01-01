@@ -10,7 +10,9 @@
 //!
 //! Only the person's account may (uid 1000, init's `person.rs`). Once the
 //! password has been given in a terminal, it is not asked there again for
-//! five minutes, as on a Mac.
+//! five minutes, as on a Mac. A wrong one is waited after, longer each
+//! time in a row and one at a time whoever asks, as on the lock screen:
+//! a program trying many would else have every core at it.
 //!
 //! It runs setuid root from the system's own image (the disks are mounted
 //! without setuid): the command gets a clean environment, with what it
@@ -18,9 +20,9 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, Read, Seek, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::process::exit;
 use std::time::{Duration, SystemTime};
 
@@ -30,6 +32,9 @@ const PASSWORD: &str = "/data/account/password";
 const STAMPS: &str = "/run/sudo";
 const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 const TRIES: u32 = 3;
+/// How many wrong passwords there were in a row, in `STAMPS`.
+const WRONG: &str = "wrong";
+const LONGEST_WAIT: Duration = Duration::from_secs(8);
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin";
 
 fn main() {
@@ -113,29 +118,77 @@ fn allowed(asker: libc::uid_t) {
     if asker == 0 {
         return;
     }
-    let kept = fs::read_to_string(PASSWORD).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    let Some(kept) = kept else {
-        return;
+    let kept = match kept(Path::new(PASSWORD)) {
+        Ok(Some(kept)) => kept,
+        Ok(None) => return,
+        // Not to be read is not the same as not there.
+        Err(error) => fail(&format!("the password can't be checked: {error}")),
     };
-    let stamp = stamp_file(asker);
-    if fresh(&stamp) {
-        remember(&stamp);
+    let stamp = terminal().map(|terminal| Path::new(STAMPS).join(format!("{asker}-{terminal}")));
+    if let Some(stamp) = stamp.as_deref().filter(|stamp| fresh(stamp)) {
+        remember(stamp);
         return;
     }
     for tried in 1..=TRIES {
         let Some(given) = ask_password("Password:") else {
             fail("a password is needed, and there is no terminal to ask it in.");
         };
-        if saule_password::is(&kept, &given) {
-            remember(&stamp);
+        if check(&kept, &given) {
+            if let Some(stamp) = stamp.as_deref() {
+                remember(stamp);
+            }
             return;
         }
-        std::thread::sleep(Duration::from_secs(1));
         if tried < TRIES {
             eprintln!("Sorry, try again.");
         }
     }
     fail("the password was wrong 3 times.");
+}
+
+/// What is kept of the password; `None` where there is none.
+fn kept(at: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(at) {
+        Ok(text) => Ok(Some(text.trim().to_string()).filter(|text| !text.is_empty())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `given` is the password, said after a wait where it is not.
+/// The one file is held meanwhile, so that however many are asking, one
+/// is tried at a time.
+fn check(kept: &str, given: &str) -> bool {
+    stamps_folder();
+    let Ok(mut count) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(Path::new(STAMPS).join(WRONG))
+    else {
+        fail("the password can't be checked: no memory to count in.");
+    };
+    if let Err(error) = count.lock() {
+        fail(&format!("the password can't be checked: {error}"));
+    }
+    if saule_password::is(kept, given) {
+        let _ = count.set_len(0);
+        return true;
+    }
+    let mut before = String::new();
+    let _ = count.read_to_string(&mut before);
+    let wrong = before.trim().parse::<u32>().unwrap_or(0).saturating_add(1);
+    let _ = count.rewind().and_then(|()| write!(count, "{wrong}"));
+    std::thread::sleep(wait_after(wrong));
+    false
+}
+
+/// One second, then twice as long each time, up to [`LONGEST_WAIT`]: as
+/// saule-system's `login.rs` does for the lock screen.
+fn wait_after(wrong: u32) -> Duration {
+    Duration::from_secs(1u64 << wrong.saturating_sub(1).min(8)).min(LONGEST_WAIT)
 }
 
 /// Read a line from the terminal without showing it.
@@ -167,18 +220,40 @@ fn ask_password(prompt: &str) -> Option<String> {
     Some(line.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// Where it is remembered that `asker` gave the password in this
-/// terminal: one file each, in memory.
-/// The terminal is the one the session is in (`/dev/tty`), by its device
-/// number: the same for `sudo tee` in a pipe as for `sudo true` before
-/// it, though the one's input is the pipe.
-fn stamp_file(asker: libc::uid_t) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
-    let tty = fs::File::open("/dev/tty")
-        .and_then(|file| file.metadata())
-        .map(|meta| format!("tty{}", meta.rdev()))
-        .unwrap_or_else(|_| String::from("none"));
-    Path::new(STAMPS).join(format!("{asker}-{tty}"))
+/// The terminal the password is remembered for: its device's number, and
+/// the shell's session in it, by its number and when it began. The same
+/// for `sudo tee` in a pipe as for `sudo true` before it, though the one's
+/// input is the pipe; another for every window and tab, and for a program
+/// that opened a terminal of its own. (`/dev/tty` itself has one number
+/// whichever terminal it stands for: a password given in one was once
+/// good for them all, and so for any app that made itself one.) `None`
+/// with no terminal, where nothing is remembered.
+fn terminal() -> Option<String> {
+    let own = fs::read_to_string("/proc/self/stat").ok()?;
+    let (session, tty) = session_of(&own)?;
+    let leader = fs::read_to_string(format!("/proc/{session}/stat")).ok()?;
+    Some(format!("{tty}-{session}-{}", began(&leader)?))
+}
+
+/// The session and the terminal in a line of `/proc/PID/stat`; `None`
+/// where it is in no terminal.
+fn session_of(stat: &str) -> Option<(u32, i32)> {
+    let session = field(stat, 6)?.parse().ok()?;
+    let tty: i32 = field(stat, 7)?.parse().ok()?;
+    (tty != 0).then_some((session, tty))
+}
+
+/// When a process began, in the kernel's ticks: its number may be given
+/// again, that and its beginning are not.
+fn began(stat: &str) -> Option<u64> {
+    field(stat, 22)?.parse().ok()
+}
+
+/// The field `number` of the line, as proc(5) counts them. The second is
+/// the program's name in brackets, with whatever it has in it.
+fn field(stat: &str, number: usize) -> Option<&str> {
+    let (_, after) = stat.rsplit_once(')')?;
+    after.split_whitespace().nth(number.checked_sub(3)?)
 }
 
 fn fresh(stamp: &Path) -> bool {
@@ -190,9 +265,13 @@ fn fresh(stamp: &Path) -> bool {
 }
 
 fn remember(stamp: &Path) {
+    stamps_folder();
+    let _ = fs::write(stamp, "");
+}
+
+fn stamps_folder() {
     let _ = fs::create_dir_all(STAMPS);
     let _ = fs::set_permissions(STAMPS, fs::Permissions::from_mode(0o700));
-    let _ = fs::write(stamp, "");
 }
 
 fn forget(asker: libc::uid_t) {
@@ -299,6 +378,42 @@ mod tests {
         assert_eq!(ada.home, "/data/home/ada");
         assert_eq!(ada.shell, "/bin/sh");
         assert!(parse_account(passwd, "bob").is_none());
+    }
+
+    #[test]
+    fn a_terminal_is_its_shell_s_session_and_not_every_terminal() {
+        let of = |pid: u32, session: u32, tty: i32, began: u64| {
+            format!("{pid} (a) b (c) S 1 {pid} {session} {tty} {pid} 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {began} 1 2")
+        };
+        let one = of(50, 40, 34816, 900);
+        assert_eq!(session_of(&one), Some((40, 34816)));
+        assert_eq!(began(&one), Some(900));
+        // Another tab, and a program with no terminal.
+        assert_ne!(session_of(&of(60, 60, 34817, 950)), session_of(&one));
+        assert_eq!(session_of(&of(70, 70, 0, 950)), None);
+        assert_eq!(session_of("nonsense"), None);
+    }
+
+    #[test]
+    fn a_password_that_can_t_be_read_is_not_no_password() {
+        let at = std::env::temp_dir().join(format!("saule-sudo-kept-{}", std::process::id()));
+        assert_eq!(kept(&at).unwrap(), None);
+        fs::write(&at, "pbkdf2-sha256:1:00:00\n").unwrap();
+        assert_eq!(kept(&at).unwrap().as_deref(), Some("pbkdf2-sha256:1:00:00"));
+        // Damaged: bytes that are no text; and a folder in its place.
+        fs::write(&at, [0xff, 0xfe]).unwrap();
+        assert!(kept(&at).is_err());
+        fs::remove_file(&at).unwrap();
+        fs::create_dir(&at).unwrap();
+        assert!(kept(&at).is_err());
+        fs::remove_dir(&at).unwrap();
+    }
+
+    #[test]
+    fn wrong_passwords_wait_longer_and_longer() {
+        assert_eq!(wait_after(1), Duration::from_secs(1));
+        assert_eq!(wait_after(3), Duration::from_secs(4));
+        assert_eq!(wait_after(40), LONGEST_WAIT);
     }
 
     #[test]

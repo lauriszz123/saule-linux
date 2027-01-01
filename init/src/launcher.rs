@@ -22,6 +22,7 @@
 //!   linux-app   ID  [LINK]      the Linux app whose desktop entry is
 //!                               ID opened, by the bridge (Spotlight),
 //!                               with a link of its own (claude://…)
+//!                               or the path of a file
 //!   linux-media BUS BUTTON      a Linux app's player (`org.mpris.…`)
 //!                               played, paused, skipped (Now Playing)
 //!   search                      the search agent ([`SEARCH`]) run, if it
@@ -68,6 +69,9 @@ pub const FOLDER: &str = "/run/saule/launcher";
 pub const SERVICES: &str = "/run/saule/services";
 /// The apps that are installed: the only programs started.
 const APPS: &str = "/bin/apps";
+/// The web browser, and where saule-system is told that it was opened.
+const WEB: &str = "/bin/apps/web";
+const ASK_ENGINE: &str = "/run/saule/system/requests/engine";
 /// The search agent (saule-linux's `agents/search`): what Spotlight finds
 /// among the person's files, which the window manager does not read. It
 /// runs as the person, as the apps do, and is one of them in the answer,
@@ -83,18 +87,35 @@ const SEARCH: &str = "/bin/saule-search";
 const BRIDGE: &str = "/bin/saule-wayland";
 
 /// What an app is told while the bridge runs.
-const BRIDGE_ENV: [(&str, &str); 9] = [
+const BRIDGE_ENV: [(&str, &str); 14] = [
+    // Flatpak's apps too, for "Open With" and its like.
+    ("XDG_DATA_DIRS", "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"),
+    ("XDG_CURRENT_DESKTOP", "Saule:Pantheon"),
     ("WAYLAND_DISPLAY", "wayland-0"),
+    // Where the bridge listens for X11 apps (`x11_server.rs`).
+    ("DISPLAY", ":0"),
     ("XDG_SESSION_TYPE", "wayland"),
-    ("GDK_BACKEND", "wayland"),
-    ("QT_QPA_PLATFORM", "wayland"),
+    // X11 second, for an app that carries its own GTK or Qt without
+    // Wayland: named Wayland alone, a Qt app like that ends at once.
+    ("GDK_BACKEND", "wayland,x11"),
+    ("QT_QPA_PLATFORM", "wayland;xcb"),
+    ("QT_QPA_PLATFORMTHEME", "kde"),
+    ("KDE_SESSION_VERSION", "6"),
     ("MOZ_ENABLE_WAYLAND", "1"),
-    ("SDL_VIDEODRIVER", "wayland"),
+    // SDL 3's variable. SDL 2's, SDL_VIDEODRIVER, is left alone: a game
+    // carries an SDL of its own, many without Wayland, and those before
+    // 2.0.22 take one name alone and end where they have no such driver.
+    // Left alone they draw for X11, as on any other desktop.
+    ("SDL_VIDEO_DRIVER", "wayland,x11"),
     // As the bridge tells the apps it starts (wayland/src/main.rs).
     ("SDL_JOYSTICK_DISABLE_UDEV", "1"),
     ("NO_AT_BRIDGE", "1"),
     ("GTK_A11Y", "none"),
 ];
+
+/// Where an app finds the programs it starts by name. Ubuntu puts games
+/// in a folder of their own (Steam, Lutris, the Dolphin emulator).
+const PATH: &str = "/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/games:/usr/games";
 
 /// Where the bridge says whether Linux apps draw on the graphics chip or
 /// the processor (`wayland/src/gpu.rs`), in the person's runtime folder:
@@ -393,19 +414,40 @@ fn open_services() {
     };
     for entry in fs::read_dir(SERVICES).into_iter().flatten().flatten() {
         let path = entry.path();
-        let Ok(now) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if now.file_type().is_symlink() || now.is_dir() {
-            continue;
-        }
-        if now.gid() != person.gid {
-            let _ = std::os::unix::fs::lchown(&path, None, Some(person.gid));
-        }
-        if now.mode() & 0o777 != 0o660 {
-            let _ = account::chmod(&path, 0o660);
-        }
+        let _ = open_to(&path, person.gid);
     }
+}
+
+/// Let `gid` connect to the socket at `path`. The folder is the session's,
+/// which could put a link in its place between a look and a change: both
+/// are made to the one file opened, which is a socket or left alone.
+fn open_to(path: &Path, gid: libc::gid_t) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // Not by `OpenOptions`, which takes O_PATH out: musl counts it among
+    // the ways to open a file.
+    // SAFETY: a NUL-terminated path that outlives the call.
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: just opened, and used nowhere else.
+    let socket = unsafe { fs::File::from_raw_fd(fd) };
+    let now = socket.metadata()?;
+    if !now.file_type().is_socket() {
+        return Ok(());
+    }
+    // A socket can't be opened to be changed: by its name in /proc, which
+    // is this very file whatever `path` has come to be.
+    let itself = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+    if now.gid() != gid {
+        std::os::unix::fs::chown(&itself, None, Some(gid))?;
+    }
+    if now.mode() & 0o777 != 0o660 {
+        account::chmod(&itself, 0o660)?;
+    }
+    Ok(())
 }
 
 /// Every request waiting in `folder`, oldest first, each removed as it is
@@ -477,6 +519,13 @@ fn is_link(text: &str) -> bool {
         && !text.contains(char::is_control)
 }
 
+/// Whether `text` is the whole path of a file, for an app that opens
+/// files: from its first `/`, so nothing an app could take for one of its
+/// options either.
+fn is_path(text: &str) -> bool {
+    text.starts_with('/') && text.len() <= 4096 && !text.contains(char::is_control)
+}
+
 /// A field as it is written in the answer: the other way.
 fn written(field: &str) -> String {
     field
@@ -494,6 +543,11 @@ fn act(request: &str) {
             let stands = match launch(&program, &fields[fields.len().min(3)..]) {
                 Ok(pid) => {
                     log::info(&format!("app {program} started as process {pid}"));
+                    if program == WEB && !crate::storage::mounted() {
+                        // Its engine is on the stick, to be installed
+                        // (saule-system's `engine.rs`).
+                        let _ = fs::write(ASK_ENGINE, "engine\n");
+                    }
                     (pid, Stands::Running)
                 }
                 Err(reason) => {
@@ -592,7 +646,7 @@ fn act(request: &str) {
             let mut rest = vec![String::from("a:--open"), format!("a:{id}")];
             // What the link holds may sign the person in: never logged.
             match fields.get(2) {
-                Some(link) if is_link(link) => rest.push(format!("a:{link}")),
+                Some(link) if is_link(link) || is_path(link) => rest.push(format!("a:{link}")),
                 Some(_) => {
                     log::warn(&format!("Linux apps: {id} not opened: what it is to open is no link"));
                     return;
@@ -762,7 +816,7 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
     command
         .current_dir(&home)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin")
+        .env("PATH", PATH)
         .env("HOME", &home)
         .env("USER", &person.name)
         .env("LOGNAME", &person.name)
@@ -798,9 +852,10 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
     if with(|state| state.bridge.pid.is_some()) == Some(true) {
         command.envs(BRIDGE_ENV);
         // On the chip or the processor, as the bridge decided for this
-        // computer.
-        let said =
-            fs::read_to_string(person.runtime_dir().join(BRIDGE_DRAWING)).unwrap_or_default();
+        // computer. The folder is the person's: any app could have put
+        // something else there.
+        let said = account::read_small(&person.runtime_dir().join(BRIDGE_DRAWING), 4096)
+            .unwrap_or_default();
         command.envs(drawing(&said));
         // And its session bus (`wayland/src/main.rs`).
         command.env(
@@ -884,6 +939,55 @@ fn say() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_service_is_opened_to_the_person_and_nothing_else_is_touched() {
+        let folder = std::env::temp_dir().join(format!("saule-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        // SAFETY: a plain system call.
+        let gid = unsafe { libc::getgid() };
+        let socket = folder.join("saule.wm");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        account::chmod(&socket, 0o600).unwrap();
+        let kept = folder.join("kept");
+        fs::write(&kept, "x").unwrap();
+        account::chmod(&kept, 0o600).unwrap();
+        std::os::unix::fs::symlink(&kept, folder.join("link")).unwrap();
+        for name in ["saule.wm", "kept", "link"] {
+            let _ = open_to(&folder.join(name), gid);
+        }
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&socket), 0o660);
+        assert_eq!(mode(&kept), 0o600);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_game_starts_by_its_name() {
+        assert!(PATH.split(':').any(|folder| folder == "/usr/games"));
+    }
+
+    /// An app opened from the Terminal is told what one opened from search is.
+    #[test]
+    fn the_bridge_tells_its_apps_the_same() {
+        let bridge = include_str!("../../wayland/src/main.rs");
+        for (name, value) in BRIDGE_ENV {
+            // Where the bridge itself is, which it learns as it starts.
+            let own = ["WAYLAND_DISPLAY", "DISPLAY"].contains(&name);
+            assert!(own || bridge.contains(&format!("(\"{name}\", \"{value}\"),")), "{name}={value}");
+        }
+    }
+
+    #[test]
+    fn an_app_with_a_toolkit_of_its_own_may_draw_for_x11() {
+        let told = |name: &str| BRIDGE_ENV.iter().find(|(n, _)| *n == name).map(|(_, value)| *value);
+        assert_eq!(told("DISPLAY"), Some(":0"));
+        assert_eq!(told("QT_QPA_PLATFORM"), Some("wayland;xcb"));
+        assert_eq!(told("GDK_BACKEND"), Some("wayland,x11"));
+        // SDL before 2.0.22 takes one name, and ends without that driver.
+        assert_eq!(told("SDL_VIDEODRIVER"), None);
+    }
+
+    #[test]
     fn how_a_process_ended_is_said_in_words() {
         assert_eq!(super::how_it_ended(0), "exit 0");
         assert_eq!(super::how_it_ended(101), "exit 101");
@@ -946,6 +1050,10 @@ mod tests {
     fn an_app_is_given_a_link_and_nothing_else_to_open() {
         assert!(super::is_link("claude://login/google-auth?code=a%20b&c=1"));
         assert!(super::is_link("mailto:ada@example.com"));
+        assert!(super::is_path("/data/home/ada/My film.mp4"));
+        for not in ["film.mp4", "--fullscreen", "", "/a\nb"] {
+            assert!(!super::is_path(not), "{not}");
+        }
         for not in ["", "--no-sandbox", "/etc/passwd", "claude:", ":x", "-a:b", "a b:c", "claude://a\nb"] {
             assert!(!super::is_link(not), "{not}");
         }

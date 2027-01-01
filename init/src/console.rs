@@ -115,16 +115,34 @@ fn redirect(fd: libc::c_int) {
 /// leave whatever runs next — the restarted session, the debug shell — on a
 /// blank screen that ignores the keyboard. So init resets it whenever a
 /// session ends. Harmless when there is no virtual terminal.
+///
+/// Where there is a start screen (`start_screen.rs`), only the keyboard:
+/// text is for who asks for it, and black stays between two sessions.
 pub fn reset_vt() {
+    if crate::start_screen::there() {
+        set_vt(None);
+    } else {
+        text_mode();
+    }
+}
+
+/// The screen's terminal shown as text, with its keyboard.
+pub fn text_mode() {
+    const KD_TEXT: libc::c_ulong = 0;
+    set_vt(Some(KD_TEXT));
+}
+
+fn set_vt(mode: Option<libc::c_ulong>) {
     const KDSETMODE: libc::Ioctl = 0x4B3A;
     const KDSKBMODE: libc::Ioctl = 0x4B45;
-    const KD_TEXT: libc::c_ulong = 0;
     const K_UNICODE: libc::c_ulong = 3;
 
     if let Some(fd) = open("/dev/tty0") {
         // SAFETY: both requests take the mode by value; `fd` is ours.
         unsafe {
-            libc::ioctl(fd, KDSETMODE, KD_TEXT);
+            if let Some(mode) = mode {
+                libc::ioctl(fd, KDSETMODE, mode);
+            }
             libc::ioctl(fd, KDSKBMODE, K_UNICODE);
             libc::close(fd);
         }

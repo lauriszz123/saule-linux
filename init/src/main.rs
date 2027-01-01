@@ -43,14 +43,17 @@ mod cmdline;
 mod console;
 mod disk;
 mod failure;
+mod failure_page;
 mod firmware;
 mod broadcom;
 mod graphics;
 mod groups;
+mod hosts;
 mod installer;
 mod launcher;
 mod log;
 mod loopback;
+mod machine_id;
 mod mounts;
 mod output;
 mod person;
@@ -61,12 +64,14 @@ mod services;
 mod session;
 mod software;
 mod standing;
+mod start_screen;
 mod storage;
 mod swap;
 mod system;
 mod zone;
 
 use cmdline::Cmdline;
+use start_screen::Step;
 
 fn main() {
     // A second copy of init, asked what a time zone is: see `zone.rs`.
@@ -92,6 +97,8 @@ fn main() {
     mounts::mount_system();
     quiet_console();
     console::attach();
+    start_screen::step(Step::Init);
+    let keys = start_screen::watch();
     power::install_signal_handlers();
     seat::start();
     standing::disk_order(std::path::Path::new("/sys/block"));
@@ -115,8 +122,15 @@ fn main() {
     // blank one is not made a data disk behind its back.
     if cmdline.installer {
         installer::prepare();
+        machine_id::place(false);
+        hosts::write(&system::host());
     } else {
         storage::mount_data();
+        // Before anything in it is read, swapped to or laid over /usr.
+        system::own_folder();
+        machine_id::place(storage::mounted());
+        // After the data disk, which may hold the person's own.
+        hosts::write(&system::host());
         // Frame times and profiles for a report, where the data disk says
         // so (`cmdline::DIAGNOSE`).
         if cmdline.diagnose(std::path::Path::new(cmdline::DIAGNOSE)) {
@@ -127,6 +141,7 @@ fn main() {
             software::attach();
         }
     }
+    start_screen::step(Step::Data);
     // /var/tmp, for Flatpak and the rest, before anything starts that
     // could want it.
     let data = (!cmdline.installer && storage::mounted()).then(|| std::path::Path::new(software::ROOT));
@@ -143,9 +158,11 @@ fn main() {
     // The apps, which a stick and an installed system keep on the disk
     // and not in memory.
     disk::attach(cmdline.installer);
+    start_screen::step(Step::Apps);
     // A PC's AMD and NVIDIA chips, their drivers read from the disk, before
     // the session draws on the screen (`graphics/`).
     graphics::start();
+    start_screen::step(Step::Graphics);
     // Broadcom's own Wi-Fi driver, for the chips no open one runs (a Mac's
     // BCM4331, BCM4360): from the same disk (`broadcom.rs`).
     broadcom::start();
@@ -173,7 +190,9 @@ fn main() {
         person::settle(&person, &session);
         // And the settings the person's home starts with.
         if !cmdline.installer && storage::mounted() {
-            software::seed_home(&person, &person::home_of(&person, Some(session.gid)));
+            let home = person::home_of(&person, Some(session.gid));
+            software::seed_home(&person, &home);
+            person::live_on_disk(&person, &home);
         }
     }
 
@@ -187,6 +206,7 @@ fn main() {
     services::start(account, &person);
     launcher::start(&person, &cmdline.env);
 
+    drop(keys);
     session::supervise(&cmdline);
 }
 

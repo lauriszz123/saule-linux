@@ -28,7 +28,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::account::{self, Account};
+use crate::account::{self, Account, Reach};
 use crate::log;
 use crate::storage;
 
@@ -186,13 +186,21 @@ fn hand_over(path: &Path, uid: u32, gid: u32) {
     }
 }
 
+/// The person's folders for what is taken of the screen.
+const SCREEN: [&str; 2] = ["Pictures", "Movies"];
+
 /// Where the person's files are, ready for an app to start in: their home
 /// on the data disk when there is one, so what they keep outlives a
 /// reboot; else their home in memory.
 ///
 /// `session_gid` is the session's group. It may pass through the home, no
-/// more, and write in `Pictures`: where the window manager, which is the
-/// one program that can see the screen, puts a picture of it.
+/// more, and write in `Pictures` and `Movies`: where the window manager,
+/// which is the one program that can see the screen, puts a picture or a
+/// recording of it.
+///
+/// The home's own folder is root's to hand over (it is in one of root's);
+/// what is in it the person's apps can have put there, links too, so root
+/// goes there with the person's reach alone.
 pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
     let home = storage::home_for(&person.name, person.uid, person.gid).unwrap_or_else(|| {
         if person.home.is_dir() {
@@ -202,15 +210,13 @@ pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
         }
     });
     if let Some(gid) = session_gid.filter(|_| home != Path::new("/")) {
-        let pictures = home.join("Pictures");
         let _ = account::chown(&home, person.uid, gid);
         let _ = account::chmod(&home, 0o710);
-        // Set-group: a picture made there is the group's, and stays where
-        // the person, whose folder it is, can read and remove it.
-        if fs::create_dir_all(&pictures).is_ok() {
-            let _ = account::chown(&pictures, person.uid, gid);
-            let _ = account::chmod(&pictures, 0o2770);
-        }
+        let reach = Reach::of(person.uid, person.gid);
+        let opened = SCREEN.map(|name| {
+            let folder = home.join(name);
+            fs::create_dir_all(&folder).and_then(|()| fs::File::open(&folder))
+        });
         // The window manager reads what Settings keeps for it (the touch
         // keyboard's layouts) by its path. A Linux app that made `.config`
         // made it the person's alone; the home still lets nobody else by.
@@ -220,8 +226,63 @@ pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
                 let _ = passable(&folder);
             }
         }
+        drop(reach);
+        for folder in opened.into_iter().flatten() {
+            let _ = lend(&folder, person.uid, gid);
+        }
     }
     home
+}
+
+/// Name the home on the data disk, `home`, as the person's in
+/// `/etc/passwd`. Programs that ask the system where an account's home is
+/// and not `$HOME` (Java, for every app it runs) would keep what they keep
+/// in the one in memory: gone at a restart, and gigabytes of memory for a
+/// game.
+pub fn live_on_disk(person: &Account, home: &Path) {
+    if !home.starts_with(storage::MOUNT) {
+        return;
+    }
+    let written = fs::read_to_string(PASSWD).and_then(|passwd| match with_home(&passwd, &person.name, home) {
+        Some(passwd) => write(PASSWD, &passwd),
+        None => Ok(()),
+    });
+    if let Err(error) = written {
+        log::warn(&format!("the account's home could not be named: {error}"));
+    }
+}
+
+/// `passwd` with `home` as `name`'s; None where it is already, or there is
+/// no such account.
+fn with_home(passwd: &str, name: &str, home: &Path) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<String> = passwd
+        .lines()
+        .map(|line| {
+            let mut fields: Vec<&str> = line.split(':').collect();
+            let home = home.to_str().unwrap_or_default();
+            if fields.len() >= 7 && fields[0] == name && fields[5] != home && !home.is_empty() {
+                fields[5] = home;
+                changed = true;
+            }
+            fields.join(":")
+        })
+        .collect();
+    changed.then(|| lines.join("\n") + "\n")
+}
+
+/// Let the group `gid` write in the opened `folder`, if it is `uid`'s own.
+/// Set-group: a picture made there is the group's, and stays where the
+/// person, whose folder it is, can read and remove it. By the opened
+/// folder and not its name, which could have come to mean another.
+fn lend(folder: &fs::File, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let now = folder.metadata()?;
+    if !now.is_dir() || now.uid() != uid {
+        return Err(std::io::Error::other("not the person's folder"));
+    }
+    std::os::unix::fs::fchown(folder, None, Some(gid))?;
+    folder.set_permissions(fs::Permissions::from_mode(0o2770))
 }
 
 /// Where the person's apps keep their caches (`XDG_CACHE_HOME`), with the
@@ -231,12 +292,14 @@ pub fn home_of(person: &Account, session_gid: Option<libc::gid_t>) -> PathBuf {
 /// `saule` there, which is linked to `memory`: one a power cut left
 /// half-written on the disk would be trusted on every start after.
 /// `None` when that can't be made: the caches then stay in memory.
+///
+/// All of it with the person's reach: these are folders their apps write.
 pub fn caches(home: &Path, memory: &Path, uid: libc::uid_t, gid: libc::gid_t) -> Option<PathBuf> {
+    let _reach = Reach::of(uid, gid);
     let disk = home.join(".cache");
     let unpacked = memory.join(".cache/saule");
     for folder in [&disk, &memory.join(".cache"), &unpacked] {
         fs::create_dir_all(folder).ok()?;
-        account::chown(folder, uid, gid).ok()?;
     }
     let link = disk.join("saule");
     let linked = fs::read_link(&link).is_ok_and(|to| to == unpacked);
@@ -247,7 +310,6 @@ pub fn caches(home: &Path, memory: &Path, uid: libc::uid_t, gid: libc::gid_t) ->
             Err(_) => {}
         }
         std::os::unix::fs::symlink(&unpacked, &link).ok()?;
-        std::os::unix::fs::lchown(&link, Some(uid), Some(gid)).ok()?;
     }
     Some(disk)
 }
@@ -422,6 +484,53 @@ mod tests {
         let _ = fs::remove_dir_all(&homes);
     }
 
+    /// An app that put a link to a folder of root's where `Pictures` was
+    /// had that folder handed to it. Here the folder behind the link is
+    /// told apart by whose it is, as there.
+    #[test]
+    fn only_the_person_s_own_folder_is_lent_to_the_window_manager() {
+        use std::os::unix::fs::PermissionsExt;
+        let (homes, uid) = homes("lend");
+        let gid = fs::metadata(&homes).unwrap().gid();
+        let folder = homes.join("Pictures");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = || fs::metadata(&folder).unwrap().permissions().mode() & 0o7777;
+        let opened = fs::File::open(&folder).unwrap();
+        assert!(lend(&opened, uid + 1, gid).is_err());
+        assert_eq!(mode(), 0o700);
+        lend(&opened, uid, gid).unwrap();
+        assert_eq!(mode(), 0o2770);
+        fs::remove_dir_all(homes).unwrap();
+    }
+
+    /// Run as root (or not at all): what an app could plant in its home
+    /// before the next one starts.
+    #[test]
+    fn links_planted_in_a_home_hand_nothing_over() {
+        // SAFETY: a plain system call.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let (homes, root) = homes("planted");
+        let person = 1000;
+        let kept = homes.join("account");
+        fs::create_dir(&kept).unwrap();
+        let (disk, memory) = (homes.join("data"), homes.join("memory"));
+        for home in [&disk, &memory] {
+            fs::create_dir(home).unwrap();
+            std::os::unix::fs::chown(home, Some(person), Some(person)).unwrap();
+        }
+        std::os::unix::fs::symlink(&kept, disk.join(".cache")).unwrap();
+        assert_eq!(caches(&disk, &memory, person, person), None);
+        assert_eq!(fs::metadata(&kept).unwrap().uid(), root);
+        fs::remove_file(disk.join(".cache")).unwrap();
+        assert!(caches(&disk, &memory, person, person).is_some());
+        assert_eq!(fs::metadata(disk.join(".cache")).unwrap().uid(), person);
+        assert_eq!(fs::metadata(memory.join(".cache/saule")).unwrap().uid(), person);
+        fs::remove_dir_all(homes).unwrap();
+    }
+
     #[test]
     fn the_window_manager_passes_through_a_private_config() {
         use std::os::unix::fs::PermissionsExt;
@@ -499,6 +608,15 @@ mod tests {
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
                           display:x:100:100:display server:/home/display:/usr/bin/sh\n";
     const GROUP: &str = "root:x:0:\nvideo:x:44:display\ninput:x:45:other,display\ndisplay:x:100:\n";
+
+    #[test]
+    fn the_account_s_home_is_the_one_on_the_disk() {
+        let home = Path::new("/data/home/display");
+        let now = with_home(PASSWD, "display", home).unwrap();
+        assert_eq!(now, PASSWD.replace("/home/display", "/data/home/display"));
+        assert_eq!(with_home(&now, "display", home), None, "already");
+        assert_eq!(with_home(PASSWD, "nobody", home), None);
+    }
 
     #[test]
     fn the_account_takes_the_person_s_name_and_keeps_its_numbers() {

@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 
 use crate::account::{self, Account, Switch};
 use crate::cmdline::{self, Cmdline, OnExit};
+use crate::failure_page::{self, Answer};
 use crate::output::Output;
 use crate::power::{self, Request};
 use crate::standing;
+use crate::start_screen;
 use crate::{console, disk, failure, launcher, log, person, storage, system};
 
 const SHELL: &str = "/bin/sh";
@@ -64,12 +66,21 @@ pub fn supervise(cmdline: &Cmdline) -> ! {
     let mut session = cmdline.session.clone();
     let mut user = cmdline.user.clone();
 
+    start_screen::step(start_screen::Step::Session);
+
     loop {
         log::info(&format!("starting session: {session} as {user}"));
 
         let started = Instant::now();
         let outcome = match session_account(&user) {
-            Ok(account) => run(&session, &[], &cmdline.env, &account),
+            Ok(account) => {
+                let (watch, up) = start_screen::watch_for(&account);
+                let mut env = cmdline.env.clone();
+                env.push(up);
+                let outcome = run(&session, &[], &env, &account);
+                drop(watch);
+                outcome
+            }
             Err(error) => Outcome::NotStarted(error),
         };
         console::reset_vt();
@@ -94,6 +105,7 @@ pub fn supervise(cmdline: &Cmdline) -> ! {
                 session = cmdline::SESSION.into();
                 user = cmdline::USER.into();
                 quick_crashes = 0;
+                start_screen::again();
                 continue;
             }
             Outcome::Exited(code) => format!("session exited with code {code}"),
@@ -116,10 +128,15 @@ pub fn supervise(cmdline: &Cmdline) -> ! {
             quick_crashes = 0;
             // Kept where another computer can read it, and left on the
             // screen a while: otherwise it goes with the power.
-            failure::keep();
+            let kept = failure::keep();
 
             if has_shell() {
                 shell();
+            } else if let Some(answer) = failure_page::failed(kept) {
+                power::shutdown(match answer {
+                    Answer::Restart => Request::Reboot,
+                    Answer::PowerOff => Request::PowerOff,
+                });
             } else {
                 log::warn("powering off in 30 seconds");
                 std::thread::sleep(Duration::from_secs(30));
@@ -173,6 +190,7 @@ fn lend_terminals(account: &Account) {
 /// A debugging shell (debug images only), as root. Leaving it restarts the
 /// session.
 fn shell() {
+    start_screen::leave_to_shell();
     log::info("shell — `exit` restarts the session, `poweroff` turns the machine off");
 
     let root = Account::find("root").unwrap_or(Account {

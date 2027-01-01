@@ -212,7 +212,7 @@ pub fn attach_medium() {
         link_missing(&tools.join(kept), &Path::new("/").join(kept));
     }
     for (from, into) in [("usr/bin", "/bin"), ("usr/sbin", "/sbin")] {
-        link_missing(&tools.join(from), Path::new(into));
+        link_commands(&tools.join(from), &Path::new("/").join(from), Path::new(into));
     }
     // The stick's own cache, where it has one; read from the stick, as
     // the tools are.
@@ -301,7 +301,7 @@ pub fn settle() {
     // here they would keep the screen dark for minutes.
     let root = Path::new(ROOT);
     for (from, into) in [("usr/bin", "/bin"), ("usr/sbin", "/sbin")] {
-        link_missing(&root.join(from), Path::new(into));
+        link_commands(&root.join(from), &Path::new("/").join(from), Path::new(into));
     }
     libraries(&root.join("etc/ld.so.cache"));
     // Only the person's shell asks for it, and it takes most of a minute
@@ -336,9 +336,13 @@ pub fn seed_home(person: &crate::account::Account, home: &Path) {
     if !skel.is_dir() || home == Path::new("/") || !home.is_dir() {
         return;
     }
-    let mut made = copy_missing(&skel, home, person.uid, person.gid);
     let links = fs::read_to_string(share.join("skel-links")).unwrap_or_default();
+    // A folder of the home may be a link by now, put there by an app: no
+    // further than the person could go themselves.
+    let reach = crate::account::Reach::of(person.uid, person.gid);
+    let mut made = copy_missing(&skel, home, person.uid, person.gid);
     made += make_links(&links, home, person.uid, person.gid);
+    drop(reach);
     if made > 0 {
         log::info(&format!(
             "software: {made} of the settings put in {}",
@@ -594,6 +598,26 @@ pub fn place_var_tmp(data: Option<&Path>, var: &Path) {
     }
 }
 
+/// The commands in `from` linked in `into`, to where they are `seen`, as
+/// pkg links them. Linked to where they are kept on the disk, LibreOffice,
+/// which looks for its parts beside itself, found them in two places and
+/// ended as it opened: on the day it was installed it worked, after the
+/// next start no more.
+fn link_commands(from: &Path, seen: &Path, into: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
+        // The mark of a file taken away, where the system has one below.
+        if entry.file_type().is_ok_and(|kind| kind.is_char_device()) {
+            continue;
+        }
+        let (at, shown) = (into.join(entry.file_name()), seen.join(entry.file_name()));
+        if fs::symlink_metadata(&at).is_err() {
+            let there = fs::symlink_metadata(&shown).is_ok();
+            let _ = symlink(if there { shown } else { entry.path() }, &at);
+        }
+    }
+}
+
 pub fn link_missing(from: &Path, into: &Path) {
     let Ok(entries) = fs::read_dir(from) else {
         return;
@@ -629,6 +653,26 @@ mod tests {
         let made = fs::symlink_metadata(memory.join("tmp")).unwrap();
         assert!(made.is_dir());
         assert_eq!(made.permissions().mode() & 0o7777, 0o1777);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_command_is_linked_to_where_it_is_seen() {
+        let base = std::env::temp_dir().join(format!("saule-commands-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (kept, seen, bin) = (base.join("kept"), base.join("seen"), base.join("bin"));
+        for folder in [&kept, &seen, &bin] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        for file in [kept.join("soffice"), kept.join("alone"), kept.join("ls"), seen.join("soffice"), bin.join("ls")] {
+            fs::write(file, "").unwrap();
+        }
+        link_commands(&kept, &seen, &bin);
+        assert_eq!(fs::read_link(bin.join("soffice")).unwrap(), seen.join("soffice"));
+        // Nothing laid over /usr: where it is kept is all there is.
+        assert_eq!(fs::read_link(bin.join("alone")).unwrap(), kept.join("alone"));
+        // The system's own stays.
+        assert!(!fs::symlink_metadata(bin.join("ls")).unwrap().is_symlink());
         let _ = fs::remove_dir_all(&base);
     }
 
