@@ -14,8 +14,8 @@
 //! up to [`held`] the kernel never takes (`memory.min`), and up to
 //! [`KEPT`] only once nothing else can give any (`memory.low`). What is
 //! above it, it may take as from anyone. Apps are
-//! init's children (`launcher.rs`), not the window manager's: they are in
-//! no group, and give their memory first.
+//! init's children (`launcher.rs`), not the window manager's: their groups
+//! (`apart.rs`) keep nothing, and they give their memory first.
 //!
 //! The groups are cgroup v2's, mounted at `/sys/fs/cgroup`. A kernel built
 //! without them (`CONFIG_MEMCG`) leaves the window manager as any other

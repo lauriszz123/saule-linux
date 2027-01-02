@@ -50,6 +50,11 @@ What it does:
   `sound.rs`), which `sound` says with `recorded 1`. The sound breaks off
   for a moment as that begins and ends; at any other time nothing of it
   is there. Only the display server's account can listen.
+- **What apps were allowed** (`permissions.rs`): an answer for an app and
+  what it asked for (`permission set linux.slack<tab>camera<tab>no`),
+  kept on the data disk where only root reads it, said in `permissions`,
+  and forgotten with the app. Init reads it as an app opens a microphone or
+  a camera. See [Security](security.md).
 - **Game controllers**: PlayStation (DualShock 3 and 4, DualSense), Xbox,
   Switch and Steam controllers, by USB or Bluetooth, with rumble and
   lights (the kernel's own drivers, `config/kernel.config`). Their input

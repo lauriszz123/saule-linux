@@ -79,6 +79,7 @@ pub fn supervise(cmdline: &Cmdline) -> ! {
                 env.push(up);
                 let outcome = run(&session, &[], &env, &account);
                 drop(watch);
+                crate::gate::session_ended();
                 outcome
             }
             Err(error) => Outcome::NotStarted(error),

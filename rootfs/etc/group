@@ -7,3 +7,4 @@ render:x:46:display,user
 gamepad:x:47:display,user
 display:x:100:
 user:x:1000:
+camera:x:48:

@@ -40,6 +40,8 @@ pub struct App {
     pub folder: String,
     /// The program without which the entry is for nothing (`TryExec`).
     pub needs: String,
+    /// Its entry is in the person's home, where any app can write one.
+    pub home: bool,
 }
 
 /// The app whose windows say they are `app_id`: by its desktop entry's
@@ -77,16 +79,35 @@ fn told(app: &App) -> [(&'static str, String); 2] {
 
 /// The app a process was opened as, or what opened it was: for a window
 /// that goes by a name no entry knows (Java's, by its program's first
-/// class: `by-gdev-Main` is TLauncher).
+/// class: `by-gdev-Main` is TLauncher). By its group (`apart.rs`), and
+/// without one by what it was told.
 pub fn opened_as(pid: i32) -> Option<App> {
+    let mut all = installed_all();
+    if let Some(id) = crate::apart::called(pid) {
+        let at = all.iter().position(|app| crate::apart::app(&app.id, false).strip_prefix("linux.") == Some(id.as_str()))?;
+        return Some(all.swap_remove(at));
+    }
     let said = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    let all = installed_all();
     if let Some(id) = opened_in(&said) {
         return all.into_iter().find(|app| app.id == id);
     }
     // Chromium's write over what they were told: by their program.
     let program = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     run_by(&program, all)
+}
+
+/// The id an app is known by (`apart.rs`), among all the entries. An app may
+/// have a second entry that no list shows, for its links or its name among
+/// portals (`code-url-handler`, Chrome's `com.google.Chrome`): opened by
+/// either, it is one app, with one answer about the microphone and one set of
+/// passwords. Not so in the person's home, where any app writes entries.
+pub fn known_as<'a>(app: &'a App, all: &'a [App]) -> &'a str {
+    if app.listed || app.home || app.icon.is_empty() {
+        return &app.id;
+    }
+    let program = |app: &App| words(&app.exec, None).into_iter().next();
+    let same = |other: &&App| other.listed && !other.home && other.icon == app.icon && program(other) == program(app);
+    all.iter().filter(same).map(|other| other.id.as_str()).min().unwrap_or(&app.id)
 }
 
 /// The one app `program` is the program of; none where several are
@@ -313,7 +334,9 @@ fn installed_all() -> Vec<App> {
 /// Those with an entry only for their links among them.
 pub fn entries() -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     for folder in folders() {
+        let in_home = home.as_ref().is_some_and(|home| folder.starts_with(home));
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
@@ -330,7 +353,7 @@ pub fn entries() -> Vec<App> {
             };
             apps.retain(|app| app.id != id);
             if let Some(app) = parse(&id, &text).filter(|app| app.needs.is_empty() || found(&app.needs).is_some_and(|at| at.exists())) {
-                apps.push(app);
+                apps.push(App { home: in_home, ..app });
             }
         }
     }
@@ -407,6 +430,7 @@ pub fn parse(id: &str, text: &str) -> Option<App> {
         listed,
         folder,
         needs,
+        home: false,
     })
 }
 
@@ -711,7 +735,8 @@ pub fn open(id: &str, link: Option<&str>) -> bool {
     // What it may play through, installed since perhaps.
     crate::pulse::listen();
     let runs = program.canonicalize().unwrap_or_else(|_| program.clone());
-    Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(chip)
         .envs(told(&app))
@@ -720,9 +745,15 @@ pub fn open(id: &str, link: Option<&str>) -> bool {
         .envs(crate::x11_server::display().map(|display| ("DISPLAY", display)))
         .envs(system_sdl(&runs).then_some(("SDL_VIDEODRIVER", "wayland,x11")))
         .current_dir(folder.unwrap_or(home))
-        .stdin(Stdio::null())
-        .spawn()
-        .is_ok()
+        .stdin(Stdio::null());
+    let known = crate::apart::app(known_as(&app, &entries()), app.home);
+    match crate::apart::start(&mut command, &known) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("saule-wayland: {id} did not start: {error}");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +768,23 @@ mod tests {
         assert_eq!(opened_in(environ.as_bytes()).as_deref(), Some("tlauncher"));
         assert!(environ.contains("TERM=dumb\0"), "it has no terminal");
         assert_eq!(opened_in(b"SAULE_APPS=1\0XSAULE_APP=2\0"), None);
+    }
+
+    #[test]
+    fn an_app_with_a_second_entry_is_one_app() {
+        let of = |id: &str, rest: &str| parse(id, &format!("[Desktop Entry]\nType=Application\nName=X\n{rest}")).unwrap();
+        let all = [
+            of("google-chrome", "Exec=/opt/chrome %U\nIcon=chrome\n"),
+            of("com.google.Chrome", "Exec=/opt/chrome %U\nIcon=chrome\nNoDisplay=true\n"),
+            of("links", "Exec=/opt/chrome --link %U\nIcon=chrome\nNoDisplay=true\n"),
+            of("one", "Exec=/usr/bin/flatpak run one\nIcon=one\n"),
+            of("two", "Exec=/usr/bin/flatpak run two\nIcon=two\nNoDisplay=true\n"),
+            of("bare", "Exec=/opt/chrome\nNoDisplay=true\n"),
+        ];
+        let known: Vec<&str> = all.iter().map(|app| known_as(app, &all)).collect();
+        assert_eq!(known, ["google-chrome", "google-chrome", "google-chrome", "one", "two", "bare"]);
+        let written = App { home: true, ..of("mine", "Exec=/opt/chrome\nIcon=chrome\nNoDisplay=true\n") };
+        assert_eq!(known_as(&written, &all), "mine");
     }
 
     #[test]

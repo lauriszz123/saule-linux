@@ -66,7 +66,9 @@ server: placed, decorated, focused and closed as a Saule app's is.
 - Sound for apps that play through PulseAudio alone (Flathub's, whose
   sandbox has nothing else, Mozilla's Firefox, Audacity): the first app to
   connect to PulseAudio's socket has the server started, and it leaves a
-  minute after the last has gone (`pulse.rs`). Apps also get shared
+  minute after the last has gone (`pulse.rs`). The socket is the bridge's,
+  which passes the sound on, and has an app that records asked about
+  (`sound_gate.rs`). Apps also get shared
   memory (`/dev/shm`) and FUSE, which Flatpak's apps expect.
 
 ## Their windows and their look
@@ -145,9 +147,8 @@ The bridge answers on the apps' session bus what a desktop's daemons
 would, each from a thread that waits on the bus alone:
 
 - Passwords and sign-ins (`org.freedesktop.secrets`, `secrets.rs`): what
-  libsecret, Chromium and Electron keep them through. One keyring, in
-  `~/.local/share/keyrings/saule.keys`, which only the person's account
-  can read; it is not encrypted, as the home is not. Chromium chooses
+  libsecret, Chromium and Electron keep them through. Each app finds only
+  its own (see [Security](security.md)). Chromium chooses
   where to keep them by `XDG_CURRENT_DESKTOP` alone, which is
   `Saule:Pantheon` for that (`APP_ENV`: GNOME's own name has apps look for
   settings only GNOME has), and through libsecret, which `pkg`

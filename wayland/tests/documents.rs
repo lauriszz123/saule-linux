@@ -6,6 +6,9 @@ mod x11;
 #[path = "../src/body.rs"]
 mod body;
 #[allow(dead_code)]
+#[path = "../src/apart.rs"]
+mod apart;
+#[allow(dead_code)]
 #[path = "../src/media.rs"]
 mod media;
 
@@ -201,6 +204,9 @@ fn an_app_in_a_sandbox_is_given_files_it_may_open() {
     bridge.say(id, "focus", vec![Wire::Bool(false)]);
     bridge.say(id, "focus", vec![Wire::Bool(true)]);
     bridge.until("the keyboard", |_| (app.x.get_input_focus().unwrap().reply().unwrap().focus == app.window).then_some(()));
+    // What was copied comes after the keyboard, by a way of its own.
+    let clipboard = atom(&app, "CLIPBOARD");
+    bridge.until("the clipboard", |_| (app.x.get_selection_owner(clipboard).unwrap().reply().unwrap().owner != x11rb::NONE).then_some(()));
     let links = has(&mut bridge, &app, "CLIPBOARD", "x-special/gnome-copied-files");
     assert_eq!(links, "copy\nfile:///run/flatpak/doc/d0/A%20b.txt");
     let (what, with) = asked(&mut bridge, &heard);

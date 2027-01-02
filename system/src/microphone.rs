@@ -150,15 +150,24 @@ fn holders(asound: &Path) -> Vec<u32> {
     pids
 }
 
-/// What a program is called: a Flathub app's id (`org.mozilla.firefox`),
-/// else its command's name.
+/// What a program is called: the Linux app it is of, by its control group
+/// (init's `apart.rs`: a Flathub app's id, `org.mozilla.firefox`), else its
+/// command's name.
 fn name_of(proc: &Path, pid: u32) -> String {
     let folder = proc.join(pid.to_string());
-    let flatpak = fs::read_to_string(folder.join("root/.flatpak-info")).unwrap_or_default();
-    if let Some(app) = flatpak.lines().find_map(|line| line.strip_prefix("name=")) {
-        return app.trim().to_string();
+    let groups = fs::read_to_string(folder.join("cgroup")).unwrap_or_default();
+    if let Some(app) = linux_app(&groups) {
+        return app.to_string();
     }
     fs::read_to_string(folder.join("comm")).unwrap_or_default().trim().to_string()
+}
+
+/// The desktop entry of the Linux app in `/proc/PID/cgroup`: of
+/// `0::/app/linux.slack-12`, `slack`.
+fn linux_app(groups: &str) -> Option<&str> {
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::/app/"))?;
+    let (id, _) = group.split('/').next()?.rsplit_once('-')?;
+    id.strip_prefix("linux.").or_else(|| id.strip_prefix("home."))
 }
 
 /// Whether the program `pid` runs as the account `uid`.
@@ -234,7 +243,9 @@ mod tests {
         assert!(is_of(&root.join("proc"), 4242, Some(100)));
         assert!(!is_of(&root.join("proc"), 4242, Some(1000)));
         assert!(!is_of(&root.join("proc"), 4242, None));
-        put("proc/4242/root/.flatpak-info", "[Application]\nname=com.discordapp.Discord\nruntime=x\n");
+        put("proc/4242/cgroup", "0::/app/saule.terminal-3\n");
+        assert_eq!(name_of(&root.join("proc"), 4242), "arecord");
+        put("proc/4242/cgroup", "0::/app/linux.com.discordapp.Discord-12\n");
         assert_eq!(name_of(&root.join("proc"), 4242), "com.discordapp.Discord");
         let _ = fs::remove_dir_all(&root);
     }

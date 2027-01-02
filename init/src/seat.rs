@@ -14,11 +14,14 @@
 //!                                   Nintendo's and Valve's read, as on
 //!                                   any Linux with Steam's device rules;
 //!                                   a keyboard's stays root's alone)
-//!   /dev/uinput                   → `display` (a game controller drawn on
+//!   /dev/uinput                   → everyone's (a game controller drawn on
 //!                                   the touchscreen, made by the window
-//!                                   manager: whoever opens it can type
-//!                                   as a keyboard, so no app may)
-//!   /dev/snd/*                    → `audio`  (playing sound)
+//!                                   manager; Steam's. Whoever opens it can
+//!                                   type as a keyboard, so an app is asked
+//!                                   about first: see `gate.rs`)
+//!   /dev/snd/*                    → `audio`  (playing sound; what records
+//!                                   is asked about first)
+//!   /dev/video*, media*, v4l*     → everyone's, asked about first
 //!
 //! and the accounts in those groups can open them: the session's,
 //! `display`, in all of them, and the person's, whose apps draw and play,
@@ -68,6 +71,18 @@ const RULES: &[Rule] = &[
     Rule {
         prefix: "uinput",
         group: "display",
+    },
+    Rule {
+        prefix: "video",
+        group: "camera",
+    },
+    Rule {
+        prefix: "media",
+        group: "camera",
+    },
+    Rule {
+        prefix: "v4l",
+        group: "camera",
     },
     // Only a controller's: see `fix`.
     Rule {
@@ -150,7 +165,15 @@ fn fix(relative: &str) {
     };
 
     let path = Path::new("/dev").join(relative);
-    if let Err(error) = account::chown(&path, 0, gid).and_then(|_| account::chmod(&path, 0o660)) {
+    // What an app is asked about: held before it is anyone's to open, and
+    // root's alone where it cannot be.
+    let mode = match crate::gate::what(relative) {
+        None => 0o660,
+        Some(_) if !crate::gate::hold(&path) => return,
+        Some("microphone") => 0o660,
+        Some(_) => 0o666,
+    };
+    if let Err(error) = account::chown(&path, 0, gid).and_then(|_| account::chmod(&path, mode)) {
         log::warn(&format!(
             "could not hand {} to {}: {error}",
             path.display(),
@@ -230,7 +253,11 @@ fn watch() {
             continue;
         }
 
-        if let Some(devname) = added_device(&buffer[..read as usize]) {
+        let message = &buffer[..read as usize];
+        if let Some(modalias) = added(message, "MODALIAS") {
+            crate::camera::came(&modalias);
+        }
+        if let Some(devname) = added(message, "DEVNAME") {
             fix(&devname);
             if let Some(event) = devname.strip_prefix("input/") {
                 for hidraw in own_hidraws(Path::new("/sys"), event) {
@@ -305,17 +332,18 @@ fn uevent_socket() -> std::io::Result<libc::c_int> {
     }
 }
 
-/// The `DEVNAME` of an `add` uevent, e.g. `input/event4`. A uevent is a
-/// header (`add@/devices/…`) and `KEY=value` lines, all NUL-separated. The
-/// node already exists when it arrives: devtmpfs makes it first.
-fn added_device(message: &[u8]) -> Option<String> {
+/// The `key` of an `add` uevent: `DEVNAME`, e.g. `input/event4`, or
+/// `MODALIAS`, what the device says it is. A uevent is a header
+/// (`add@/devices/…`) and `KEY=value` lines, all NUL-separated. The node
+/// already exists when it arrives: devtmpfs makes it first.
+fn added(message: &[u8], key: &str) -> Option<String> {
     let mut fields = message.split(|&b| b == 0).map(String::from_utf8_lossy);
 
     if !fields.next()?.starts_with("add@") {
         return None;
     }
 
-    fields.find_map(|field| field.strip_prefix("DEVNAME=").map(str::to_owned))
+    fields.find_map(|field| field.strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -334,7 +362,7 @@ mod tests {
         // The display server in every group a rule gives devices to: out of
         // `gamepad`, it saw no controller.
         // Its own group is its account's, with no members listed.
-        for rule in RULES.iter().filter(|rule| rule.group != "display") {
+        for rule in RULES.iter().filter(|rule| !["display", "camera"].contains(&rule.group)) {
             assert!(has(rule.group, "display"), "display in {}", rule.group);
         }
         assert!(!has("display", "user"), "no app types as a keyboard");
@@ -342,12 +370,18 @@ mod tests {
             assert!(has(group, "user"), "user in {group}");
         }
         assert!(!has("input", "user"), "no app reads what is typed");
+        for account in ["user", "display"] {
+            assert!(!has("camera", account), "{account} sees through no camera unasked");
+        }
     }
 
     #[test]
     fn reads_the_device_of_an_add_event() {
         let message = b"add@/devices/platform/i8042/serio1/input/input3/event3\0ACTION=add\0DEVNAME=input/event3\0SUBSYSTEM=input\0";
-        assert_eq!(added_device(message).as_deref(), Some("input/event3"));
+        assert_eq!(added(message, "DEVNAME").as_deref(), Some("input/event3"));
+        assert_eq!(added(message, "MODALIAS"), None);
+        let interface = b"add@/devices/usb1/1-8/1-8:1.0\0ACTION=add\0MODALIAS=usb:v0C45p6713ic0Eisc01\0";
+        assert_eq!(added(interface, "MODALIAS").as_deref(), Some("usb:v0C45p6713ic0Eisc01"));
     }
 
     #[test]
@@ -361,8 +395,8 @@ mod tests {
     #[test]
     fn ignores_other_events() {
         let message = b"remove@/devices/x/event3\0ACTION=remove\0DEVNAME=input/event3\0";
-        assert_eq!(added_device(message), None);
-        assert_eq!(added_device(b"add@/devices/x\0ACTION=add\0"), None);
+        assert_eq!(added(message, "DEVNAME"), None);
+        assert_eq!(added(b"add@/devices/x\0ACTION=add\0", "DEVNAME"), None);
     }
 
     #[test]
@@ -375,6 +409,8 @@ mod tests {
         };
         assert_eq!(group("dri/card0"), Some("video"));
         assert_eq!(group("fb0"), Some("video"));
+        assert_eq!(group("video0"), Some("camera"));
+        assert_eq!(group("media0"), Some("camera"));
         assert_eq!(group("input/event2"), Some("input"));
         assert_eq!(group("input/js0"), Some("gamepad"));
         assert_eq!(group("snd/pcmC0D0p"), Some("audio"));

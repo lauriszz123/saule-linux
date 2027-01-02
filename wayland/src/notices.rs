@@ -216,7 +216,9 @@ impl Notices {
         let reply = |bus: &mut Bus, body: Body| bus.reply(message, &body.signature, &body.bytes);
         match (message.member.as_str(), message.body.as_slice()) {
             ("Notify", body) => match Asked::read(body) {
-                Some(asked) => {
+                Some(mut asked) => {
+                    // Whose it is, where that is known, and not whose it says.
+                    asked.app = bus.process_of(&message.sender).and_then(|app| crate::apart::of(&app)).unwrap_or(asked.app);
                     let number = self.show(&asked, &message.sender);
                     reply(bus, Body::default().number(number))
                 }

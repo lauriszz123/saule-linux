@@ -520,6 +520,14 @@ Steps:
       window manager's services are opened to that account by init
       (`init/src/launcher.rs`), and a home the two accounts once shared
       is made the person's (`init/src/person.rs`).
+- [x] **Apps told apart** 🦀🌙. Each in a control group init makes, which
+      says who calls a service; only Settings, App Store and Files change
+      the computer, and Disk Utility erases drives too
+      ([Security](docs/security.md)).
+- [x] **Apps ask** 🦀🌙. The first use of the microphone, the camera, pictures
+      of the screen, or a controller as keyboard and mouse brings up a
+      question; the answer is changed in Settings, under Privacy &
+      Security. Each app finds only the passwords it kept itself.
 - [ ] **3. App sandbox** 🦀:
   - the kernel options: `SECURITY_LANDLOCK`, `SECCOMP_FILTER`, `NET_NS`;
   - each app is confined by Landlock to its bundle, its container and the

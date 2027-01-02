@@ -38,6 +38,7 @@
 //!                           installer, as root, and no disk is mounted
 
 mod account;
+mod apart;
 mod children;
 mod cmdline;
 mod console;
@@ -45,7 +46,10 @@ mod disk;
 mod failure;
 mod failure_page;
 mod firmware;
+mod gate;
+mod bridge_line;
 mod broadcom;
+mod camera;
 mod graphics;
 mod groups;
 mod hosts;
@@ -55,6 +59,7 @@ mod log;
 mod loopback;
 mod machine_id;
 mod mounts;
+mod older;
 mod output;
 mod person;
 mod power;
@@ -100,6 +105,8 @@ fn main() {
     start_screen::step(Step::Init);
     let keys = start_screen::watch();
     power::install_signal_handlers();
+    // Before the devices it holds are anybody's (`gate.rs`).
+    gate::start();
     seat::start();
     standing::disk_order(std::path::Path::new("/sys/block"));
     // What firmware no driver here has a device for: deleted once the
@@ -155,6 +162,9 @@ fn main() {
     // The window manager's memory, kept from being swapped out under an
     // app's weight (`groups.rs`).
     groups::start();
+    // And where the apps' are made, each its own (`apart.rs`).
+    apart::start();
+    gate::folder();
     // The apps, which a stick and an installed system keep on the disk
     // and not in memory.
     disk::attach(cmdline.installer);
@@ -166,6 +176,8 @@ fn main() {
     // Broadcom's own Wi-Fi driver, for the chips no open one runs (a Mac's
     // BCM4331, BCM4360): from the same disk (`broadcom.rs`).
     broadcom::start();
+    // A camera's driver, for a computer with one: from there too.
+    camera::start();
     // Then what was installed since: anything waiting installed, and its
     // commands linked in after the system's own.
     if !cmdline.installer && storage::mounted() {
@@ -193,6 +205,7 @@ fn main() {
             let home = person::home_of(&person, Some(session.gid));
             software::seed_home(&person, &home);
             person::live_on_disk(&person, &home);
+            older::cover(&home, person.uid, person.gid);
         }
     }
 

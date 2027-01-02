@@ -53,6 +53,115 @@ The plan follows macOS (see ROADMAP.md, "Security"). Today:
   session can't open; the session asks whether a password is right and is
   told yes or no (see [Logging in](logging-in.md)).
 
-Apps are not yet kept from one another, or from the person's files: every
-one runs as the person. A sandbox for each is the next step on the
-roadmap.
+## Which app is asking
+
+Every app runs as the person's account, so the account says nothing about
+which one a request is from, and a window's name or a program's arguments
+are the app's own to choose. Init puts each app it starts in a control
+group of its own under `/sys/fs/cgroup/app` (`init/src/apart.rs`), with
+all it starts after, and root alone can move a process to another:
+
+| Group | What is in it |
+|---|---|
+| `saule.NAME-N` | one of the system's apps, `/bin/apps/NAME` |
+| `linux.ENTRY-N` | an installed Linux app, by its desktop entry |
+| `home.ENTRY-N` | one whose desktop entry is in the person's home |
+| `part.NAME-N` | no app: `bridge` (the Wayland bridge), `bus` (the session bus and what it starts), `sound`, `search` |
+
+A command in the Terminal is the Terminal's. The Wayland bridge starts
+Linux apps, and asks init for each one's group over a line init gave it;
+it can name a Linux app's or a part's, never one of the system's. An app
+that can't be put in its group is not started. An app with a second entry
+that no list shows, for its links (`code-url-handler`), is one app
+(`known_as` in `wayland/src/apps.rs`).
+
+A service finds who is calling by the process the kernel names at the
+other end of the socket, and that process's group: the window manager
+(`src/service/Callers.sau`), the session bus's services
+(`wayland/src/apart.rs`), saule-system (`microphone.rs`).
+
+**Changing the computer** is for Settings, App Store and Files:
+installing, removing and updating apps and the system, the password, the
+name, the network, Bluetooth, the clock, the displays and the settings.
+Erasing a drive is for those and Disk Utility, which may do nothing else
+of these. The window manager answers any other app's call with an error
+and does nothing. `sudo` in the Terminal is apart from this: it has the
+person's password.
+
+**What an app was allowed** is saule-system's to keep (`permissions.rs`,
+`/data/account/permissions`, root's alone): the microphone, pictures of
+the screen, the camera, and a controller that works as the keyboard and
+mouse, each yes or no for an app, or not asked yet. Settings reads and
+changes them through the window manager (Privacy & Security); an app can
+learn its own.
+
+**The question** is the window manager's (`src/wm/AppAsks.sau`): which app,
+with the name and icon of its entry, and what it would do. It comes up the
+first time an app uses one of these, one question at a time; either answer
+is kept. Put away unanswered, as by the screen's lock, it is a no for that
+once, and comes up the next time. What may be asked for, and who holds it
+back meanwhile:
+
+| | Held back by | Until the answer |
+|---|---|---|
+| The camera (`/dev/video*`, `/dev/media*`) | init, `gate.rs` | the app waits in its `open` |
+| The microphone, by ALSA (`/dev/snd/pcm*c`) | init, `gate.rs` | the app waits in its `open` |
+| The microphone, or what other apps play, by PulseAudio | the Wayland bridge, `sound_gate.rs` | the app records silence |
+| A controller as keyboard and mouse (`/dev/uinput`) | init, `gate.rs` | the app waits in its `open` |
+| Pictures of the screen | the window manager | the app's request waits |
+
+- Init has the kernel hold the opening of those devices back (fanotify's
+  `FAN_OPEN_PERM`, with `scripts/patches/linux-*-fanotify-device-openings.patch`)
+  and looks up the app by its group. Nothing but those devices is marked,
+  and no file. It tries the kernel as it starts: where that does not hold
+  an opening back, the devices stay root's.
+- No app waits for good. Init and the window manager speak by two files in
+  `/run/saule/gate`; a question the window manager does not take up, or
+  stops speaking of for eight seconds, or was asking as it ended, is
+  refused that once. Of one app at most 16 openings wait, and of all 160;
+  what is over is refused at once.
+- The system's own sound is never asked about, nor the window manager's
+  pictures and recordings.
+- PulseAudio's server is reached through the bridge alone. An app connects
+  to the usual socket; the bridge knows which app that is, and lets it load
+  nothing into the server.
+- Turned off in Settings, a recording by PulseAudio is silent at once. A
+  device an app has open stays open until it closes it.
+
+**Passwords apps keep** (the Secret Service, `wayland/src/secrets.rs`): each
+app finds only what it kept itself. They are in `/data/account/passwords`,
+root's alone, which init reads and writes for the bridge. They are not
+encrypted.
+
+Those from before were in one file in the person's home, which said of none
+whose it was. They are taken in. One that names its app, where one app alone
+has that name, is that app's. Any other is nobody's until an app looks for
+it (`old_secrets.rs`):
+
+- The app gets it as a locked item, and the window manager asks. One search
+  is one question, however many it fits. An app that says nothing of what it
+  looks for is told of none.
+- An app that supports the service's prompts waits for the answer. Any other
+  goes on without, and finds the password the next time it looks.
+- Allowed, it is that app's alone. Refused, that is kept with it: the app
+  is asked about it no more, and another may be. An app that was refused is
+  asked about no other old password until the system starts again.
+- Settings › Privacy & Security › Saved Passwords lists the apps that were
+  refused, without saying which password, and lets one ask again. That an app
+  was refused is kept with the other answers (`system/src/permissions.rs`);
+  with no refusal there, what is kept beside the passwords is over.
+
+**An older version of the system** that starts again after this one (the
+stick's Repair takes an update back) knows that file alone. So init keeps it
+where it was, with all the passwords, and mounts an empty file over it before
+any app starts (`init/src/older.rs`): only root can see what is under it. What
+the older version saves replaces the file, and with it a mark that only root
+can make. This version, started again, finds no mark and takes in what it has
+not got. Nothing it has is changed or deleted by that: a password changed on
+the older version is one more, and a new one is asked about as above.
+
+**An app's memory is its own.** A program can look into one it started, as
+a debugger does, and into no other (`kernel.yama.ptrace_scope`).
+
+Apps are not yet kept from the person's files: every one runs as the
+person. A sandbox for each is the next step on the roadmap.

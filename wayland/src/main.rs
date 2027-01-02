@@ -13,6 +13,7 @@
 //! Settings finds it as `saule.wayland` (`saule::SERVICE`).
 
 mod appearance;
+mod apart;
 mod apps;
 mod asks;
 mod awake;
@@ -45,6 +46,7 @@ mod quitting;
 mod saule;
 mod scale;
 mod secrets;
+mod sound_gate;
 mod state;
 mod status;
 mod touch;
@@ -122,7 +124,8 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
     }
     let _ = std::fs::remove_file(&socket);
     // Its settings, of our own: the system has the system bus's only.
-    // Anything the person runs may talk to anything else they run, and
+    // Anything the person runs may talk to anything else they run, but not
+    // listen to what others say: a password goes by here (`secrets.rs`). And
     // a service installed with an app (Flatpak's portals) is started
     // when it is first asked for.
     let config = std::path::Path::new(&runtime).join("saule-bus.conf");
@@ -134,8 +137,13 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
              <busconfig>\n  <type>session</type>\n  <listen>{address}</listen>\n\
              \x20 <standard_session_servicedirs/>\n  <servicedir>{}</servicedir>\n\
              \x20 <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n\
-             \x20   <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
-             \x20   <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n",
+             \x20   <allow send_destination=\"*\"/>\n    <allow own=\"*\"/>\n\
+             \x20   <allow receive_type=\"method_call\"/>\n\
+             \x20   <allow receive_type=\"method_return\"/>\n\
+             \x20   <allow receive_type=\"error\"/>\n\
+             \x20   <allow receive_type=\"signal\"/>\n\
+             \x20   <deny send_destination=\"org.freedesktop.DBus\" \
+             send_interface=\"org.freedesktop.DBus.Monitoring\"/>\n  </policy>\n</busconfig>\n",
             // Last, so that the ones installed come before it.
             appearance::named_in(std::path::Path::new(&runtime)).display()
         ),
@@ -143,14 +151,19 @@ fn session_bus() -> (Option<std::process::Child>, bool) {
     if written.is_err() {
         return (None, false);
     }
-    let child = std::process::Command::new(daemon)
+    let mut command = std::process::Command::new(daemon);
+    command
         .args(["--nofork", "--nopidfile"])
         .arg(format!("--config-file={}", config.display()))
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .spawn();
-    let Ok(child) = child else {
-        return (None, false);
+        .stdout(std::process::Stdio::null());
+    // Not the bridge: it starts programs the bridge knows nothing of.
+    let child = match apart::start(&mut command, &apart::part("bus")) {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("saule-wayland: no session bus: {error}");
+            return (None, false);
+        }
     };
     // SAFETY: before any thread is started.
     unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address) };
@@ -198,6 +211,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    apart::take();
     let mut display = Display::<State>::new().map_err(|e| format!("no Wayland display: {e}"))?;
     let dh = display.handle();
     let listener = ListeningSocket::bind("wayland-0")

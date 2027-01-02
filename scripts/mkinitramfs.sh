@@ -340,6 +340,9 @@ if [ -n "${ALSA:-}" ] && [ -d "$ALSA" ]; then
     mkdir -p "$STAGE/usr/share/alsa"
     cp -a "$ALSA/." "$STAGE/usr/share/alsa/"
     rm -rf "$STAGE/usr/share/alsa/topology" "$STAGE/usr/share/alsa/ucm" "$STAGE/usr/share/alsa/ucm2"
+    # The same without what is in a home, which can name libraries to load:
+    # for the apps that change the computer (init/src/launcher.rs).
+    sed '/"~\/\.asoundrc"/,/^\t\t\]/{/^\t\t\]/!d}' "$ALSA/alsa.conf" > "$STAGE/usr/share/alsa/alsa-system.conf"
 fi
 
 # Every zone's file, the list of them (zone1970.tab) and the countries'

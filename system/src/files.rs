@@ -2,8 +2,8 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const FOLDER: &str = "/run/saule/system";
@@ -100,7 +100,18 @@ pub fn say(name: &str, lines: &[String]) {
     say_in(Path::new(FOLDER), name, lines);
 }
 
+/// As [`say`], read by the session alone: what is no app's to know.
+pub fn say_to_session(name: &str, lines: &[String]) {
+    let folder = Path::new(FOLDER);
+    let account = fs::metadata(folder.join("requests")).map(|about| about.gid());
+    write(folder, name, lines, 0o640, account.ok());
+}
+
 pub fn say_in(folder: &Path, name: &str, lines: &[String]) {
+    write(folder, name, lines, 0o644, None);
+}
+
+fn write(folder: &Path, name: &str, lines: &[String], mode: u32, group: Option<u32>) {
     let path = folder.join(name);
     let part = folder.join(format!(".{name}.part"));
     let mut text = lines.join("\n");
@@ -111,8 +122,14 @@ pub fn say_in(folder: &Path, name: &str, lines: &[String]) {
     if fs::read_to_string(&path).is_ok_and(|old| old == text) {
         return;
     }
-    if fs::write(&part, text).is_ok() {
-        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o644));
+    // Closed before anything is in it, not after.
+    let _ = fs::remove_file(&part);
+    let made = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o600).open(&part);
+    if made.is_ok_and(|mut file| file.write_all(text.as_bytes()).is_ok()) {
+        if let Some(group) = group {
+            let _ = std::os::unix::fs::chown(&part, None, Some(group));
+        }
+        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode));
         let _ = fs::rename(&part, &path);
     }
 }

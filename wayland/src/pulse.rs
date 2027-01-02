@@ -10,10 +10,12 @@
 //! default device, where the output chosen, Bluetooth and the volume all
 //! apply as for any other program.
 //!
-//! It runs only while it is used. The socket is this program's, open from
-//! the start ([`listen`]), and the first app to connect to it has the
-//! server started, which is handed the socket as systemd would hand it
-//! (`LISTEN_FDS`) and takes the app that waits there. It leaves by itself
+//! It runs only while it is used. The apps' socket is this program's, open
+//! from the start ([`listen`]), and each app that connects is carried on to
+//! the server's own (`sound_gate.rs`, where it is asked about before it
+//! records). The first has the server started, which is handed its socket
+//! as systemd would hand it (`LISTEN_FDS`) and takes the app that waits
+//! there. It leaves by itself
 //! once nobody has been connected for a minute; the socket stays, and the
 //! next app to connect starts it again. That goes for an app already open
 //! as well: Epic Games' launcher, which plays nothing until its first
@@ -24,11 +26,12 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SERVER: &str = "/usr/bin/pulseaudio";
@@ -51,19 +54,26 @@ fn socket() -> Option<PathBuf> {
 /// from (the microphone), each let go of after a few seconds unused so
 /// that other programs may open the card; and going on where there is
 /// no microphone (`--fail=no`), rather than leaving apps silent.
-pub fn arguments() -> Vec<String> {
+pub fn arguments(socket: &Path) -> Vec<String> {
     vec![
         "--daemonize=no".into(),
         format!("--exit-idle-time={IDLE}"),
         "--use-pid-file=no".into(),
         "--realtime=no".into(),
         "--high-priority=no".into(),
+        // All sound by the socket, past `sound_gate.rs`; and no app has the
+        // server load anything or end.
+        "--disable-shm=yes".into(),
+        "--disallow-module-loading=yes".into(),
+        "--disallow-exit=yes".into(),
         "--log-target=stderr".into(),
         "--log-level=warning".into(),
         "-n".into(),
         // Flatpak hands the sandbox the socket and not the server's
         // cookie; the socket's folder is the person's own (0700).
-        "--load=module-native-protocol-unix auth-anonymous=1".into(),
+        // It takes the socket it is handed only where that is at the
+        // place it was told.
+        format!("--load=module-native-protocol-unix auth-anonymous=1 socket={}", socket.display()),
         "--fail=no".into(),
         "--load=module-alsa-sink device=default sink_name=saule tsched=0".into(),
         "--load=module-alsa-source device=default source_name=saule_microphone tsched=0".into(),
@@ -93,15 +103,56 @@ pub fn listen() {
             return;
         }
     };
+    let (servers, place) = match server_socket(&socket) {
+        Ok(both) => both,
+        Err(error) => {
+            eprintln!("saule-wayland: no sound for apps that use PulseAudio: {error}");
+            return;
+        }
+    };
+    let Some(at) = servers.local_addr().ok().and_then(|at| at.as_pathname().map(Path::to_path_buf)) else {
+        return;
+    };
     LISTENING.store(true, Ordering::Relaxed);
-    let started = std::thread::Builder::new().name("sound".into()).spawn(move || loop {
-        wait_for_one(&listener);
-        serve(&listener, SERVER, &arguments());
-    });
+    let started = std::thread::Builder::new()
+        .name("sound".into())
+        .spawn(move || loop {
+            wait_for_one(&servers);
+            serve(&servers, SERVER, &arguments(&at));
+        })
+        .and_then(|_| {
+            std::thread::Builder::new().name("sound apps".into()).spawn(move || {
+                let place = Arc::new(place);
+                for app in listener.incoming() {
+                    match app {
+                        Ok(app) => crate::sound_gate::serve(app, place.clone()),
+                        // Out of descriptors, say: not at once again.
+                        Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                    }
+                }
+            })
+        });
     if let Err(error) = started {
         LISTENING.store(false, Ordering::Relaxed);
         eprintln!("saule-wayland: no sound for apps that use PulseAudio: {error}");
     }
+}
+
+/// The server's own socket, and the way to it: init's, where no app can
+/// reach it. On another desktop, where apps are not told apart, one beside
+/// the apps' own.
+fn server_socket(apps: &Path) -> io::Result<(UnixListener, OwnedFd)> {
+    if crate::apart::known() {
+        let mut given = crate::apart::ask_init("sound server", None)?;
+        let (Some(place), Some(listener)) = (given.pop(), given.pop()) else {
+            return Err(io::Error::other("init gave no socket"));
+        };
+        return Ok((listener.into(), place));
+    }
+    let path = apps.with_file_name("server");
+    let listener = bind(&path)?;
+    let place = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(&path)?;
+    Ok((listener, place.into()))
 }
 
 /// The socket at `path`, in a folder of the person's own, in place of one
@@ -149,12 +200,13 @@ fn serve(listener: &UnixListener, server: &str, arguments: &[String]) {
 /// which becomes it.
 fn run(listener: &UnixListener, server: &str, arguments: &[String]) -> io::Result<std::process::ExitStatus> {
     let socket: OwnedFd = listener.try_clone()?.into();
-    Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .args(["-c", "export LISTEN_FDS=1 LISTEN_PID=$$; exec \"$0\" \"$@\" 3<&0 0</dev/null", server])
         .args(arguments)
         .stdin(Stdio::from(socket))
-        .stdout(Stdio::null())
-        .status()
+        .stdout(Stdio::null());
+    crate::apart::start(&mut command, &crate::apart::part("sound"))?.wait()
 }
 
 /// Everyone waiting at the socket, taken and let go of.
@@ -172,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_server_plays_into_the_default_device_and_leaves_when_unused() {
-        let args = arguments();
+        let args = arguments(Path::new("/x/native"));
         assert!(args.contains(&"-n".to_string()), "no configuration of its own");
         assert!(args.iter().any(|a| a.starts_with("--load=module-alsa-sink device=default")));
         // The microphone too, for apps that record, let go of when unused.
@@ -241,7 +293,14 @@ mod tests {
         let folder = folder("stale");
         let socket = folder.join("pulse/native");
         drop(bind(&socket).unwrap());
-        assert!(UnixStream::connect(&socket).is_err());
+        // A program another test starts has every descriptor of this process
+        // from its fork until it runs, this one too: until then somebody
+        // listens.
+        let until = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&socket).is_ok() {
+            assert!(Instant::now() < until, "somebody still listens");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _listener = bind(&socket).unwrap();
         assert!(UnixStream::connect(&socket).is_ok());
         let _ = std::fs::remove_dir_all(folder);

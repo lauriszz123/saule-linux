@@ -334,6 +334,9 @@ impl Apps {
         };
         result.map_err(|why| format!("The app couldn't be removed. {why}"))?;
         if let Ok(mut stands) = self.0.lock() {
+            for app in stands.apps.iter().filter(|a| a.id == id) {
+                crate::permissions::removed(&app.entry);
+            }
             stands.apps.retain(|a| a.id != id);
             keep(&stands.apps);
         }

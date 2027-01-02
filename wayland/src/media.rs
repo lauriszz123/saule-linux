@@ -19,11 +19,17 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+
+use crate::apart::{Held, Process};
 
 /// Where the players are written, for the window manager to read.
 pub const NOW_PLAYING: &str = "/tmp/saule-now-playing";
+
+/// The bus itself, which answers for who is on it.
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 const PLAYERS: &str = "org.mpris.MediaPlayer2.";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -62,6 +68,8 @@ pub struct Message {
     serial: u32,
     /// Which of the calls made (`Bus::ask`) it answers.
     pub reply_to: u32,
+    /// The open file an answer came with, its first.
+    file: Option<OwnedFd>,
 }
 
 /// How long a service handed files may take.
@@ -75,6 +83,11 @@ pub struct Bus {
     pub stirred: bool,
     /// Calls that came while waiting for one, for `read` to give next.
     kept: std::collections::VecDeque<Message>,
+    /// What this connection is called on the bus (":1.7").
+    name: String,
+    /// Whether this bus gives the process itself with its number
+    /// (`process_of`): none until it was asked.
+    holds: Option<bool>,
 }
 
 impl std::os::fd::AsRawFd for Bus {
@@ -111,6 +124,10 @@ impl Bus {
             .split(',')
             .find_map(|part| part.strip_prefix("unix:path="))
             .ok_or_else(|| format!("a bus address not understood: {address}"))?;
+        Bus::at(path, files)
+    }
+
+    fn at(path: &str, files: bool) -> Result<Bus, String> {
         let mut stream = UnixStream::connect(path).map_err(|e| format!("the session bus: {e}"))?;
         // Who this is, as the kernel says of the socket.
         let uid = unsafe { libc::getuid() }.to_string();
@@ -130,20 +147,22 @@ impl Bus {
             }
         }
         stream.write_all(b"BEGIN\r\n").map_err(|e| e.to_string())?;
-        let mut bus = Bus { stream, serial: 0, stirred: false, kept: Default::default() };
-        bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", &[])?;
+        let mut bus = Bus { stream, serial: 0, stirred: false, kept: Default::default(), name: String::new(), holds: None };
+        let said = bus.call(BUS, BUS_PATH, BUS, "Hello", &[])?;
+        bus.name = said.first().and_then(Value::str).unwrap_or_default().to_string();
         Ok(bus)
     }
 
-    /// The bus that is started just before: it may take a moment.
+    /// The bus that is started just before: it may take a moment. It may give
+    /// files (`process_of`).
     pub fn soon() -> Result<Bus, String> {
-        let mut bus = Bus::session();
+        let mut bus = Bus::connected(true);
         for _ in 0..20 {
             if bus.is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
-            bus = Bus::session();
+            bus = Bus::connected(true);
         }
         bus
     }
@@ -187,11 +206,15 @@ impl Bus {
 
     /// The answer to the call `serial`, waited for.
     fn answer(&mut self, member: &str, serial: u32) -> Result<Vec<Value>, String> {
+        self.answer_whole(member, serial).map(|message| message.body)
+    }
+
+    fn answer_whole(&mut self, member: &str, serial: u32) -> Result<Message, String> {
         loop {
             let message = self.receive()?;
             match message.kind {
                 1 => self.kept.push_back(message),
-                2 if message.reply_to == serial => return Ok(message.body),
+                2 if message.reply_to == serial => return Ok(message),
                 3 if message.reply_to == serial => {
                     let why = message.body.first().and_then(Value::str).unwrap_or("").to_string();
                     return Err(format!("{member}: {why}"));
@@ -216,6 +239,47 @@ impl Bus {
         let about = [(1, b'o', path), (2, b's', iface), (3, b's', member), (6, b's', to)];
         let serial = self.put_with(1, &about, None, &with.signature, &with.bytes, files)?;
         self.answer(member, serial)
+    }
+
+    /// The process of `sender` on the bus: whose app it is, its group says
+    /// (`apart::of`). The bus took hold of it as it connected, and gives it
+    /// with its number (dbus 1.16); one that gives none of this program
+    /// itself has none to give.
+    pub fn process_of(&mut self, sender: &str) -> Option<Process> {
+        if self.holds.is_none() {
+            let name = self.name.clone();
+            let holds = self.credentials(&name).is_some_and(|process| matches!(process.held, Held::Itself(_)));
+            if !holds {
+                eprintln!("saule-wayland: the session bus gives no processes, only their numbers");
+            }
+            self.holds = Some(holds);
+        }
+        let mut process = self.credentials(sender)?;
+        if self.holds == Some(true) && matches!(process.held, Held::Number) {
+            process.held = Held::Ended;
+        }
+        Some(process)
+    }
+
+    fn credentials(&mut self, name: &str) -> Option<Process> {
+        let serial = self.send(BUS, BUS_PATH, BUS, "GetConnectionCredentials", &[name]).ok()?;
+        let said = self.answer_whole("GetConnectionCredentials", serial).ok()?;
+        let Some(Value::Dict(about)) = said.body.first() else {
+            return None;
+        };
+        let number = |wanted: &str| {
+            about.iter().find_map(|(name, value)| match value {
+                Value::Int(number) if name.str() == Some(wanted) => Some(*number),
+                _ => None,
+            })
+        };
+        let pid = number("ProcessID").and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0)?;
+        let uid = number("UnixUserID").and_then(|uid| u32::try_from(uid).ok())?;
+        let held = match said.file {
+            Some(file) if number("ProcessFD") == Some(0) => Held::Itself(file),
+            _ => Held::Number,
+        };
+        Some(Process { pid, uid, held })
     }
 
     /// Call `member` with bytes (`ay`), and wait until it is done.
@@ -365,22 +429,45 @@ impl Bus {
 
     fn receive(&mut self) -> Result<Message, String> {
         let mut head = [0u8; 16];
-        self.stream.read_exact(&mut head).map_err(|e| format!("the session bus: {e}"))?;
-        if head[0] != b'l' {
-            return Err("a big-endian message, not understood".into());
-        }
-        let kind = head[1];
-        let body_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
-        let fields_len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
-        let rest = fields_len.div_ceil(8) * 8 + body_len;
-        if rest > 64 << 20 {
-            return Err("a message too long".into());
+        // What comes with any other message than an answer is closed again.
+        let mut file = None;
+        read_with(&mut self.stream, &mut head, &mut file).map_err(|e| format!("the session bus: {e}"))?;
+        file = file.filter(|_| head[1] == 2);
+        let big = head[0] != b'l';
+        let long = |at: usize| {
+            let four = head[at..at + 4].try_into().unwrap();
+            if big { u32::from_be_bytes(four) } else { u32::from_le_bytes(four) }
+        };
+        let rest = (long(12) as usize).div_ceil(8) * 8 + long(4) as usize;
+        if big || rest > 64 << 20 {
+            // An app's own doing, which is not to end the others' service.
+            std::io::copy(&mut (&self.stream).take(rest as u64), &mut std::io::sink()).map_err(|e| e.to_string())?;
+            return Ok(Message::not_understood(&head));
         }
         let mut data = vec![0u8; 16 + rest];
         data[..16].copy_from_slice(&head);
         self.stream.read_exact(&mut data[16..]).map_err(|e| e.to_string())?;
+        match Message::read(&data).map(|read| Message { file, ..read }) {
+            // The answer to a call of ours is waited for.
+            Err(error) if matches!(head[1], 2 | 3) => Err(error),
+            read => Ok(read.unwrap_or_else(|_| Message::not_understood(&head))),
+        }
+    }
+}
+
+impl Message {
+    /// One nobody acts on.
+    fn not_understood(head: &[u8; 16]) -> Message {
+        let none = String::new;
+        let serial = u32::from_le_bytes(head[8..12].try_into().unwrap());
+        Message { kind: 0, path: none(), iface: none(), member: none(), sender: none(), body: Vec::new(), serial, reply_to: 0, file: None }
+    }
+
+    /// A whole message.
+    fn read(data: &[u8]) -> Result<Message, String> {
+        let kind = data[1];
         // The header's fields: the call answered (5) and what the body is (8).
-        let mut reader = Reader { data: &data, at: 12 };
+        let mut reader = Reader { data, at: 12 };
         let fields = reader.value(b"a(yv)")?;
         let mut reply_to = 0;
         let (mut signature, mut member, mut sender) = (String::new(), String::new(), String::new());
@@ -409,8 +496,8 @@ impl Bus {
             body.push(reader.value(&sig[i..end])?);
             i = end;
         }
-        let serial = u32::from_le_bytes(head[8..12].try_into().unwrap());
-        Ok(Message { kind, path, iface, member, sender, body, serial, reply_to })
+        let serial = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        Ok(Message { kind, path, iface, member, sender, body, serial, reply_to, file: None })
     }
 }
 
@@ -435,6 +522,45 @@ fn send_files(stream: &UnixStream, message: &[u8], files: &[i32]) -> Result<usiz
         let sent = libc::sendmsg(stream.as_raw_fd(), &head, libc::MSG_NOSIGNAL);
         usize::try_from(sent).map_err(|_| std::io::Error::last_os_error().to_string())
     }
+}
+
+/// Fill `data`, and take the first open file that comes with it: the kernel
+/// closes any more, and those that come with what is read otherwise.
+fn read_with(stream: &mut UnixStream, data: &mut [u8], file: &mut Option<OwnedFd>) -> std::io::Result<()> {
+    const ONE: u32 = std::mem::size_of::<libc::c_int>() as u32;
+    let mut at = 0;
+    while at < data.len() {
+        let mut room = [0u64; 4];
+        let mut part = libc::iovec { iov_base: data[at..].as_mut_ptr().cast(), iov_len: data.len() - at };
+        // SAFETY: a header all zeroes is a valid one; what it points to lives
+        // across the call, with room for one descriptor, which is this
+        // program's from then on.
+        unsafe {
+            let mut head: libc::msghdr = std::mem::zeroed();
+            head.msg_iov = &mut part;
+            head.msg_iovlen = 1;
+            head.msg_control = room.as_mut_ptr().cast();
+            head.msg_controllen = libc::CMSG_LEN(ONE) as _;
+            let read = libc::recvmsg(stream.as_raw_fd(), &mut head, libc::MSG_CMSG_CLOEXEC);
+            if read < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let about = libc::CMSG_FIRSTHDR(&head);
+            if !about.is_null() && (*about).cmsg_level == libc::SOL_SOCKET && (*about).cmsg_type == libc::SCM_RIGHTS {
+                let given = OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(about).cast::<libc::c_int>()));
+                file.get_or_insert(given);
+            }
+            if read == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            at += read as usize;
+        }
+    }
+    Ok(())
 }
 
 fn read_line(stream: &mut UnixStream) -> Result<String, String> {
@@ -815,6 +941,74 @@ mod tests {
 
 /// Against the session bus there is: `cargo test -- --ignored`, with a
 /// player running, prints the players as `NOW_PLAYING` has them.
+#[cfg(test)]
+mod on_a_bus_of_its_own {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// One that connects, and ends with its connection held open by a child
+    /// of its own.
+    const LEFT: &str = r#"
+import os, socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+s.recv(200)
+head = b"\x01\x01o\0" + (21).to_bytes(4, "little") + b"/org/freedesktop/DBus\0\0\0"
+def field(code, kind, text):
+    one = bytes([code, 1, kind, 0]) + len(text).to_bytes(4, "little") + text + b"\0"
+    return one + b"\0" * (-len(one) % 8)
+fields = field(1, 111, b"/org/freedesktop/DBus") + field(6, 115, b"org.freedesktop.DBus") + field(3, 115, b"Hello")
+n = len(field(3, 115, b"Hello")); cut = 8 + 5 + 1
+length = len(fields) - (n - cut)
+s.sendall(b"BEGIN\r\n" + b"l\1\0\1" + (0).to_bytes(4, "little") + (1).to_bytes(4, "little") + length.to_bytes(4, "little") + fields)
+time.sleep(0.3)
+said = s.recv(4000)
+at = said.index(b":1.")
+print(said[at:said.index(b"\0", at)].decode(), flush=True)
+if os.fork() == 0:
+    os.close(1)
+    time.sleep(5)
+"#;
+
+    struct Ends(std::process::Child);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_process_is_held_from_when_it_connected() {
+        let path = std::env::temp_dir().join(format!("saule-bus-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        let daemon = Command::new("dbus-daemon").args(["--session", "--nofork", "--nosyslog", "--address", &format!("unix:path={path}")]).spawn();
+        let Ok(daemon) = daemon.map(Ends) else {
+            return; // A computer without one.
+        };
+        let mut bus = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Bus::at(path, true).ok()
+        });
+        let bus = bus.as_mut().unwrap();
+        let own = bus.process_of(&bus.name.clone()).unwrap();
+        assert_eq!(own.pid, std::process::id() as i32);
+        let left = Command::new("python3").args(["-c", LEFT, path]).stderr(Stdio::inherit()).output().unwrap();
+        let name = String::from_utf8(left.stdout).unwrap().trim().to_string();
+        assert!(name.starts_with(":1."), "{name}");
+        // The bus has no number for one that has ended, or it is known to.
+        if bus.holds == Some(true) {
+            assert_eq!(own.look(|pid| pid), Some(own.pid));
+            assert!(bus.process_of(&name).is_none_or(|gone| gone.look(|_| ()).is_none()));
+        }
+        drop(daemon);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod on_the_bus {
     #[test]

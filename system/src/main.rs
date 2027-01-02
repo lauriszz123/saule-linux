@@ -26,6 +26,7 @@
 //!   update
 //!   report
 //!   apps
+//!   permissions
 //!
 //! Files rather than a socket because a Saule program can read and write
 //! them with nothing but `Io`, and because how things stand is then there
@@ -68,6 +69,8 @@
 //!   apps file PASSWORD<tab>PATH   a downloaded `.deb` or AppImage
 //!   apps remove ID           an app installed either way
 //!   region LT                the country it is used in (`region.rs`)
+//!   permission set APP<tab>WHAT<tab>yes|no   what an app may do
+//!                            (`permissions.rs`)
 //!   engine                   Web was opened from the stick (`engine.rs`)
 //!
 //! Usage: saule-system [ACCOUNT]    the session's account (default: display)
@@ -89,6 +92,7 @@ mod graphics;
 mod login;
 mod network;
 mod packages;
+mod permissions;
 mod apps;
 mod pace;
 mod power;
@@ -141,6 +145,7 @@ fn main() {
     // The command-line tools the system comes with, where some are missing.
     tools::start();
     region::start();
+    permissions::start();
     let mut report = report::start();
     let mut login = login::start();
     let wifi = wifi::start();
@@ -195,6 +200,7 @@ fn main() {
             "unlock" | "password" | "person" => login.ask(word, rest),
             "wifi" => wifi.ask(rest),
             "region" => region::ask(rest),
+            "permission" => permissions::ask(rest),
             "engine" => engine::wanted(),
             _ => eprintln!("saule-system: unknown request `{word}`"),
         }

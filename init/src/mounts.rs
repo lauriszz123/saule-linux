@@ -100,6 +100,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("fs/protected_regular", "2"),
     ("kernel/dmesg_restrict", "1"),
     ("kernel/kptr_restrict", "1"),
+    // A program is traced (a debugger, `strace`) by the one that started
+    // it and by root, as in Ubuntu, and not by every other app.
+    ("kernel/yama/ptrace_scope", "1"),
+    // As many process numbers as there can be, so that one is not soon
+    // another program's: who is asking is told by it (`apart.rs`).
+    ("kernel/pid_max", "4194304"),
     // As much as Ubuntu allows, which its apps and Windows' games are made
     // for: the pieces of memory a program maps, and the folders it is told
     // of changes in (an editor's project). What is allowed costs nothing.

@@ -1,0 +1,64 @@
+Let the opening of a marked character device be asked about.
+
+An app that opens a camera, a microphone or /dev/uinput waits in its open
+until a question on the screen is answered (init/src/gate.rs). The kernel
+has what that takes, fanotify's FAN_OPEN_PERM, and accepts such a mark on
+a device; but it then says nothing of its openings, and lets them through.
+
+Why it leaves devices out: fanotify was made for virus scanners, which
+mark a whole mount and read what is opened. It has reported regular files
+and folders only since it was added (ff0b16a9850e, "fscking all
+notification system"); e1c048ba7867, "do not send events for irregular
+files", made that be judged by what is opened, not by what is marked. No
+reason is given in either. Two can be seen:
+
+- The one who is asked is handed the device opened, and opening a device
+  does something: it may wait, or take a card only one can have. A scanner
+  of a whole mount would do so to every device on it.
+- 635bc4def026 later kept reading and writing of special files from who
+  watches their folder, as it told of other people's typing.
+
+Neither applies here. Only FAN_OPEN_PERM is reported, which only root may
+ask for, and only of a character device whose own inode is marked with it:
+a mark on the mount, the filesystem or the folder reports what it did.
+Init marks the few devices it knows, has them opened without waiting, and
+lets go of each at once. Reading and writing are not reported.
+
+Nothing earlier on the way skips devices (fsnotify_open_perm_and_set_mode,
+fsnotify_parent): pipes, sockets and /dev/ptmx are marked FMODE_NONOTIFY
+where they are made, and stay so. The check is in fanotify's own handler,
+reached only for what has a mark, so that no other opening costs more.
+
+--- a/fs/notify/fanotify/fanotify.c
++++ b/fs/notify/fanotify/fanotify.c
+@@ -291,6 +291,20 @@
+ }
+ 
+ /*
++ * Whether the opening of a character device is to be asked about: only where
++ * the device itself was marked for it.  A mark on its mount, its filesystem or
++ * its parent does not say that.
++ */
++static bool fanotify_chrdev_open_perm(struct fsnotify_iter_info *iter_info,
++				      u32 event_mask, const struct path *path)
++{
++	struct fsnotify_mark *mark = fsnotify_iter_inode_mark(iter_info);
++
++	return mark && (event_mask & mark->mask & FAN_OPEN_PERM) &&
++	       S_ISCHR(d_inode(path->dentry)->i_mode);
++}
++
++/*
+  * This function returns a mask for an event that only contains the flags
+  * that have been specifically requested by the user. Flags that may have
+  * been included within the event mask, but have not been explicitly
+@@ -322,7 +336,8 @@
+ 		if (!path)
+ 			return 0;
+ 		/* Path type events are only relevant for files and dirs */
+-		if (!d_is_reg(path->dentry) && !d_can_lookup(path->dentry))
++		if (!d_is_reg(path->dentry) && !d_can_lookup(path->dentry) &&
++		    !fanotify_chrdev_open_perm(iter_info, event_mask, path))
+ 			return 0;
+ 	} else if (!(fid_mode & FAN_REPORT_FID)) {
+ 		/* Do we have a directory inode to report? */

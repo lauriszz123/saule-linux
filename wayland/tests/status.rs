@@ -5,6 +5,9 @@ mod x11;
 #[path = "../src/body.rs"]
 mod body;
 #[allow(dead_code)]
+#[path = "../src/apart.rs"]
+mod apart;
+#[allow(dead_code)]
 #[path = "../src/media.rs"]
 mod media;
 mod item;

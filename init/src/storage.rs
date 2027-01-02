@@ -204,6 +204,7 @@ pub fn unmount() {
     if !mounted() {
         return;
     }
+    crate::older::uncover();
     // SAFETY: plain system calls with a NUL-terminated path.
     unsafe {
         libc::sync();

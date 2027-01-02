@@ -53,7 +53,7 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -62,7 +62,7 @@ use std::sync::Mutex;
 
 use crate::account::{self, Account, Switch};
 use crate::standing::{self, Standing};
-use crate::{disk, log, person, storage, system};
+use crate::{apart, disk, groups, log, person, storage, system};
 
 pub const FOLDER: &str = "/run/saule/launcher";
 /// Where the session's services are published, and its apps find them.
@@ -85,6 +85,11 @@ const SEARCH: &str = "/bin/saule-search";
 /// runs, every app is told where it is, so that what is started from a
 /// terminal finds it.
 const BRIDGE: &str = "/bin/saule-wayland";
+
+/// The sound library's settings but for a home's (scripts/mkinitramfs.sh).
+const ALSA_SYSTEM: &str = "/usr/share/alsa/alsa-system.conf";
+
+const BRIDGE_ID: &str = "part.bridge";
 
 /// What an app is told while the bridge runs.
 const BRIDGE_ENV: [(&str, &str); 14] = [
@@ -575,7 +580,7 @@ fn act(request: &str) {
             if running == Some(true) {
                 return;
             }
-            let stands = match spawn(Path::new(SEARCH), &[], standing::APP) {
+            let stands = match spawn(Path::new(SEARCH), &[], standing::APP, "part.search") {
                 Ok(pid) => {
                     log::info(&format!("the search agent started as process {pid}"));
                     (pid, Stands::Running)
@@ -653,7 +658,7 @@ fn act(request: &str) {
                 }
                 None => {}
             }
-            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS, BRIDGE_ID) {
                 log::warn(&format!("Linux apps: {id} not opened: {reason}"));
             }
         }
@@ -671,7 +676,7 @@ fn act(request: &str) {
                 return;
             }
             let rest = [String::from("a:--media"), format!("a:{bus}"), format!("a:{button}")];
-            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+            if let Err(reason) = spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS, BRIDGE_ID) {
                 log::warn(&format!("Linux apps: {button} not sent to {bus}: {reason}"));
             }
         }
@@ -716,7 +721,12 @@ fn start_bridge() {
         log::warn("Linux apps: there is no bridge on this system");
         return;
     }
-    match spawn(Path::new(BRIDGE), &rest, standing::LINUX_APPS) {
+    // By which it has the apps it starts told apart. Without one they start
+    // all the same, as parts of the bridge.
+    let line = apart::line_for()
+        .map_err(|error| log::warn(&format!("Linux apps are not told apart: {error}")))
+        .ok();
+    match spawn_with(Path::new(BRIDGE), &rest, standing::LINUX_APPS, BRIDGE_ID, line) {
         Ok(pid) => {
             log::info(&format!("Linux apps: the bridge started as process {pid}"));
             // Settings finds it among the session's services: a link there
@@ -786,11 +796,24 @@ fn installed(asked: &str, apps: &Path) -> Option<PathBuf> {
 fn launch(asked: &str, rest: &[String]) -> Result<libc::pid_t, String> {
     let program = installed(asked, Path::new(APPS))
         .ok_or_else(|| format!("{asked} is not an installed app"))?;
-    spawn(&program, rest, standing::APP)
+    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    spawn(&program, rest, standing::APP, &format!("saule.{}", apart::plain(&name)))
 }
 
-/// Start `program` as the person (an app, or the bridge), at `standing`.
-fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pid_t, String> {
+/// Start `program` as the person (an app, or the bridge), at `standing`,
+/// in a group of its own as `id` (`apart.rs`).
+fn spawn(program: &Path, rest: &[String], standing: Standing, id: &str) -> Result<libc::pid_t, String> {
+    spawn_with(program, rest, standing, id, None)
+}
+
+/// [`spawn`], with a `line` to init for the program to have (the bridge).
+fn spawn_with(
+    program: &Path,
+    rest: &[String],
+    standing: Standing,
+    id: &str,
+    line: Option<OwnedFd>,
+) -> Result<libc::pid_t, String> {
     let (person, env, output, session_gid) = with(|state| {
         let output = state.output.as_ref().and_then(|file| file.try_clone().ok());
         (
@@ -887,6 +910,18 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
         }
     }
 
+    // The sound library's own settings, without the person's, which can have
+    // it load a library from anywhere.
+    if apart::MANAGERS.contains(&id) && Path::new(ALSA_SYSTEM).is_file() {
+        command.env("ALSA_CONFIG_PATH", ALSA_SYSTEM);
+    }
+    if let Some(line) = &line {
+        command.env(apart::LINE, line.as_raw_fd().to_string());
+    }
+    // Kept until the program runs, which is when `spawn` below returns.
+    let group = apart::group(id);
+    let procs = group.as_ref().map(|group| group.procs.clone());
+
     let switch = Switch::for_person(&person, standing);
     // SAFETY: only async-signal-safe calls, on what was made before the
     // fork.
@@ -899,6 +934,13 @@ fn spawn(program: &Path, rest: &[String], standing: Standing) -> Result<libc::pi
             let mut none: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut none);
             libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            if let Some(line) = &line {
+                libc::fcntl(line.as_raw_fd(), libc::F_SETFD, 0);
+            }
+            // While still root, whose the groups are.
+            if let Some(procs) = &procs {
+                groups::join(procs);
+            }
             switch.apply()
         });
     }
